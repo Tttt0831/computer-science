@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 2 章 复盘与长期维护 · 项目实践 · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="07" data-chapter="2">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">项目实践 · 第 2 章</p>
+  <h1>复盘与长期维护</h1>
+  <p class="lead">系统上线是另一段工作的开始。出了事故要复盘，弄清楚系统为什么允许它发生；为了赶进度欠下的技术债要还，否则利息越滚越多；机器学习系统还有一类特有的债：改一个参数，整个模型的行为都在变，模型的输出又会反过来影响它自己的训练数据。数据在变、需求在变，模型要持续更新；人也会走，文档要能让下一个人接得住。这一章用试验台里的分类器做实验，看这些问题具体长什么样，最后看看学完这一套课以后还可以往哪里走。数字都来自本机的实际运行。</p>
+  <p class="question"><b>核心问题</b>项目上线以后，怎样让它持续变好，而不是慢慢腐烂？</p>
+  <div class="chips"><span class="chip">约 60 分钟</span><span class="chip">6 节</span><span class="chip">交互：五个为什么 · 代码都花在哪 · 牵一发而动全身 · 反馈回路 · 新的课 · 模型说明从哪来 · 路线图</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>事后复盘</h2>
+<div class="key"><b>复盘</b>（postmortem）是事故处理完以后写的一份记录：发生了什么、影响多大、怎样发现和恢复的、根本原因是什么、以后怎样防止。它的原则是<b>对事不对人</b>：问的不是“谁犯了错”，而是“系统为什么允许这个错发生，又为什么没有及早发现”。追究个人，大家就会隐瞒；改进系统，同样的错才不会再犯。</div>
+<p>试验台 v5 里有一个改动：为了“控制延迟”，服务把输入截到前 128 个字。冒烟测试拦住了它。假设当时还没有冒烟测试，这个改动上了线，几周后维护者发现分类结果和离线评估对不上，下面是这次事故的复盘。影响的数字来自试验台的实际运行。</p>
+<table class="tbl">
+  <tbody>
+    <tr><th>概要</th><td>服务把输入截到前 128 个字，长段落的结果和离线评估不一致。</td></tr>
+    <tr><th>影响</th><td>测试集 599 段中，长于 128 字的 195 段（33%）置信度改变，28 段（4.7%）预测的课程改变。</td></tr>
+    <tr><th>发现</th><td>维护者抽查时发现一段关于虚拟内存的长段落被分到了别的课，离线运行却是对的。没有任何监控报警。</td></tr>
+    <tr><th>恢复</th><td>回滚到上一个版本的 serve.py；重新处理事故期间分类的段落。</td></tr>
+    <tr><th>根本原因</th><td>见下面的“五个为什么”。</td></tr>
+    <tr><th>改进措施</th><td>冒烟测试：发布前把测试集逐段发给服务，和离线结果比较（负责人、期限）；监控里加上输入长度的分布；预测逻辑只保留一份，服务和离线评估都调用它。</td></tr>
+  </tbody>
+</table>
+<div class="viz" id="viz-whys">
+  <p class="viz-title">五个为什么</p>
+  <p class="viz-hint">从现象出发，一次次追问“为什么”。点“再问一次”往下走；注意第 2 个为什么之后，问题从“一个人改了代码”变成了“系统让这件事悄悄发生”。</p>
+</div>
+<p>每个“为什么”都对应一条改进措施，越往下的措施越根本。只停在第 1 层（“有人改了代码”），措施就只能是“以后小心”，这等于什么都没做。好的改进措施要<b>具体</b>（做什么）、<b>有人负责</b>、<b>有期限</b>，而且要跟踪到完成：很多团队的复盘写得很好，措施却一条都没落实。</p>
+<div class="note" data-label="什么时候写">不只是大事故。“差一点出事”的情况（比如这次被冒烟测试拦住了）同样值得写一段简短的复盘：它不花代价就暴露了系统的弱点。06-部署与运维 第 3 章讲了怎样设计告警、怎样写复盘。</div>
+</section>
+
+<section class="sec">
+<h2>技术债</h2>
+<div class="key"><b>技术债</b>是为了更快交付而选择的捷径，以后要付出额外的代价来弥补。“本金”是把它改好需要的工作量，“利息”是在改好之前，每次碰到它都要多花的力气：每次部署都要手工改路径，每次改代码都怕改坏了没人知道。借债本身不一定错，问题是不知道自己借了债，或者借了从来不还。</div>
+<p>试验台里，每一个版本都在还上一个版本的债。v0 把数据路径写死，利息是每换一个目录、一台机器都要改代码；v3 之前没有测试，利息是每次改动都提心吊胆；v5 之前没有冒烟测试，利息就是上一节的事故。还债的结果是代码越来越多：</p>
+<pre data-lang="out" data-title="debt_demo.py 的输出（第 2 部分）">2) lab/v6 里各部分的代码行数（不算空行）
+   模型               63 行  ███
+   数据与划分         61 行  ███
+   配置               39 行  ██
+   训练与实验记录    164 行  ████████
+   导出与服务        227 行  ████████████
+   测试              360 行  ██████████████████
+   监控              124 行  ██████
+   持续集成          130 行  ███████
+   合计 1168 行；模型本身 63 行，占 5%
+   各版本的文件数和行数：
+      v0 1 个 30 行   v1 2 个 66 行   v2 7 个 131 行   v3 12 个 327 行
+      v4 15 个 498 行   v5 20 个 827 行   v6 24 个 1168 行</pre>
+<div class="viz" id="viz-code">
+  <p class="viz-title">代码都花在了哪里</p>
+  <p class="viz-hint">左图是 v6 各部分的代码行数（不算空行），右图是 v0 到 v6 的总行数。鼠标停在柱子上看细节。</p>
+</div>
+<p>模型本身 63 行，只占 5%；测试最多，360 行。这和 Sculley 等人 2015 年那篇论文里的图一模一样：在真实的机器学习系统里，模型代码只是中间很小的一块，周围是数据收集、校验、特征、配置、服务、监控……这些代码才是维护成本的大头。</p>
+<p>欠债要有意识，还债要有计划。几个实用的做法：</p>
+<ul>
+  <li><b>写下来</b>：在代码里留 TODO 不够，要在问题跟踪里记下来，写清利息是什么（“每次部署多花 10 分钟”比“代码不好看”有说服力得多）。</li>
+  <li><b>按利息排序</b>：利息高的先还，也就是被碰得最多、出错代价最大的地方。一段两年没人动过的丑代码，可以一直丑下去。</li>
+  <li><b>和功能一起还</b>：要改一块代码时，顺手把它整理好、补上测试。专门留出“还债周”往往排不进计划。</li>
+  <li><b>删代码</b>：没人用的实验代码、废弃的配置项、过时的分支，删掉是最便宜的还债。</li>
+</ul>
+</section>
+
+<section class="sec">
+<h2>机器学习系统特有的债</h2>
+<div class="key">Sculley 等人在《机器学习系统中隐藏的技术债》里指出，机器学习系统除了普通软件的债，还有几种特有的：<b>牵一发而动全身</b>（Changing Anything Changes Everything）：模型把所有输入混在一起学，改一个参数、加一个特征，所有预测都可能变；<b>反馈回路</b>：模型的输出影响了它将来的训练数据；还有<b>不稳定的数据依赖</b>、<b>未声明的使用者</b>、<b>配置债</b>等。</div>
+<h3>牵一发而动全身</h3>
+<p>试验台 v4 按交叉验证挑出了 alpha 0.3、1 到 3 字；原来的配置是 alpha 0.1、1 到 2 字。两个模型在测试集上的总准确率几乎一样，那换不换都无所谓吗？</p>
+<pre data-lang="out" data-title="debt_demo.py 的输出（第 1 部分）">1) 牵一发而动全身
+   alpha 0.3、1 到 3 字：48.2%    alpha 0.1、1 到 2 字：48.1%
+   答对的段数是 289 和 288，只差 1 段；可 599 段里有 115 段（19%）的预测不一样
+   换成后者，各门课的准确率（百分点）：
+      变差最多 性能与分布式 -10、部署与推理 -9
+      变好最多 CNN与Transformer +16、模块损失与数据 +14
+   训练时去掉“部署与推理”这门课：原本没被预测成它的 513 段里，
+      只有 6 段的预测变了（朴素贝叶斯每一类的参数各算各的）</pre>
+<div class="viz" id="viz-cace">
+  <p class="viz-title">总准确率差 1 段，各门课差多少</p>
+  <p class="viz-hint">从 alpha 0.3、1 到 3 字换成 alpha 0.1、1 到 2 字，每门课的准确率变化了多少个百分点。鼠标停在柱子上看两个模型各自的准确率。</p>
+</div>
+<p>总数只差 1 段，但 115 段（19%）的预测变了，CNN与Transformer 好了 16 个百分点，性能与分布式差了 10 个百分点。如果有人在你的模型下游写了规则，比如“预测为性能与分布式的段落自动发给某位审阅者”，换模型以后他收到的东西就悄悄变了，而总准确率告诉不了他。这就是<b>未声明的使用者</b>的风险：你不知道谁依赖了模型的哪一部分输出。应对办法是发布新模型时报告<b>每一类</b>的变化，而不只是总数，并且弄清楚谁在用模型的输出。</p>
+<p>有意思的是输出的最后两行：训练时去掉一整门课，别的段落几乎都不受影响（513 段里只变了 6 段）。朴素贝叶斯每一类的参数是各自数出来的，彼此独立；换成神经网络这种所有类共享参数的模型，去掉一类会牵动更多的预测。模型越“整体”，牵一发而动全身越严重。</p>
+<h3>反馈回路</h3>
+<p>上线以后，新段落没有标签。最省事的办法是：用模型自己的预测当标签，加进训练数据，重新训练。debt_demo.py 在训练集里每门课拿出一章（601 段）当作“上线以后新来的数据”，比较四种做法：</p>
+<pre data-lang="out" data-title="debt_demo.py 的输出（第 3 部分）">3) 反馈回路：训练集里每门课再拿出一章当“上线后新来的数据”，看它怎样得到标签
+   只用原来的数据                    测试集 41.2%
+   新数据由人来标                    测试集 48.2%
+   用模型自己的预测当标签（5 轮）    测试集 42.1%
+   只人工复核没把握的一半            测试集 44.9%
+   新数据 601 段；模型自己标的标签对了 47.8%，复核一半以后标签对了 80.0%
+   第 1 轮标错的段落，5 轮以后还错着的占 99.7%；最后的模型在这批数据上
+   和自己给的标签一致的比例是 100%：拿它自己标的数据去评估，看起来完美</pre>
+<div class="viz" id="viz-feedback">
+  <p class="viz-title">新数据的标签从哪来</p>
+  <p class="viz-hint">左图：新数据的标签有多少是对的。右图：用这些标签重新训练以后，测试集的准确率。</p>
+</div>
+<p>用模型自己的预测当标签，新数据的标签只对了 47.8%，模型从里面学不到新东西：第 1 轮标错的段落，5 轮以后 99.7% 还错着，错误被一轮轮固化了下来。更危险的是最后一行：拿模型自己标的数据去评估，一致率 100%，看起来完美无缺。这就是反馈回路：模型的输出变成了它的训练数据和评估数据，它只会越来越确信自己是对的。</p>
+<p>折中的办法是只让人复核模型<b>没把握</b>的一半（置信度低于中位数的），其余用模型的预测：标签的正确率从 47.8% 升到 80.0%，测试集准确率 44.9%。人工的力气花在最需要的地方，这是<b>主动学习</b>的基本思路。不管用哪种办法，都要留一份完全由人标注、从不用于训练的评估集，它是判断模型有没有在自欺欺人的唯一依据。</p>
+<h3>其他几种</h3>
+<ul>
+  <li><b>不稳定的数据依赖</b>：模型的输入来自别人维护的数据。上游改了清洗规则，你的模型就在不知情的情况下变了。试验台 v2 的数据清单（哈希 + 行数）就是为此而设。</li>
+  <li><b>配置债</b>：配置项越来越多，彼此有隐含的约束，没人说得清哪些组合是有效的。v1 的类型检查、v4 把配置写进实验编号，都是在控制它。</li>
+  <li><b>胶水代码和管道丛林</b>：为了把各种工具粘在一起写的大量一次性代码，最后没人敢动。定期删掉不用的实验分支和脚本。</li>
+</ul>
+</section>
+
+<section class="sec">
+<h2>数据和模型的持续更新</h2>
+<div class="key">模型上线的那一刻起就开始变旧：用户的输入在变（数据漂移），要预测的东西本身在变（新的类别、新的规则）。持续更新要回答三个问题：<b>什么时候</b>重新训练（定期，还是监控报警时）；<b>标注预算</b>花在哪里；新模型<b>怎样验证</b>才能替换旧模型。</div>
+<p>试验台 v6 的监控看到了新内容的涌入：03-工程实践 的段落，属于分类器不认识的课。这是最典型的一种变化：<b>出现了新的类别</b>。</p>
+<pre data-lang="out" data-title="debt_demo.py 的输出（第 4 部分）">4) 来了新的课：03-工程实践 前六门课的段落
+   旧模型只认识 12 门课，1103 段新内容全部分错。它最常猜的是
+      程序设计-Python与C++ 27%、部署与推理 19%、训练验证与复现 14%
+   重新训练成 18 类：              旧课测试集   新课测试集   新课标注了
+   不重新训练                           48.2%         0.0%        0 段
+   加上新课的全部训练章                 41.9%        44.0%      737 段
+   每门新课只标一章                     47.1%        12.6%      377 段</pre>
+<div class="viz" id="viz-new">
+  <p class="viz-title">来了六门新课</p>
+  <p class="viz-hint">三种做法在旧课测试集和新课测试集上的准确率，以及新课要标注多少段。鼠标停在柱子上看细节。</p>
+</div>
+<p>旧模型对新内容的准确率是 0：它只能从 12 门旧课里挑一个，而且不会报错。加入新课的全部训练章、重新训练成 18 类以后，新课能认出 44.0%，代价是旧课从 48.2% 掉到 41.9%：新课和旧课有不少重叠（部署与运维和部署与推理，训练规模化和性能与分布式），一部分旧课的段落被新类别抢走了。每门新课只标一章，标注量少一半，新课却只认出 12.6%，旧课的损失也小得多。</p>
+<p>这说明持续更新不只是“定期重新训练”那么简单：</p>
+<ul>
+  <li><b>先看监控，再决定</b>：v6 的 PSI 报警告诉你分布变了，但要抽样看一看，才知道是新类别、是用户写法变了，还是上游数据出了 bug。</li>
+  <li><b>新模型要在旧数据和新数据上都验证</b>：只看新课，会漏掉旧课的退化；只看旧课，会漏掉新课根本没学会。v6 的质量门槛和旧版本比较，就是为此。</li>
+  <li><b>标注预算花在信息最多的地方</b>：第 1 章的学习曲线说要标新的章，上一节的实验说要复核模型没把握的段落。</li>
+  <li><b>问题定义也可能要改</b>：18 类里有几对重叠严重，也许该改成层级分类或多标签（第 1 章练习 6）。</li>
+</ul>
+</section>
+
+<section class="sec">
+<h2>文档与交接</h2>
+<div class="key">项目会换人。交接时最常丢失的不是代码，而是代码里看不出来的东西：为什么这样设计、哪些坑已经踩过、出了事怎么处理、模型能用在哪里不能用在哪里。几种文档各有读者：<b>README</b>（怎样跑起来）给新来的开发者；<b>设计文档</b>（为什么这样做）给要改方案的人；<b>运维手册</b>（出了事怎么办）给值班的人；<b>模型说明</b>（model card）给模型的使用者。</div>
+<p>文档最大的问题是过时：代码改了，文档没跟着改，过时的文档比没有文档更糟。能从系统里自动生成的部分，就应该自动生成。debt_demo.py 从制品的 manifest.json 和一次评估生成模型说明，每次发布都重新生成一遍：</p>
+<pre data-lang="out" data-title="debt_demo.py 的输出（第 5 部分）">5) 从制品自动生成的模型说明（每次发布都重新生成，不会和实际的模型对不上）
+   # 模型说明：课程段落分类器 3bf90e0efa1b
+   用途      把一段中文课程文字归到 12 门课之一；给出前 3 个候选和置信度
+   不要用于  12 门课以外的内容：模型一定会从 12 门课里挑一个，而且置信度不会明显变低
+   数据      2593 段，sha256 c63daba585f2；每门课留一整章做测试（599 段）
+   模型      1、2、3 个字的 n-gram + 朴素贝叶斯，alpha 0.3，温度 44.8
+   指标      测试集准确率 48.2%；前 3 个候选命中 78.6%；关键词规则 46.4%
+   最弱的课  模块损失与数据 10%、部署与推理 32%、张量与自动微分 34%
+   已知问题  新章节里的专有词汇训练时没见过；“部署与推理”常被分到“性能与分布式”
+   代码      652403c0cf52    生成自 artifacts/3bf90e0efa1b/manifest.json</pre>
+<div class="viz" id="viz-card">
+  <p class="viz-title">模型说明的每一行从哪来</p>
+  <p class="viz-hint">蓝色的行每次发布自动生成，不会和实际的模型对不上；橙色的行只能由人来写。点一行看它的来源。</p>
+</div>
+<p>自动生成的部分保证了“说的就是这个模型”；但最有价值的几行（不要用于什么、已知问题）来自人的判断：误差分析、新课实验、用户反馈。它们不会自动更新，所以要在发布流程里加一步：每次发布时，有人读一遍这几行，确认还成立。</p>
+<table class="tbl">
+  <thead><tr><th>文档</th><th>读者</th><th>回答什么</th><th>本课里的例子</th></tr></thead>
+  <tbody>
+    <tr><td>README</td><td>新来的开发者</td><td>怎样装环境、跑起来、跑测试</td><td>每个试验台版本文件开头的“运行：”说明</td></tr>
+    <tr><td>设计文档</td><td>要改方案的人</td><td>为什么这样做，考虑过什么备选</td><td>第 1 章的一页设计文档</td></tr>
+    <tr><td>运维手册</td><td>值班的人</td><td>报警了先看什么、怎样回滚</td><td>v6：看监控表的哪一列，把 CURRENT 改回上一个版本</td></tr>
+    <tr><td>模型说明</td><td>模型的使用者</td><td>能用在哪、不能用在哪、在哪些情况下会错</td><td>上面的模型说明</td></tr>
+    <tr><td>数据说明</td><td>用这份数据的人</td><td>数据从哪来、怎样清洗、有哪些已知问题</td><td>03-数据工程 的数据卡片和 v2 的数据清单</td></tr>
+  </tbody>
+</table>
+<div class="tip">检验交接文档的办法：找一个没参与过的人，只给他文档，看他能不能把系统跑起来、能不能回答“报警了怎么办”。他卡住的每一个地方，都是文档缺的一块。</div>
+</section>
+
+<section class="sec">
+<h2>下一步学什么</h2>
+<p>这一套工程实践的课，从命令行和 Git 开始，经过数据、实验、训练和部署，最后在试验台里把它们装进了同一个小系统。回头看，每一门课都对应着系统里的一块：</p>
+<div class="viz" id="viz-road">
+  <p class="viz-title">七门课在系统里的位置，以及之后的方向</p>
+  <p class="viz-hint">左边是本套课程，右边是可以继续深入的方向。点左边的方框打开对应的课。</p>
+</div>
+<p>之后可以往三个方向走：</p>
+<ul>
+  <li><b>往深处</b>：系统本身。分布式系统（一致性、容错、共识）、存储与数据库的内部、网络与性能分析，计算机科学基础里的几门课是起点。</li>
+  <li><b>往大处</b>：机器学习平台。特征存储、模型注册与审批、在线实验（A/B 测试）平台、数据和模型的血缘追踪，都是把本课的做法推广到几十个团队、几百个模型。</li>
+  <li><b>往新处</b>：大模型的工程。提示词和检索系统的版本管理、没有标准答案时的评测、推理成本与延迟、安全与滥用。问题换了，本课的那几样东西（可重复、诚实的评估、测试、记录、监控）一样都不能少。</li>
+</ul>
+<p>最好的下一步是做一个自己关心的项目，把这两章和试验台的步骤完整走一遍：写清问题，测基线，做最小可行版本，一版一版地解决暴露出来的问题，上线以后复盘。</p>
+</section>
+
+<section class="end" id="summary">
+<h2>小结</h2>
+<div class="summary-grid">
+  <div><b>复盘</b>：对事不对人。用“五个为什么”从现象追到系统的缺口，措施要具体、有人负责、有期限，并跟踪到完成。</div>
+  <div><b>技术债</b>：本金是改好的工作量，利息是每次碰到都多花的力气。写下来、按利息排序、和功能一起还。模型代码只占 5%。</div>
+  <div><b>牵一发而动全身</b>：总准确率只差 1 段，19% 的预测变了，单门课差到 16 个百分点。发布时报告每一类的变化。</div>
+  <div><b>反馈回路</b>：用自己的预测当标签，错误被固化，自评一致率 100%。复核没把握的一半，留一份人工标注的评估集。</div>
+  <div><b>持续更新</b>：先看监控再决定；新模型在新旧数据上都要验证；标注花在信息最多的地方；必要时改问题定义。</div>
+  <div><b>文档与交接</b>：能自动生成的自动生成，不会过时；人写的部分在每次发布时复核。用一个新人检验文档。</div>
+</div>
+</section>
+
+<section class="end" id="exercises">
+<h2>练习</h2>
+<ol class="exercises">
+  <li><p>复盘的“五个为什么”里，如果第一个回答是“某某同事改代码时不小心”，接着应该怎样问下去？为什么复盘要对事不对人？</p><span class="lvl e">基础</span>
+    <details><summary>参考答案</summary><p>接着问：“为什么一次不小心的改动能一路走到线上？”答案会指向缺失的检查（没有冒烟测试、没有代码审查、没有监控）。对事不对人，是因为同样的条件下换一个人也可能犯同样的错；追究个人只会让大家隐瞒问题，系统的缺口还在。改进的对象应该是让错误难以发生、发生了能尽快发现的机制。</p></details></li>
+  <li><p>在试验台 v0 到 v6 里各找一笔技术债：它的本金和利息分别是什么？是哪个版本还的？</p><span class="lvl e">基础</span>
+    <details><summary>参考答案</summary><p>例如：v0 的数据路径写死且相对当前目录，本金是改成按配置文件解析（v1 只改了几行），利息是每换一个目录或机器都会出错。v2 之前的纯 Python 模型没有测试，本金是写测试和参照实现（v3），利息是每次改动都不知道有没有改坏。v4 之前不记录实验，本金是 runs.py，利息是结果对不上号、重复跑实验。v5 之前没有冒烟测试，利息是第 1 节那样的事故。</p></details></li>
+  <li><p>两个模型总准确率只差 1 段，但 19% 的预测不同。如果要用新模型替换旧模型，发布说明里应该写什么？要通知谁？</p><span class="lvl m">进阶</span>
+    <details><summary>参考答案</summary><p>写每一门课的准确率变化（哪些变好、哪些变差、变了多少），预测发生变化的段落比例，以及几个典型的变化例子。通知所有使用模型输出的人，尤其是按某一类的预测做自动处理的下游（比如按“性能与分布式”分派审阅的规则）。前提是知道谁在用：服务的访问日志、调用方登记，都是为了消除“未声明的使用者”。必要时让新旧模型并行一段时间（影子流量），确认下游没有受到意外影响再切换。</p></details></li>
+  <li><p>用模型自己的预测当标签时，“和自己给的标签一致的比例”是 100%。为什么这个数毫无意义？反馈回路在真实产品里还会以什么形式出现？</p><span class="lvl m">进阶</span>
+    <details><summary>参考答案</summary><p>模型在训练数据上本来就倾向于给出训练时的标签，而这些标签正是它自己给的，评估等于让它和自己比。真实产品里的反馈回路往往更隐蔽：推荐系统只推荐模型认为好的内容，用户只能点击被推荐的内容，点击数据又用来训练模型，模型从来看不到没被推荐的内容表现如何；搜索排序、内容审核也一样。应对办法：保留一小部分随机流量或人工标注作为不受模型影响的数据，评估集与训练数据严格分开。</p></details></li>
+  <li><p>加入六门新课、重新训练成 18 类以后，旧课的测试集准确率从 48.2% 掉到 41.9%。为什么？你会怎样决定这个模型能不能上线？</p><span class="lvl h">挑战</span>
+    <details><summary>参考答案</summary><p>类别多了，每个段落要在更多的候选里挑；新课和旧课的内容有重叠（部署与运维和部署与推理、训练规模化和性能与分布式、实验管理与评测和训练验证与复现），一部分旧课的段落会被新类别抢走。能不能上线要回到问题定义：如果现在每天来的主要是新课的内容，旧模型的准确率是 0，新模型虽然让旧课掉了 6 个百分点，总体上仍然好得多；如果新内容很少，可能值得先只标一章、或者用层级分类减少对旧课的影响。决定的依据是按真实流量的比例加权的准确率，以及维护者能接受的每门课的底线，而不是某一个测试集上的数字。</p></details></li>
+  <li><p>模型说明里哪些行可以自动生成、哪些只能人写？如果只保留自动生成的部分，会丢掉什么？</p><span class="lvl h">挑战</span>
+    <details><summary>参考答案</summary><p>可以自动生成的：模型编号、数据哈希、划分方式、超参数、温度、各项指标、最弱的课、代码哈希，它们都能从制品和评估里算出来。只能人写的：用途、不要用于、已知问题，它们来自对用法、失败模式和实验的理解（比如“对 12 门课以外的内容置信度不会明显变低”，来自新课实验）。只保留自动部分，模型说明就只剩“它是什么”，丢掉了最重要的“该怎样用、不该怎样用”。使用者最需要的恰恰是后者。</p></details></li>
+</ol>
+</section>
+
+<section class="end" id="more">
+<h2>延伸</h2>
+<ul class="resources">
+  <li><a href="lab.html">试验台：从脚本到系统</a> <span class="muted">— 本章实验用的分类器，以及它的七个版本</span></li>
+  <li><a href="chapter-01.html">第 1 章 从问题到第一个版本</a> <span class="muted">— 问题定义、基线、设计文档和学习曲线</span></li>
+  <li><a href="../06-部署与运维/chapter-03.html">06-部署与运维 第 3 章 可观测性与可靠性</a> <span class="muted">— 告警设计与复盘</span></li>
+  <li><a href="https://papers.nips.cc/paper/5656-hidden-technical-debt-in-machine-learning-systems" target="_blank" rel="noopener">Sculley 等：Hidden Technical Debt in Machine Learning Systems（NeurIPS 2015）</a> <span class="muted">— 本章第 3 节的出处</span></li>
+  <li><a href="https://sre.google/sre-book/postmortem-culture/" target="_blank" rel="noopener">Site Reliability Engineering：Postmortem Culture</a> <span class="muted">— Google SRE 书里讲“对事不对人”的复盘文化的一章</span></li>
+  <li><a href="https://martinfowler.com/bliki/TechnicalDebtQuadrant.html" target="_blank" rel="noopener">Martin Fowler：Technical Debt Quadrant</a> <span class="muted">— 有意的和无意的、谨慎的和鲁莽的四种技术债</span></li>
+  <li><a href="https://arxiv.org/abs/1810.03993" target="_blank" rel="noopener">Mitchell 等：Model Cards for Model Reporting</a> <span class="muted">— 模型说明的原始提案</span></li>
+  <li><a href="https://arxiv.org/abs/1803.09010" target="_blank" rel="noopener">Gebru 等：Datasheets for Datasets</a> <span class="muted">— 数据说明该写什么</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+const D = {"debt":{"cace":{"acc_a":0.48247078464106846,"acc_b":0.48080133555926546,"diff":115,"n":599,"per":[["CNN与Transformer",0.35714285714285715,0.5178571428571429],["张量与自动微分",0.34146341463414637,0.2926829268292683],["性能与分布式",0.5932203389830508,0.4915254237288136],["操作系统",0.3488372093023256,0.32558139534883723],["数据库系统",0.7368421052631579,0.7105263157894737],["数据结构与算法",0.723404255319149,0.6808510638297872],["模块损失与数据",0.09523809523809523,0.23809523809523808],["程序设计-Python与C++",0.54,0.48],["计算机组成原理",0.6730769230769231,0.6346153846153846],["计算机网络",0.7073170731707317,0.6829268292682927],["训练验证与复现",0.410958904109589,0.5068493150684932],["部署与推理",0.3157894736842105,0.22807017543859648]],"drop":"部署与推理","others":513,"changed":6},"code":{"parts":[["模型",63],["数据与划分",61],["配置",39],["训练与实验记录",164],["导出与服务",227],["测试",360],["监控",124],["持续集成",130]],"growth":[["v0",1,30],["v1",2,66],["v2",7,131],["v3",12,327],["v4",15,498],["v5",20,827],["v6",24,1168]]},"feedback":{"rows":[["只用原来的数据",0.41235392320534225],["新数据由人来标",0.48247078464106846],["用模型自己的预测当标签（5 轮）",0.42070116861435725],["只人工复核没把握的一半",0.44908180300500833]],"rounds":[[1,0.47753743760399336,0.42070116861435725],[2,0.47920133111480867,0.42070116861435725],[3,0.47920133111480867,0.42070116861435725],[4,0.47920133111480867,0.42070116861435725],[5,0.47920133111480867,0.42070116861435725]],"kept":0.9968152866242038,"self_acc":1.0,"pool":601,"base":1393,"label_acc_half":0.800332778702163},"new":{"n":1103,"top":[["程序设计-Python与C++",294],["部署与推理",206],["训练验证与复现",158]],"old_acc":0.48247078464106846,"rows":[["加上新课的全部训练章",0.41903171953255425,0.43989071038251365,737],["每门新课只标一章",0.4707846410684474,0.12568306010928962,377]],"new_test":366},"card":"# 模型说明：课程段落分类器 3bf90e0efa1b\n用途      把一段中文课程文字归到 12 门课之一；给出前 3 个候选和置信度\n不要用于  12 门课以外的内容：模型一定会从 12 门课里挑一个，而且置信度不会明显变低\n数据      2593 段，sha256 c63daba585f2；每门课留一整章做测试（599 段）\n模型      1、2、3 个字的 n-gram + 朴素贝叶斯，alpha 0.3，温度 44.8\n指标      测试集准确率 48.2%；前 3 个候选命中 78.6%；关键词规则 46.4%\n最弱的课  模块损失与数据 10%、部署与推理 32%、张量与自动微分 34%\n已知问题  新章节里的专有词汇训练时没见过；“部署与推理”常被分到“性能与分布式”\n代码      652403c0cf52    生成自 artifacts/3bf90e0efa1b/manifest.json"}};
+V.ready(function () {
+  const X = D.debt;
+  const pct = (v, d = 1) => (v * 100).toFixed(d) + "%";
+  const sum = a => a.reduce((s, x) => s + x, 0);
+  function stage(host) {
+    const st = V.h("div", { class: "viz-stage" }); V.$(host).appendChild(st);
+    const tip = V.h("div", { class: "v-tip" }); st.appendChild(tip);
+    return {
+      st,
+      show(ev, html) { tip.innerHTML = html; const bb = st.getBoundingClientRect(); tip.style.left = (ev.clientX - bb.left) + "px"; tip.style.top = (ev.clientY - bb.top) + "px"; tip.classList.add("show"); },
+      hide() { tip.classList.remove("show"); }
+    };
+  }
+  function hover(el, S, html) { el.addEventListener("mousemove", ev => S.show(ev, typeof html === "function" ? html() : html)); el.addEventListener("mouseleave", () => S.hide()); return el; }
+  const ln = (g, x1, y1, x2, y2, cls, extra) => V.s("line", Object.assign({ x1, y1, x2, y2, cls }, extra || {}), g);
+
+  V.chapterMap("#map", { w: 860, h: 200,
+    groups: [{ x: 8, y: 10, w: 420, h: 180, label: "回头看：出过什么事，欠了什么债" }, { x: 440, y: 10, w: 412, h: 180, label: "往前走：让系统持续变好" }],
+    nodes: [
+      { s: 1, x: 110, y: 65, t: "事后复盘", w: 130, cls: "accent" },
+      { s: 2, x: 110, y: 145, t: "技术债", w: 130 },
+      { s: 3, x: 320, y: 105, t: "机器学习特有的债", w: 170 },
+      { s: 4, x: 560, y: 65, t: "持续更新", w: 140 },
+      { s: 5, x: 560, y: 145, t: "文档与交接", w: 140 },
+      { s: 6, x: 760, y: 105, t: "下一步", w: 130, cls: "accent" }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 1, b: 3 }, { a: 3, b: 4 }, { a: 3, b: 5 }, { a: 4, b: 6 }, { a: 5, b: 6 }]
+  });
+
+  /* 第 1 节：五个为什么 */
+  (function () {
+    const host = V.$("#viz-whys");
+    const STEPS = [
+      ["现象", "长段落的分类结果和离线评估对不上", "维护者抽查时发现的。"],
+      ["为什么？", "服务把输入截到了前 128 个字", "措施：去掉截断。只做到这一层，下一次别的改动还会出同样的事。"],
+      ["为什么这样改？", "有人想控制延迟，以为截断不影响结果", "到这里为止都还是“一个人做了一件事”。继续问：为什么一个没被验证的想法能上线？"],
+      ["为什么没被发现？", "发布前只跑单元测试，它只测模型，不测服务", "措施：加冒烟测试，把测试集逐段发给服务，和离线结果比较（试验台 v5）。"],
+      ["为什么服务和离线能不一样？", "预测逻辑写了两份：离线评估一份，服务一份", "措施：预测只保留一份代码，服务和评估都调用它，从结构上消除偏差。"],
+      ["为什么上线后也没发现？", "监控只看错误率和延迟，不看输入和输出的分布", "措施：监控输入长度和预测分布（试验台 v6），和制品里记下的画像比较。"]];
+    let k = 1;
+    const row = V.controls(host);
+    const bNext = V.button(row, "再问一次", () => { k = Math.min(STEPS.length, k + 1); draw(); });
+    V.button(row, "从头开始", () => { k = 1; draw(); });
+    const W = 860, bh = 50, gap = 14, H = STEPS.length * (bh + gap) + 10;
+    const svg = V.svg(host, W, H);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function draw() {
+      V.clear(svg);
+      STEPS.forEach(([q, a, m], i) => {
+        const y = 6 + i * (bh + gap), last = i === k - 1, sys = i >= 3;
+        if (i >= k) {
+          V.text(svg, 140, y + bh / 2, q, "sm mute", "end");
+          V.s("rect", { x: 156, y, width: 560, height: bh, rx: 8, fill: "none", stroke: "var(--border-strong)", "stroke-dasharray": "5 4" }, svg);
+          V.text(svg, 436, y + bh / 2, "？", "sm mute");
+          return;
+        }
+        V.text(svg, 140, y + bh / 2, q, "sm b", "end");
+        V.s("rect", { x: 156, y, width: 560, height: bh, rx: 8, fill: sys ? "var(--blue)" : "var(--text-3)", "fill-opacity": last ? 0.28 : 0.12, stroke: last ? "var(--text)" : "none", "stroke-width": 1.5 }, svg);
+        V.text(svg, 172, y + bh / 2, a, "sm", "start");
+        V.text(svg, 736, y + bh / 2, i === 0 ? "" : sys ? "系统的缺口" : "个人的动作", "xs " + (sys ? "acc" : "mute"), "start");
+        if (i < k - 1) V.s("path", { d: `M436,${y + bh + 2} v${gap - 6} l-4,-4 m4,4 l4,-4`, fill: "none", stroke: "var(--text-3)", "stroke-width": 1.5 }, svg);
+      });
+      out.textContent = STEPS[k - 1][2] + (k === STEPS.length ? " 三条措施（冒烟测试、单一预测路径、分布监控）对应第 3 到第 5 个为什么，就是复盘表里的“改进措施”。" : "");
+      bNext.disabled = k === STEPS.length;
+    }
+    draw();
+  })();
+
+  /* 第 2 节：代码行数 */
+  (function () {
+    const host = V.$("#viz-code"), P = X.code.parts, G = X.code.growth;
+    const S = stage(host);
+    const W = 860, H = 300, top = 24, by = H - 44;
+    const svg = V.svg(S.st, W, H);
+    const total = sum(P.map(p => p[1]));
+    /* 左：各部分 */
+    const ml = 120, lw = 300, rh = (by - top) / P.length, mx = Math.max(...P.map(p => p[1]));
+    const fx = v => ml + v / mx * lw;
+    V.text(svg, ml, top - 12, `v6 各部分，合计 ${total} 行`, "xs mute", "start");
+    P.forEach(([n, v], i) => {
+      const y = top + i * rh;
+      V.text(svg, ml - 10, y + rh / 2, n, "sm" + (i === 0 ? " b" : ""), "end");
+      hover(V.s("rect", { x: ml, y: y + 4, width: fx(v) - ml, height: rh - 8, rx: 3, fill: i === 0 ? "var(--orange)" : "var(--blue)", "fill-opacity": 0.75 }, svg), S, `${n}：${v} 行，占 ${pct(v / total, 0)}`);
+      V.text(svg, fx(v) + 6, y + rh / 2, `${v}（${pct(v / total, 0)}）`, "xs", "start");
+    });
+    /* 右：增长 */
+    const gx0 = 540, gw = 290, gmax = 1200, cw = gw / G.length;
+    const gy = v => by - v / gmax * (by - top);
+    V.text(svg, gx0, top - 12, "各版本的总行数", "xs mute", "start");
+    [0, 400, 800, 1200].forEach(v => { ln(svg, gx0, gy(v), gx0 + gw, gy(v), "v-grid"); V.text(svg, gx0 - 6, gy(v), v, "xs mute", "end"); });
+    G.forEach(([v, nf, n], i) => {
+      const x = gx0 + i * cw;
+      hover(V.s("rect", { x: x + 5, y: gy(n), width: cw - 10, height: by - gy(n), rx: 3, fill: "var(--blue)", "fill-opacity": 0.6 }, svg), S, `${v}：${nf} 个文件，${n} 行`);
+      V.text(svg, x + cw / 2, gy(n) - 9, n, "xs");
+      V.text(svg, x + cw / 2, by + 14, v, "xs mute");
+    });
+  })();
+
+  /* 第 3 节：牵一发而动全身 */
+  (function () {
+    const host = V.$("#viz-cace"), C = X.cace;
+    const S = stage(host);
+    const per = C.per.map(([c, a, b]) => [c, a, b, b - a]).sort((p, q) => p[3] - q[3]);
+    const W = 860, ml = 200, rh = 26, top = 30, H = top + per.length * rh + 30, x0 = 540, sc = 900;
+    const svg = V.svg(S.st, W, H);
+    const fx = d => x0 + d * sc;
+    [-0.2, -0.1, 0, 0.1, 0.2].forEach(d => { ln(svg, fx(d), top - 6, fx(d), top + per.length * rh, d === 0 ? "v-axis" : "v-grid"); V.text(svg, fx(d), top + per.length * rh + 14, (d > 0 ? "+" : "") + Math.round(d * 100), "xs mute"); });
+    V.text(svg, fx(-0.2), top - 16, "← 换了以后变差", "xs mute", "start");
+    V.text(svg, fx(0.2), top - 16, "换了以后变好 →", "xs mute", "end");
+    per.forEach(([c, a, b, d], i) => {
+      const y = top + i * rh;
+      V.text(svg, ml - 10, y + rh / 2, c, "sm", "end");
+      hover(V.s("rect", { x: Math.min(fx(0), fx(d)), y: y + 4, width: Math.max(2, Math.abs(fx(d) - fx(0))), height: rh - 8, rx: 3, fill: d < 0 ? "var(--orange)" : "var(--blue)", "fill-opacity": 0.8 }, svg), S,
+        `${c}<br>alpha 0.3、1 到 3 字：${pct(a)}<br>alpha 0.1、1 到 2 字：${pct(b)}`);
+      V.text(svg, d < 0 ? fx(d) - 6 : fx(d) + 6, y + rh / 2, (d > 0 ? "+" : "") + (d * 100).toFixed(0), "xs", d < 0 ? "end" : "start");
+    });
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    out.textContent = `总准确率 ${pct(C.acc_a)} → ${pct(C.acc_b)}，只差 ${Math.round((C.acc_a - C.acc_b) * C.n)} 段；${C.n} 段里 ${C.diff} 段（${pct(C.diff / C.n, 0)}）的预测变了。`;
+  })();
+
+  /* 第 3 节：反馈回路 */
+  (function () {
+    const host = V.$("#viz-feedback"), F = X.feedback;
+    const S = stage(host);
+    const W = 860, H = 270, top = 44, by = H - 50;
+    const svg = V.svg(S.st, W, H);
+    const panels = [
+      { x: 70, w: 300, title: "新数据的标签对了多少", items: [["人来标", 1], ["模型自己标", F.rounds[0][1]], ["复核没把握的一半", F.label_acc_half]], min: 0, max: 1 },
+      { x: 500, w: 340, title: "重新训练后，测试集准确率", items: F.rows.map(([n, a]) => [n.replace("（5 轮）", ""), a]), min: 0.3, max: 0.5 }];
+    const short = { "只用原来的数据": "不加新数据", "新数据由人来标": "人来标", "用模型自己的预测当标签": "模型自己标", "只人工复核没把握的一半": "复核一半" };
+    panels.forEach(p => {
+      const fy = v => by - (v - p.min) / (p.max - p.min) * (by - top), bw = p.w / p.items.length;
+      V.text(svg, p.x, 12, p.title, "sm b", "start");
+      const step = (p.max - p.min) / 4;
+      for (let v = p.min; v <= p.max + 1e-9; v += step) { ln(svg, p.x, fy(v), p.x + p.w, fy(v), "v-grid"); V.text(svg, p.x - 6, fy(v), pct(v, 0), "xs mute", "end"); }
+      p.items.forEach(([n, v], i) => {
+        const x = p.x + i * bw, nm = short[n] || n;
+        const fill = /自己/.test(nm) ? "var(--orange)" : /人来|复核/.test(nm) ? "var(--blue)" : "var(--text-3)";
+        hover(V.s("rect", { x: x + 8, y: fy(v), width: bw - 16, height: by - fy(v), rx: 3, fill, "fill-opacity": 0.75 }, svg), S, `${n}：${pct(v)}`);
+        V.text(svg, x + bw / 2, fy(v) - 9, pct(v), "xs");
+        V.text(svg, x + bw / 2, by + 14, nm, "xs");
+      });
+    });
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    out.textContent = `新数据 ${F.pool} 段。模型自己标 5 轮，标签的正确率依次是 ` + F.rounds.map(r => pct(r[1])).join("、") + `，测试集准确率一直是 ${pct(F.rounds[F.rounds.length - 1][2])}：第一轮以后就不再变了。第 1 轮标错的段落，${pct(F.kept)} 到最后还错着。`;
+  })();
+
+  /* 第 4 节：新的课 */
+  (function () {
+    const host = V.$("#viz-new"), N = X.new;
+    const S = stage(host);
+    const rows = [["不重新训练", N.old_acc, 0, 0]].concat(N.rows);
+    const W = 860, H = 280, ml = 60, top = 30, by = H - 60, gw = (W - ml - 20) / rows.length;
+    const svg = V.svg(S.st, W, H);
+    const fy = v => by - v * (by - top) / 0.6;
+    [0, 0.2, 0.4, 0.6].forEach(v => { ln(svg, ml, fy(v), W - 20, fy(v), "v-grid"); V.text(svg, ml - 8, fy(v), pct(v, 0), "xs mute", "end"); });
+    [["旧课的测试集（12 门）", "var(--blue)"], ["新课的测试集（6 门）", "var(--orange)"]].forEach(([n, c], k) => { V.s("rect", { x: ml + k * 200, y: 4, width: 12, height: 12, rx: 2, fill: c }, svg); V.text(svg, ml + 18 + k * 200, 10, n, "xs", "start"); });
+    rows.forEach(([n, a, b, m], i) => {
+      const x = ml + i * gw, bw = 70;
+      [[a, "var(--blue)", "旧课"], [b, "var(--orange)", "新课"]].forEach(([v, c, t], j) => {
+        const xx = x + gw / 2 - bw - 4 + j * (bw + 8);
+        hover(V.s("rect", { x: xx, y: fy(v), width: bw, height: Math.max(1, by - fy(v)), rx: 3, fill: c, "fill-opacity": 0.8 }, svg), S, `${n}<br>${t}的测试集：${pct(v)}`);
+        V.text(svg, xx + bw / 2, fy(v) - 9, pct(v), "xs");
+      });
+      V.text(svg, x + gw / 2, by + 16, n, "sm b");
+      V.text(svg, x + gw / 2, by + 34, m ? `新课标注了 ${m} 段` : "不用标注", "xs mute");
+    });
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    out.textContent = `旧模型把 ${N.n} 段新内容全部分到旧课里，最常猜的是 ` + N.top.map(([c, k]) => `${c}（${pct(k / N.n, 0)}）`).join("、") + `。新课测试集 ${N.new_test} 段。`;
+  })();
+
+  /* 第 5 节：模型说明从哪来 */
+  (function () {
+    const host = V.$("#viz-card");
+    const lines = X.card.split("\n");
+    const SRC = [
+      ["auto", "manifest.json 的 fingerprint：模型参数的哈希。换了任何一个参数，编号就变。"],
+      ["human", "人写的，来自设计文档的“目标”。"],
+      ["human", "人写的，来自本章“来了新的课”的实验：旧模型对新内容照样给出不低的置信度。"],
+      ["auto", "manifest.json 的数据哈希，加上对数据的计数和划分方式。"],
+      ["auto", "manifest.json 里的超参数和温度。"],
+      ["auto", "manifest.json 的测试集准确率，加上发布时在测试集上重新算的前 3 个候选命中率和关键词规则基线。"],
+      ["auto", "发布时在测试集上重新算的每门课的准确率，取最低的三门。"],
+      ["human", "人写的，来自第 1 章的混淆矩阵和误差分析。"],
+      ["auto", "manifest.json 的代码哈希：构建这个制品的代码版本。"]];
+    let sel = 2;
+    const holder = V.h("div"); host.appendChild(holder);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function draw() {
+      holder.innerHTML = "";
+      const box = V.h("div", { style: "font: 13.5px/1.6 var(--mono); border:1px solid var(--border); border-radius:8px; overflow:hidden" });
+      lines.forEach((l, i) => {
+        const [kind] = SRC[i] || ["auto"];
+        const d = V.h("div", { style: `padding:5px 12px; cursor:pointer; white-space:pre-wrap; border-left:5px solid var(--${kind === "auto" ? "blue" : "orange"}); background:${i === sel ? "var(--hl-soft)" : "transparent"}` });
+        d.textContent = l;
+        d.addEventListener("click", () => { sel = i; draw(); });
+        box.appendChild(d);
+      });
+      holder.appendChild(box);
+      const [kind, txt] = SRC[sel] || ["auto", ""];
+      out.textContent = (kind === "auto" ? "自动生成：" : "人写的：") + txt.replace(/^人写的，/, "");
+    }
+    draw();
+  })();
+
+  /* 第 6 节：路线图 */
+  (function () {
+    const C = [["01", "命令行与 Linux", "在哪里跑"], ["02", "Git 与协作", "代码怎样变"], ["03", "数据工程", "数据清单 · 划分"], ["04", "实验管理与评测", "实验记录 · 比较"], ["05", "训练规模化", "更大的训练"], ["06", "部署与运维", "服务 · 监控 · 发布"], ["07", "项目实践", "把它们装在一起"]];
+    const NEXT = [["n1", "分布式系统", "一致性 · 容错"], ["n2", "机器学习平台", "特征 · 注册 · A/B"], ["n3", "大模型的工程", "评测 · 检索 · 成本"]];
+    const DIRS = ["01-命令行与Linux", "02-Git与协作", "03-数据工程", "04-实验管理与评测", "05-训练规模化", "06-部署与运维", "07-项目实践"];
+    const nodes = C.map(([id, t, s], i) => ({ id: "c" + id, x: 105 + (i % 2) * 190, y: 72 + Math.floor(i / 2) * 76, w: 160, h: 52, label: t, sub: s, href: "../" + DIRS[i] + "/index.html", cls: i === 6 ? "accent" : "" }));
+    nodes[6].x = 520; nodes[6].y = 148;
+    NEXT.forEach(([id, t, s], i) => nodes.push({ id, x: 755, y: 72 + i * 76, w: 160, h: 52, label: t, sub: s }));
+    V.diagram("#viz-road", { w: 860, h: 290,
+      groups: [{ x: 10, y: 14, w: 400, h: 268, label: "前六门课：系统里的各个部件" }, { x: 428, y: 14, w: 184, h: 268, label: "把它们装在一起" }, { x: 662, y: 14, w: 188, h: 268, label: "之后的方向" }],
+      nodes,
+      edges: [{ a: "c07", b: "n1" }, { a: "c07", b: "n2" }, { a: "c07", b: "n3" }]
+    });
+  })();
+});
+</script>
+</body>
+</html>

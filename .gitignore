@@ -1,0 +1,14 @@
+.venv-pytorch/
+__pycache__/
+*.pyc
+.torch-cache/
+*.pt
+*.pt2
+
+01-计算机科学基础/03-计算机组成原理/视频资料/
+02-PyTorch入门到进阶/data/FashionMNIST/
+学习辅助/旧版备份/
+03-工程实践/07-项目实践/代码示例/lab/*/runs/
+03-工程实践/07-项目实践/代码示例/lab/*/artifacts/
+03-工程实践/07-项目实践/代码示例/lab/*/logs/
+03-工程实践/07-项目实践/代码示例/lab/*/releases/

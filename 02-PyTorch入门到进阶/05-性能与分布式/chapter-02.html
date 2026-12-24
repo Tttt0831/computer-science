@@ -1,0 +1,709 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 2 章 性能分析与优化 · 性能与分布式 · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="05" data-chapter="2">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">性能与分布式 · 第 2 章</p>
+  <h1>性能分析与优化</h1>
+  <p class="lead">第 1 章逐项试了让 GPU 跑得更快的办法。真实项目里的问题往往反过来：程序慢，却不知道慢在哪里。这一章先学测量：一步训练的时间分在哪几段，GPU 上执行了哪些核函数，数据加载有没有拖后腿，一个运算受算力还是受带宽限制；然后再对症下药，包括 torch.compile 背后的算子融合。所有数字都在同一块 RTX 3050 笔记本显卡上实测。</p>
+  <p class="question"><b>核心问题</b>程序慢的时候，怎样找到真正的瓶颈，并在动手之前估出一个优化最多能带来多少好处？</p>
+  <div class="chips"><span class="chip">约 90 分钟</span><span class="chip">6 节</span><span class="chip">交互：阿姆达尔定律 · 优化阶梯 · 核函数时间线 · 数据加载流水线 · 屋顶线 · 算子融合的显存读写 · TorchDynamo 的计算图</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>先测量，再优化</h2>
+<div class="key">优化之前先回答“时间花在哪里”。把一步训练分成取数据、前向、反向、优化器四段，分别计时。然后用<b>阿姆达尔定律</b>估算收益：某一段占总时间的比例是 p，把它加速 s 倍，整体只快 1 / ((1 − p) + p / s) 倍；就算这一段完全不花时间，整体也最多快 1 / (1 − p) 倍。占比小的部分，优化得再好也没用。</div>
+<pre data-lang="py" data-title="用 CUDA 事件给每一段计时（简化自 measure_first.py）">ev = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
+ev[0].record()                             # 在 GPU 的队列里放一个时间标记
+x, y = get()                               # 取数据
+ev[1].record()
+_, loss, _ = model(x, y)                   # 前向
+ev[2].record()
+loss.backward()                            # 反向
+ev[3].record()
+opt.step()                                 # 优化器
+opt.zero_grad(set_to_none=True)
+ev[4].record()
+torch.cuda.synchronize()                   # 等 GPU 做完，再读标记之间的时间
+ms = [ev[i].elapsed_time(ev[i + 1]) for i in range(4)]</pre>
+<p>CUDA 事件和第 1 章的 <code>synchronize()</code> 加 <code>perf_counter()</code> 不同：<code>record()</code> 只是往 GPU 的队列里放一个标记，CPU 不用停下来；GPU 执行到这个标记时记下时刻。所以它量到的是每一段在 GPU 上实际花的时间，而且几乎不打扰程序本身。下面是第 1 章那个 1135 万参数的 GPT，用最朴素的写法（FP32、每步 <code>.item()</code>）训练一步：</p>
+<div class="viz" id="viz-amdahl">
+  <p class="viz-title">阿姆达尔定律：加速一段，整体快多少</p>
+  <p class="viz-hint">上面一条是实测的一步，下面一条是把选中的一段加速以后。选一段，拖动滑块改变加速倍数。数据来自 measure_first.py。</p>
+</div>
+<pre data-lang="out" data-title="measure_first.py 的输出（第 1 部分）">1) 朴素写法（FP32、每步 .item()），B=16、T=256，一步约 200.8 ms：
+   取数据（CPU 上拼批次再搬上 GPU）     0.6 ms   0.3%
+   前向                                56.0 ms  27.9%
+   反向                               132.2 ms  65.8%
+   优化器更新                          12.0 ms   6.0%</pre>
+<p>取数据只占 0.3%：就算让它完全不花时间，整体也只快 1.003 倍。反向占 65.8%，是最值得下手的地方：让它快 2 倍，整体就快 1.49 倍，上限是 2.92 倍。反向用时是前向的 2.36 倍：反向既要算对输入的梯度，又要算对权重的梯度，矩阵乘法的次数是前向的两倍。</p>
+<p>有了这张分布图，再按“每次只改一处、改完再测”的办法往下走：</p>
+<div class="viz" id="viz-ladder">
+  <p class="viz-title">优化阶梯：每一级只比上一级多改一处</p>
+  <p class="viz-hint">逐级播放。蓝色是有效的改动，灰色是几乎没有效果的改动，右边是相对朴素写法的倍数。数据来自 measure_first.py。</p>
+</div>
+<pre data-lang="out" data-title="measure_first.py 的输出（第 2 部分）">2) 优化阶梯（每级在上一级基础上只改一处；60 步的平均）：
+   朴素写法               205.5 ms/步   19.9 千词元/秒  是朴素写法的 1.00 倍
+   不再每步 .item()       209.8 ms/步   19.5 千词元/秒  是朴素写法的 0.98 倍
+   打开 TF32              127.7 ms/步   32.1 千词元/秒  是朴素写法的 1.61 倍
+   BF16 自动混合精度       77.9 ms/步   52.6 千词元/秒  是朴素写法的 2.64 倍
+   融合的 AdamW            75.2 ms/步   54.5 千词元/秒  是朴素写法的 2.73 倍
+   数据放在显存里          75.3 ms/步   54.4 千词元/秒  是朴素写法的 2.73 倍</pre>
+<p>六级里有两级几乎没有效果。去掉每步的 <code>.item()</code> 以后一步是 209.8 ms，比朴素写法的 205.5 ms 还多 2%，这和笔记本显卡频率的起伏是同一个量级；把数据放进显存也没有变化（75.2 → 75.3 ms）。原因下一节的时间线会给出：GPU 一直是满的，CPU 每步停下来等它一次、或者多花零点几毫秒准备数据，都不影响总时间。真正起作用的是让矩阵乘法变快的两级：TF32 省了 82.1 ms（39%），BF16 又省了 49.8 ms（39%）。最后是朴素写法的 2.73 倍。</p>
+<div class="note" data-label="测量的规矩">① 先预热，再计时；② 停表前同步，或者用 CUDA 事件；③ 测多步取平均，或者多测几次取中位数；④ 每次只改一处，改完立刻再测；⑤ 要比较的几种写法，在同一次运行里、相同的条件下测。笔记本显卡升温后会降频，同一段代码前后相差几个百分点很常见，比这更小的差别不要当真。</div>
+</section>
+
+<section class="sec">
+<h2>Profiler：看清每个算子</h2>
+<div class="key">分段计时只告诉你哪一段慢。<code>torch.profiler</code> 更细：它记录 CPU 上调用的每个 PyTorch 算子（如 <code>aten::mm</code>）、GPU 上执行的每个<b>核函数</b>，以及两者的对应关系。用 <code>schedule</code> 跳过前几步、只记录稳定以后的几步；用 <code>record_function</code> 给一段代码起名字。结果可以汇总成表，也可以导出成时间线。</div>
+<pre data-lang="py" data-title="torch.profiler 的基本用法（profile_step.py 用的就是这几行）">from torch.profiler import ProfilerActivity, profile, record_function, schedule
+
+with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+             schedule=schedule(wait=0, warmup=2, active=3, repeat=1)) as prof:
+    for _ in range(5):
+        with record_function("step"):      # 给一段代码起名字，时间线上能看到
+            step()
+        prof.step()                        # 告诉 profiler 一步结束了
+print(prof.key_averages().table(sort_by="self_device_time_total", row_limit=10))
+prof.export_chrome_trace("trace.json")     # 时间线，拖进 ui.perfetto.dev 查看</pre>
+<p>被测的是优化阶梯最后一级的写法（BF16、融合的 AdamW、数据在显存里）。先看按算子的汇总，“每步 ms”是这个算子在 GPU 上自己花的时间：</p>
+<pre data-lang="out" data-title="profile_step.py 的输出（第 1 部分）">1) 3 步里 GPU 上的用时，按算子排序（共 68.5 ms/步）：
+   算子                                    每步 ms    占比   每步调用次数
+   aten::mm                                 22.88   33.4%      51
+   aten::addmm                              10.01   14.6%      24
+   aten::_fused_adamw_                       7.32   10.7%       1
+   aten::_efficient_attention_backward       6.88   10.0%       6
+   aten::copy_                               4.41    6.4%     138
+   aten::native_layer_norm_backward          2.99    4.4%      13
+   aten::sum                                 1.58    2.3%      25
+   aten::native_layer_norm                   1.52    2.2%      13
+   aten::_efficient_attention_forward        1.51    2.2%       6
+   aten::add_                                1.51    2.2%      13</pre>
+<p>线性层的矩阵乘法（<code>aten::mm</code> 和 <code>aten::addmm</code>）一共占 48%。前向的 24 次 <code>addmm</code> 是带偏置的线性层；反向时每个线性层要做两次 <code>mm</code>（对输入、对权重各一次），25 个线性层就是 50 次，加上前向里没有偏置的输出层 1 次，正好 51 次。其次是优化器（10.7%）和注意力的反向（10.0%）。<code>aten::copy_</code> 每步调用 138 次，大多来自 autocast：前向时把 FP32 的权重转成 BF16 副本，反向时再把梯度转回 FP32。</p>
+<p>算子表说明了“谁最费时”，时间线则说明“GPU 有没有闲着”。下面是这一步里 GPU 上的全部核函数，按类别分行：</p>
+<div class="viz" id="viz-trace">
+  <p class="viz-title">一步训练的核函数时间线</p>
+  <p class="viz-hint">每个小矩形是一个核函数。切换放大倍数，拖动滑块移动窗口；把鼠标移到一个核函数上，看它的名字和用时。数据来自 profile_step.py 导出的时间线。</p>
+</div>
+<pre data-lang="out" data-title="profile_step.py 的输出（第 2 部分）">2) 最后一步：407 个核函数，首尾跨度 71.2 ms，GPU 忙碌 68.9 ms（97%）
+   按阶段：前向 19.5 ms，反向 42.0 ms，优化器 7.3 ms
+   矩阵乘法         33.19 ms  48.2%    75 个核函数
+   逐元素           11.06 ms  16.1%   206 个核函数
+   注意力            8.44 ms  12.3%    12 个核函数
+   优化器            7.31 ms  10.6%     3 个核函数
+   LayerNorm         4.54 ms   6.6%    39 个核函数
+   其他              3.62 ms   5.3%    68 个核函数
+   softmax 与损失    0.69 ms   1.0%     4 个核函数
+   时间线已保存到 trace.json（在系统临时目录里），可以拖进 ui.perfetto.dev 查看</pre>
+<p>最关键的数字是 97%：从这一步第一个核函数开始到最后一个结束的 71.2 ms 里，GPU 有 68.9 ms 在干活。所以 CPU 一直跑在 GPU 前面，GPU 的队列里总有活等着，这正是去掉 <code>.item()</code>、把数据放进显存都没用的原因。最大的空隙在反向和优化器之间（放大后能看到，约 0.9 ms）。反向 42.0 ms，约是前向 19.5 ms 的 2.1 倍。核函数的数量和用时差别很大：矩阵乘法只有 75 个核函数，却占了 48.2% 的时间；逐元素运算有 206 个，只占 16.1%。</p>
+<div class="note" data-label="profiler 自己也花时间">打开 profiler 后程序会变慢一些，所以只记录几步，而且先 <code>warmup</code> 几步再开始记。这里的 71.2 ms 只算核函数的跨度，和第 1 节的 75.3 ms/步也不是同一次运行，两者相差几毫秒是正常的。</div>
+<div class="tip"><code>record_function</code> 的名字最好用英文：在 Windows 上导出时间线时，中文名会变成 unknown。核函数的名字是 C++ 编译后的名字（以 <code>_ZN</code> 开头），能从里面认出 <code>gemm</code>、<code>elementwise</code>、<code>layer_norm</code> 这样的关键词。</div>
+</section>
+
+<section class="sec">
+<h2>数据加载瓶颈</h2>
+<div class="key"><code>DataLoader</code> 默认 <code>num_workers=0</code>：主进程自己逐个读取样本、做数据增强、拼成批次，这段时间里它不能做别的。<code>num_workers=k</code> 会启动 k 个工作进程并行准备批次，主进程只取走现成的。判断数据加载是不是瓶颈，分别测<b>只加载数据</b>和<b>只训练模型</b>的速度：两者一起跑时，速度取决于慢的那个。</div>
+<pre data-lang="py" data-title="DataLoader 和性能有关的参数">loader = DataLoader(ds, batch_size=256, shuffle=True,
+                    num_workers=4,            # 4 个工作进程并行准备批次
+                    pin_memory=True,          # 批次放进锁页内存
+                    persistent_workers=True,  # 一轮结束后不关闭工作进程
+                    prefetch_factor=2)        # 每个工作进程最多提前准备 2 个批次</pre>
+<p>dataloader_bench.py 用 FashionMNIST 加上随机裁剪和随机旋转（在 CPU 上逐张做），训练一个小卷积网络。这个任务的模型很小、数据增强相对很重，正好用来看数据加载：</p>
+<div class="viz" id="viz-loader">
+  <p class="viz-title">工作进程准备批次，GPU 取走训练</p>
+  <p class="viz-hint">上面是实测的吞吐。下面按实测速度画出前 600 ms（不含启动工作进程的时间）：每个工作进程准备一批要多久，由“只加载数据”的吞吐算出；GPU 一行里浅红色是空闲。数据来自 dataloader_bench.py。</p>
+</div>
+<pre data-lang="out" data-title="dataloader_bench.py 的输出">1) 只训练模型（同一个批次反复用）：   9785 张/秒
+
+2) 工作进程   只加载数据    加载 + 训练    第一个批次要等
+      0          2931 张/秒     2706 张/秒     0.09 秒
+      1          3227 张/秒     3150 张/秒     4.13 秒
+      2          5198 张/秒     4718 张/秒     5.21 秒
+      4          8564 张/秒     8376 张/秒     5.72 秒
+
+   一起跑时，速度取决于两者中慢的那个：数据跟不上时，GPU 在等。</pre>
+<p>GPU 每秒能训练 9785 张图，而主进程每秒只能准备 2931 张。0 个工作进程时，加载 + 训练是 2706 张/秒，GPU 有 72% 的时间在等数据。4 个工作进程把准备速度提到 8564 张/秒，加载 + 训练到 8376 张/秒，GPU 只等 14%。工作进程并不是越多越好：一个工作进程准备一批要 79 ms，4 个同时跑时每个要 120 ms，因为它们和主进程抢的是同一台机器的 8 个 CPU 线程。</p>
+<p>代价是启动时间。在 Windows 上，每个工作进程是一个全新的 Python 进程，要重新导入脚本、重新打开数据集，所以第一个批次要等 4 到 6 秒，而且脚本必须写 <code>if __name__ == "__main__":</code>，否则工作进程导入脚本时会再启动一轮训练。Linux 上默认用 fork 复制主进程，启动快得多。<code>persistent_workers=True</code> 让工作进程在两轮之间不退出，只付一次启动的代价。</p>
+<div class="tip">数据跟不上时，按代价从小到大试：加工作进程；把耗时的预处理（解码、缩放）提前离线做完，存成现成的张量；把数据增强搬到 GPU 上批量做；数据集小的话，像第 1 节那样整个放进显存。</div>
+</section>
+
+<section class="sec">
+<h2>算力与带宽：屋顶线模型</h2>
+<div class="key">一个运算的用时受两样东西限制：<b>算力</b>（每秒多少次浮点运算）和<b>显存带宽</b>（每秒能读写多少字节）。<b>算术强度</b> = 浮点运算次数 ÷ 读写显存的字节数。强度低的运算，算得再快也要等数据，能达到的速度 = 强度 × 带宽；强度高的运算才能接近峰值算力。两段的交点叫<b>拐点</b>，强度 = 峰值算力 ÷ 峰值带宽。</div>
+<p>先测出这块显卡的两个峰值：带宽用拷贝一个 256 MB 的张量来测（读一遍、写一遍），算力用 FP16 的 4096 × 4096 矩阵乘法来测。</p>
+<pre data-lang="out" data-title="roofline.py 的输出（第 1 部分）">1) 峰值带宽 151.9 GB/s（拷贝 256 MB），峰值算力 9.34 TFLOP/s（FP16 4096 矩阵乘法）
+   拐点：算术强度 61 FLOP/字节。低于它受带宽限制，高于它受算力限制</pre>
+<p>拐点 61 的意思是：从显存每读写一个字节，至少要做 61 次浮点运算，才能让计算单元不必等数据。逐元素加法 <code>x + y</code> 读两个 FP16、写一个，共 6 字节，只做 1 次加法，强度是 1/6 ≈ 0.17，差得很远。M × K 乘 K × N 的矩阵乘法做 2MKN 次运算，至少读写 2(MK + KN + MN) 个字节，矩阵越大越“方”，强度越高。</p>
+<div class="viz" id="viz-roof">
+  <p class="viz-title">屋顶线：每个运算能跑多快</p>
+  <p class="viz-hint">两个坐标轴都是对数刻度。蓝线是“屋顶”：左边斜线受带宽限制，右边水平线受算力限制。橙点是实测；拖动滑块或点一个橙点看详情。下一行可以输入任意矩阵乘法的形状 m × k · k × n，紫色菱形是它的屋顶。数据来自 roofline.py。</p>
+</div>
+<p>下表里“强度”的单位是 FLOP/字节，“屋顶”是这个强度下最多能达到的 TFLOP/s，“占屋顶”是实测速度占屋顶的比例。</p>
+<pre data-lang="out" data-title="roofline.py 的输出（第 2 部分）">2) 运算                                   强度    用时 μs  TFLOP/s    屋顶  占屋顶
+   逐元素加法 x + y                       0.17     1308.5   0.0256  0.0253    101%
+   乘加 x * y + z                         0.25     1736.5   0.0386  0.0380    102%
+   矩阵 × 向量 1×4096 · 4096×4096         1.00      247.6    0.136   0.152     89%
+   16×4096 · 4096×4096                   15.88      250.7     2.14    2.41     89%
+   128×4096 · 4096×4096                 120.47      448.1     9.58    9.34    103%
+   GPT 的 MLP 层 4096×384 · 384×1536    285.77      626.3     7.71    9.34     83%
+   注意力 B16 H6 T256 d64（因果）        64.00      169.8     4.74    9.34     51%
+   方阵 1024                            341.33      271.5     7.91    9.34     85%
+   方阵 4096                           1365.33    15248.4     9.01    9.34     96%</pre>
+<p>左下角的逐元素加法和乘加，强度只有 0.17 和 0.25，速度只有 0.0256 和 0.0386 TFLOP/s，不到峰值算力的 0.5%，却已经顶到了它们的屋顶（101% 和 102%，超过 100% 是因为屋顶本身也是测出来的）。受带宽限制的运算，换更快的算法没有用，只能想办法<b>少读写</b>。</p>
+<p>三个 4096 × 4096 矩阵的乘法最值得细看。1 行（矩阵乘向量）用时 247.6 μs，16 行用时 250.7 μs，工作量是 16 倍，时间几乎不变：两者都要把 32 MB 的大矩阵完整读一遍，时间花在读矩阵上。128 行时强度 120.47，越过拐点，达到 9.58 TFLOP/s。这就是“批处理”的道理：同一份权重，一次喂给它更多行，每行分摊的读权重的代价就更小。阶段 06 里大模型逐个词元生成时，每一步正是“矩阵乘向量”，所以要把很多请求凑成一批。</p>
+<p>算力受限的一侧，GPT 的 MLP 层达到屋顶的 83%，1024 方阵 85%，4096 方阵 96%：矩阵越大，越容易把张量核心喂饱。注意力只有 51%：除了两次矩阵乘法，它还要做缩放、掩码和 softmax，这些不算在运算量里，却要花时间；本机的 PyTorch 也没有编译 FlashAttention，用的是另一种显存高效的实现。128 行那一项超过了 100%，说明 4096 方阵的那次测量不是真正的峰值：笔记本显卡的频率一直在变，“峰值”只是一个估计。</p>
+<div class="note" data-label="强度和数据类型">同一个运算，换成 FP32 字节数翻倍，强度减半；换成 INT8 字节数减半，强度翻倍。所以低精度对带宽受限的运算也有帮助：不是因为算得快，而是因为要搬的字节少了。阶段 06 的量化就是利用这一点。</div>
+</section>
+
+<section class="sec">
+<h2>torch.compile：算子融合</h2>
+<div class="key">一串逐元素运算，每一个都是一个单独的核函数：把整个张量从显存读出来，算一下，再写回显存，下一个核函数再读出来。<b>算子融合</b>把它们合成一个核函数：输入只读一次，中间结果留在寄存器里，输出只写一次。<code>torch.compile</code> 会自动做这件事：TorchDynamo 把 Python 代码捕获成计算图，Inductor 把图里能合并的运算融合，生成新的核函数。</div>
+<pre data-lang="py" data-title="fusion.py（节选）：手写的 GELU 和自己写的融合核函数">def gelu_by_hand(x):                       # 8 个运算，每个都是一个单独的核函数
+    return 0.5 * x * (1 + torch.tanh(0.7978845608 * (x + 0.044715 * x ** 3)))
+
+
+fused_bias_gelu = torch.cuda.jiterator._create_jit_fn(   # 运行时编译一个核函数
+    "template &lt;typename T&gt; T f(T x, T b) {"
+    "  float y = float(x) + float(b);"                     # 每个线程处理一个元素
+    "  float u = 0.7978845608f * (y + 0.044715f * y * y * y);"
+    "  return T(0.5f * y * (1.0f + tanhf(u)));"            # 只写回最终结果
+    "}")</pre>
+<p><code>jiterator</code> 是 PyTorch 自带的一个小工具：给它一段 C++ 写的逐元素函数，它在运行时编译成一个 GPU 核函数。这里用它代替本机用不了的 Inductor，演示融合本身。</p>
+<div class="viz" id="viz-fuse">
+  <p class="viz-title">每个核函数都要读写显存</p>
+  <p class="viz-hint">逐步播放，看每个核函数从显存读哪些张量、写回哪个。切换四种写法比较读写总量。蓝色是读，橙色是写；灰掉的中间结果已经用不到了。数据来自 fusion.py。</p>
+</div>
+<pre data-lang="out" data-title="fusion.py 的输出（第 1 部分）">1) 16M 个 FP16 元素（每个张量 32 MB），实测显存带宽 151.8 GB/s：
+   写法                       核函数    读写显存   按带宽估算     实测
+   手写 GELU（8 个小运算）        8      576 MB      3980 μs     3961 μs
+   F.gelu（一个核函数）           1       64 MB       442 μs      443 μs
+   加偏置 + F.gelu                2      160 MB      1106 μs     1101 μs
+   加偏置 + GELU 融合成一个       1       96 MB       663 μs      659 μs
+   融合核函数和 PyTorch 结果的最大差 0.0039（FP16 的舍入）</pre>
+<p>手写 GELU 的 8 个核函数一共读写 576 MB，按实测带宽估算要 3980 μs，实测 3961 μs；<code>F.gelu</code> 是一个现成的核函数，只读一次、写一次（64 MB），443 μs，快了约 9 倍。加偏置再 GELU 要两个核函数（1101 μs），融合成一个后是 659 μs，快了 1.67 倍。四种写法的估算和实测相差都不到 1%：逐元素运算的时间几乎全花在读写显存上，计算本身可以忽略。融合的收益也就可以直接从字节数算出来。</p>
+<p>手写融合核函数既麻烦又容易出错。<code>torch.compile</code> 把这件事自动化了，用法只有一行：</p>
+<pre data-lang="py" data-title="torch.compile 的用法">model = torch.compile(model)               # 第一次调用时捕获并编译
+_, loss, _ = model(x, y)                   # 用法不变；反向也会被编译</pre>
+<div class="viz" id="viz-compile">
+  <p class="viz-title">torch.compile 的几个阶段，以及“图断开”</p>
+  <p class="viz-hint">上面是编译的流程。下面切换两个例子：左边是代码（GPT 的有简化），右边是 TorchDynamo 捕获到的计算图。数据来自 fusion.py 里的 <code>torch._dynamo.explain</code>。</p>
+</div>
+<pre data-lang="out" data-title="fusion.py 的输出（第 2、3 部分）">2) TorchDynamo 捕获 GPT 的前向：1 张图，97 个运算，断开 0 次
+   含 .item() 的函数：2 张图，断开 1 次，原因：Tensor.item
+
+3) torch.compile 失败：TritonMissing
+   Cannot find a working triton installation.</pre>
+<p>TorchDynamo 把 GPT 的整个前向捕获成 1 张图、97 个运算（包括 <code>view</code>、<code>transpose</code> 这些改形状的运算），<code>for</code> 循环被展开成 6 个块。含 <code>.item()</code> 的函数被切成 2 张图：<code>.item()</code> 要把一个数取回 Python，后面的 <code>if</code> 由 Python 决定走哪条路，图只能在这里断开。图断开以后，两张图各自编译，中间回到 Python 执行，融合的机会就少了。用 <code>torch._dynamo.explain</code> 可以找出断开的位置和原因。</p>
+<p>第 3 部分失败了：Inductor 为 GPU 生成的是 Triton 写的核函数，而 Triton 官方只提供 Linux 版本，本机没有安装。在装了 Triton 的 Linux 机器上，同样的代码可以直接运行。</p>
+<div class="warn">编译不是免费的：第一次调用要花几十秒甚至几分钟；输入形状变化（比如最后一个批次更小）可能触发重新编译。所以 <code>torch.compile</code> 适合形状固定、要跑很多步的训练和推理，不适合只跑几次的脚本。<code>mode="reduce-overhead"</code> 还会用 CUDA Graphs 把一串核函数录下来一次发射，减少 CPU 发射核函数的开销，对大量小核函数的模型很有用。</div>
+</section>
+
+<section class="sec">
+<h2>一份优化清单</h2>
+<div class="key">优化的顺序：<b>先测量</b>，找到占时间最多的部分；<b>判断类型</b>，是数据跟不上、CPU 发射跟不上，还是 GPU 上的计算本身慢，计算是受算力还是受带宽限制；<b>对症下药</b>，每次只改一处；<b>再测量</b>，确认改动真的有用，再找下一个瓶颈。</div>
+<table>
+  <tr><th style="width:8.5em">现象</th><th>怎样确认</th><th>对策</th><th style="width:12em">本章实测</th></tr>
+  <tr><td>数据加载跟不上</td><td>只加载数据的速度低于只训练的速度；时间线上 GPU 有大段空白，CPU 在 <code>DataLoader</code> 里</td><td>加工作进程、<code>pin_memory</code>、<code>persistent_workers</code>；预处理离线做；增强搬到 GPU</td><td>0 → 4 个工作进程：2706 → 8376 张/秒</td></tr>
+  <tr><td>不必要的同步</td><td>训练循环里每步都有 <code>.item()</code>、<code>.cpu()</code>、<code>print(tensor)</code></td><td>在 GPU 上累加，每隔 N 步取一次</td><td>GPU 已经满载，去掉后没有变化</td></tr>
+  <tr><td>CPU 发射跟不上</td><td>时间线上核函数又小又多，之间有空隙，GPU 忙碌比例低</td><td>加大批次；算子融合；<code>torch.compile</code>；CUDA Graphs</td><td>本章的 GPT 忙碌 97%，不是瓶颈</td></tr>
+  <tr><td>矩阵乘法占大头</td><td>算子表里 <code>mm</code>、<code>addmm</code>、卷积占比高</td><td>TF32；BF16 / FP16 混合精度；矩阵的边长取 8 的倍数</td><td>TF32 是 1.61 倍，再加 BF16 是 2.64 倍</td></tr>
+  <tr><td>逐元素运算占大头</td><td>算子表里大量 <code>add</code>、<code>mul</code>、激活函数；在屋顶线上贴着带宽线</td><td>算子融合；<code>torch.compile</code>；用现成的融合实现</td><td>加偏置 + GELU：1101 → 659 μs</td></tr>
+  <tr><td>优化器慢</td><td>算子表里优化器占比高，有大量小核函数</td><td><code>fused=True</code> 或 <code>foreach=True</code></td><td>77.9 → 75.2 ms/步</td></tr>
+  <tr><td>显存不够</td><td>OOM，或者只能用很小的批次</td><td>第 1 章：混合精度、激活检查点、梯度累积；第 3 章：分片</td><td>见第 1 章</td></tr>
+</table>
+<p>这一章的 GPT 走完一遍清单以后，GPU 忙碌 97%，矩阵乘法占一半，剩下的大头是注意力和逐元素运算。要继续提速，下一步就是 <code>torch.compile</code>（融合逐元素运算）和 FlashAttention（融合注意力，第 4 节里它只达到屋顶的 51%）。再往后，一张卡的潜力就挖得差不多了，要靠更多的卡，这是第 3 章的内容。</p>
+<div class="tip">别一上来就优化。先确认程序是对的，再测出瓶颈；每个改动都要有测量结果支持，并且确认它不改变训练的结果（比如损失曲线和改动前一致）。</div>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>先测量</b>用 CUDA 事件分段计时；阿姆达尔定律给出优化一段的收益上限 1 / (1 − p)。每次只改一处，改完再测。</div>
+  <div><b>Profiler</b>算子表看谁最费时；时间线看 GPU 有没有闲着。GPU 满载时，CPU 那边的小改动没有用。</div>
+  <div><b>数据加载</b>分别测只加载和只训练，一起跑时取决于慢的那个。工作进程并行准备批次，但启动有代价。</div>
+  <div><b>屋顶线</b>强度 = 运算次数 ÷ 字节数。低于拐点受带宽限制，只能少读写；高于拐点才能接近峰值算力。</div>
+  <div><b>算子融合</b>一串逐元素运算合成一个核函数，中间结果不进显存。用时 ≈ 字节数 ÷ 带宽，收益可以直接算出来。</div>
+  <div><b>torch.compile</b>Dynamo 捕获计算图，Inductor 融合并生成核函数。<code>.item()</code> 这类操作会让图断开。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>一步训练 200 ms，其中数据加载占 20 ms。把数据加载加速 10 倍，整体快多少？就算数据加载完全不花时间，整体最多快多少？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>p = 20 / 200 = 0.1。加速 10 倍：1 / (0.9 + 0.1 / 10) = 1 / 0.91 ≈ 1.10 倍，一步从 200 ms 变成 182 ms。上限是 1 / (1 − 0.1) ≈ 1.11 倍（180 ms）。剩下 90% 的时间没有动，整体就不可能快过 1.11 倍。</div></details></li>
+  <li><p>FP32 的 ReLU：每个元素读 4 字节、写 4 字节，做 1 次比较。它的算术强度是多少？在本机的屋顶线上（带宽 151.9 GB/s）最多能达到多少 TFLOP/s？处理 1 亿个元素至少要多久？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>强度 = 1 / 8 = 0.125 FLOP/字节，远低于拐点 61，受带宽限制。屋顶 = 0.125 × 151.9 GB/s ≈ 19 GFLOP/s = 0.019 TFLOP/s，约是峰值算力的 0.2%。1 亿个元素要读写 8 × 10<sup>8</sup> 字节，至少 8 × 10<sup>8</sup> / (151.9 × 10<sup>9</sup>) ≈ 5.3 ms。换成 FP16，字节数减半，时间也减半。</div></details></li>
+  <li><p>你 profile 一个训练程序，发现 GPU 忙碌只有 40%，时间线上核函数之间有很多空隙。可能是什么原因？怎样进一步确认？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>GPU 在等 CPU。看时间线上 CPU 那一行在空隙里做什么：① 停在 <code>DataLoader</code> 的 <code>__next__</code> 里，说明数据加载跟不上，单独测“只加载数据”的速度来确认；② 停在 <code>cudaStreamSynchronize</code> 或 <code>.item()</code> 上，说明有不必要的同步；③ 一直在发射核函数、核函数又小又多，说明 Python 和发射开销跟不上，可以加大批次、做融合、用 <code>torch.compile</code> 或 CUDA Graphs。对症改完后，再看忙碌比例有没有上去。</div></details></li>
+  <li><p>16M 个 FP16 元素，算 <code>(x + b).relu() * 2</code>。分成三个核函数和融合成一个，各要读写多少 MB 显存？按 151.8 GB/s 估算各要多久？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>每个张量 32 MB。分开：加法读 2 写 1，ReLU 读 1 写 1，乘法读 1 写 1，一共 7 × 32 = 224 MB，约 224 × 2<sup>20</sup> / (151.8 × 10<sup>9</sup>) ≈ 1547 μs。融合：读 x 和 b、写结果，3 × 32 = 96 MB，约 663 μs，快 2.33 倍。和第 5 节的 GELU 一样，运算本身几乎不花时间。</div></details></li>
+  <li><p>B 个词元经过一个 4096 × 4096 的 FP16 线性层（B × 4096 乘 4096 × 4096）。B 至少多大，这个乘法才从带宽受限变成算力受限？本机的拐点按 9.34 TFLOP/s ÷ 151.9 GB/s 算。<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>运算次数 2 · B · 4096²，字节数 2 · (4096B + 4096² + 4096B) = 2 · 4096 · (2B + 4096)，强度 = 4096B / (2B + 4096)。拐点 = 9.34 × 10<sup>12</sup> / (151.9 × 10<sup>9</sup>) ≈ 61.5。令 4096B / (2B + 4096) = 61.5，得 B = 61.5 × 4096 / (4096 − 123) ≈ 63。B = 1 时强度只有 1，B = 16 时 15.88，B = 128 时 120.47，和第 4 节的实测一致。所以大模型逐个词元生成时，一批凑上几十个请求，速度几乎是白送的。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/measure_first.py">measure_first.py</a> <span class="muted">— 用 CUDA 事件分段计时；优化阶梯，每级只改一处</span></li>
+  <li><a href="代码示例/profile_step.py">profile_step.py</a> <span class="muted">— torch.profiler：按算子汇总、导出时间线、按类别和阶段统计核函数</span></li>
+  <li><a href="代码示例/dataloader_bench.py">dataloader_bench.py</a> <span class="muted">— 只加载、只训练、一起跑；0、1、2、4 个工作进程</span></li>
+  <li><a href="代码示例/roofline.py">roofline.py</a> <span class="muted">— 测峰值带宽和峰值算力；一组运算在屋顶线上的位置</span></li>
+  <li><a href="代码示例/fusion.py">fusion.py</a> <span class="muted">— 手写 GELU 与融合核函数的显存读写；TorchDynamo 的计算图与图断开</span></li>
+  <li><a href="https://pytorch.org/docs/stable/profiler.html" target="_blank" rel="noopener">PyTorch 文档：torch.profiler</a> <span class="muted">— schedule、record_function、导出时间线</span></li>
+  <li><a href="https://pytorch.org/tutorials/recipes/recipes/tuning_guide.html" target="_blank" rel="noopener">PyTorch 教程：Performance Tuning Guide</a> <span class="muted">— 官方整理的一份优化清单</span></li>
+  <li><a href="https://pytorch.org/tutorials/intermediate/torch_compile_tutorial.html" target="_blank" rel="noopener">PyTorch 教程：Introduction to torch.compile</a> <span class="muted">— 用法、图断开、编译模式</span></li>
+  <li><a href="https://pytorch.org/docs/stable/data.html" target="_blank" rel="noopener">PyTorch 文档：torch.utils.data</a> <span class="muted">— DataLoader 的工作进程、锁页内存、预取</span></li>
+  <li><a href="https://ui.perfetto.dev" target="_blank" rel="noopener">Perfetto UI</a> <span class="muted">— 打开 profiler 导出的 trace.json</span></li>
+  <li><a href="https://doi.org/10.1145/1498765.1498785" target="_blank" rel="noopener">Williams、Waterman、Patterson：Roofline</a> <span class="muted">— 屋顶线模型的原始论文</span></li>
+  <li><a href="https://horace.io/brrr_intro.html" target="_blank" rel="noopener">Horace He：Making Deep Learning Go Brrrr From First Principles</a> <span class="muted">— 算力、带宽、开销三种瓶颈</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script src="../assets/pt.js"></script>
+<script>
+const D = {"dataloader_bench":{"gpu":9785,"rows":[[0,2931,2706,0.09],[1,3227,3150,4.13],[2,5198,4718,5.21],[4,8564,8376,5.72]]},"fusion":{"bw":151.8,"rows":[["手写 GELU（8 个小运算）",8,576,3980,3961],["F.gelu（一个核函数）",1,64,442,443],["加偏置 + F.gelu",2,160,1106,1101],["加偏置 + GELU 融合成一个",1,96,663,659]],"compile":false},"measure_first":{"total":200.8,"phases":[["取数据（CPU 上拼批次再搬上 GPU）",0.6,0.3],["前向",56.0,27.9],["反向",132.2,65.8],["优化器更新",12.0,6.0]],"ladder":[["朴素写法",205.5],["不再每步 .item()",209.8],["打开 TF32",127.7],["BF16 自动混合精度",77.9],["融合的 AdamW",75.2],["数据放在显存里",75.3]]},"profile_step":{"top":[["aten::mm",22.88,51],["aten::addmm",10.01,24],["aten::_fused_adamw_",7.32,1],["aten::_efficient_attention_backward",6.88,6],["aten::copy_",4.41,138],["aten::native_layer_norm_backward",2.99,13],["aten::sum",1.58,25],["aten::native_layer_norm",1.52,13],["aten::_efficient_attention_forward",1.51,6],["aten::add_",1.51,13]],"span":71184,"busy":{"逐元素":11065,"其他":3621,"LayerNorm":4545,"矩阵乘法":33186,"注意力":8442,"softmax 与损失":693,"优化器":7314},"ph":{"其他":8,"前向":19542,"反向":41994,"优化器":7321},"kern":[[0.0,3.9,"逐元素","其他","_ZN2at6native60_GLOBAL__N__59fcb835_27_DistributionRandomKernel_cu_34a"],[6.0,4.4,"逐元素","其他","_ZN2at6native18elementwise_kernelILi128ELi2EZNS0_22gpu_kernel_impl_noc"],[12.4,8.1,"逐元素","前向","_ZN2at6native24index_elementwise_kernelILi128ELi4EZNS0_16gpu_index_ker"],[23.1,2.9,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi2ENS0_21CUDAFunctorOnSe"],[28.1,6.1,"逐元素","前向","_ZN2at6native24index_elementwise_kernelILi128ELi4EZNS0_16gpu_index_ker"],[36.2,122.8,"其他","前向","_ZN2at6native44_GLOBAL__N__516f300d_11_Indexing_cu_2a2c434e21indexSele"],[161.3,2.8,"逐元素","前向","_ZN50_GLOBAL__N__2530b397_17_RangeFactories_cu_4cc9e74429elementwise_k"],[166.7,11.3,"其他","前向","_ZN2at6native44_GLOBAL__N__516f300d_11_Indexing_cu_2a2c434e21indexSele"],[179.9,93.5,"逐元素","前向","_ZN2at6native18elementwise_kernelILi128ELi2EZNS0_22gpu_kernel_impl_noc"],[275.4,101.8,"其他","前向","_ZN2at6native43_GLOBAL__N__23f31f85_10_Dropout_cu_0e96ed3824fused_drop"],[379.5,121.5,"LayerNorm","前向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f28"],[503.8,3.4,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[509.2,20.0,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[531.5,63.5,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[597.1,418.9,"矩阵乘法","前向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_relu_f2f_stages_32x1_tn"],[1018.9,258.9,"注意力","前向","_Z40fmha_cutlassF_bf16_aligned_64x64_rf_sm80N22PyTorchMemEffAttention1"],[1280.0,3.7,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[1285.7,7.5,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[1295.1,145.0,"矩阵乘法","前向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_relu_f2f_stages_32x1_tn"],[1442.8,58.0,"其他","前向","_ZN2at6native43_GLOBAL__N__23f31f85_10_Dropout_cu_0e96ed3824fused_drop"],[1503.2,110.8,"逐元素","前向","_ZN2at6native27unrolled_elementwise_kernelINS0_15CUDAFunctor_addIfEESt"],[1615.9,122.5,"LayerNorm","前向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f28"],[1740.7,3.5,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[1746.6,26.1,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[1774.7,63.9,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[1840.7,625.0,"矩阵乘法","前向","ampere_bf16_s16816gemm_bf16_256x128_ldg8_relu_f2f_stages_32x3_tn"],[2468.0,168.3,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZZZNS0_18GeluCUDAKern"],[2638.6,3.4,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[2644.3,25.5,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[2671.7,548.5,"矩阵乘法","前向","_ZN7cutlass6KernelI63cutlass_80_tensorop_bf16_s16816gemm_bf16_128x128_"],[3222.7,56.2,"其他","前向","_ZN2at6native43_GLOBAL__N__23f31f85_10_Dropout_cu_0e96ed3824fused_drop"],[3281.5,109.9,"逐元素","前向","_ZN2at6native27unrolled_elementwise_kernelINS0_15CUDAFunctor_addIfEESt"],[3393.5,121.6,"LayerNorm","前向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f28"],[3517.0,3.4,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[3522.4,20.1,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[3545.0,63.9,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[3611.1,421.9,"矩阵乘法","前向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_relu_f2f_stages_32x1_tn"],[4035.6,255.3,"注意力","前向","_Z40fmha_cutlassF_bf16_aligned_64x64_rf_sm80N22PyTorchMemEffAttention1"],[4293.2,3.5,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[4299.3,7.6,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[4309.1,144.0,"矩阵乘法","前向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_relu_f2f_stages_32x1_tn"],[4455.3,58.0,"其他","前向","_ZN2at6native43_GLOBAL__N__23f31f85_10_Dropout_cu_0e96ed3824fused_drop"],[4515.6,110.3,"逐元素","前向","_ZN2at6native27unrolled_elementwise_kernelINS0_15CUDAFunctor_addIfEESt"],[4627.9,121.9,"LayerNorm","前向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f28"],[4752.1,3.4,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[4757.5,26.3,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[4785.8,63.6,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[4852.1,624.6,"矩阵乘法","前向","ampere_bf16_s16816gemm_bf16_256x128_ldg8_relu_f2f_stages_32x3_tn"],[5478.9,167.8,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZZZNS0_18GeluCUDAKern"],[5648.8,3.7,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[5654.5,26.2,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[5683.2,548.7,"矩阵乘法","前向","_ZN7cutlass6KernelI63cutlass_80_tensorop_bf16_s16816gemm_bf16_128x128_"],[6234.2,57.2,"其他","前向","_ZN2at6native43_GLOBAL__N__23f31f85_10_Dropout_cu_0e96ed3824fused_drop"],[6293.6,110.4,"逐元素","前向","_ZN2at6native27unrolled_elementwise_kernelINS0_15CUDAFunctor_addIfEESt"],[6406.2,122.1,"LayerNorm","前向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f28"],[6531.0,3.4,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[6536.6,20.4,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[6559.0,65.6,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[6626.9,427.0,"矩阵乘法","前向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_relu_f2f_stages_32x1_tn"],[7056.9,255.5,"注意力","前向","_Z40fmha_cutlassF_bf16_aligned_64x64_rf_sm80N22PyTorchMemEffAttention1"],[7314.6,3.5,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[7320.0,7.8,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[7330.0,144.7,"矩阵乘法","前向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_relu_f2f_stages_32x1_tn"],[7477.7,57.4,"其他","前向","_ZN2at6native43_GLOBAL__N__23f31f85_10_Dropout_cu_0e96ed3824fused_drop"],[7537.2,110.2,"逐元素","前向","_ZN2at6native27unrolled_elementwise_kernelINS0_15CUDAFunctor_addIfEESt"],[7649.4,121.6,"LayerNorm","前向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f28"],[7773.1,3.6,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[7779.2,26.2,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[7808.0,64.1,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[7874.3,623.7,"矩阵乘法","前向","ampere_bf16_s16816gemm_bf16_256x128_ldg8_relu_f2f_stages_32x3_tn"],[8500.2,168.0,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZZZNS0_18GeluCUDAKern"],[8671.4,3.4,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[8676.8,26.1,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[8705.0,553.0,"矩阵乘法","前向","_ZN7cutlass6KernelI63cutlass_80_tensorop_bf16_s16816gemm_bf16_128x128_"],[9260.4,55.8,"其他","前向","_ZN2at6native43_GLOBAL__N__23f31f85_10_Dropout_cu_0e96ed3824fused_drop"],[9318.7,110.8,"逐元素","前向","_ZN2at6native27unrolled_elementwise_kernelINS0_15CUDAFunctor_addIfEESt"],[9431.5,121.7,"LayerNorm","前向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f28"],[9555.2,3.4,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[9561.0,19.6,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[9583.2,63.7,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[9648.9,417.8,"矩阵乘法","前向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_relu_f2f_stages_32x1_tn"],[10069.4,263.6,"注意力","前向","_Z40fmha_cutlassF_bf16_aligned_64x64_rf_sm80N22PyTorchMemEffAttention1"],[10335.5,3.5,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[10341.5,7.8,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[10351.3,148.9,"矩阵乘法","前向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_relu_f2f_stages_32x1_tn"],[10502.7,57.1,"其他","前向","_ZN2at6native43_GLOBAL__N__23f31f85_10_Dropout_cu_0e96ed3824fused_drop"],[10562.1,110.5,"逐元素","前向","_ZN2at6native27unrolled_elementwise_kernelINS0_15CUDAFunctor_addIfEESt"],[10675.2,121.5,"LayerNorm","前向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f28"],[10798.7,3.4,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[10804.2,26.3,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[10832.5,63.8,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[10899.0,624.7,"矩阵乘法","前向","ampere_bf16_s16816gemm_bf16_256x128_ldg8_relu_f2f_stages_32x3_tn"],[11525.9,169.0,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZZZNS0_18GeluCUDAKern"],[11697.3,3.5,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[11702.8,25.8,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[11731.2,549.0,"矩阵乘法","前向","_ZN7cutlass6KernelI63cutlass_80_tensorop_bf16_s16816gemm_bf16_128x128_"],[12282.5,56.5,"其他","前向","_ZN2at6native43_GLOBAL__N__23f31f85_10_Dropout_cu_0e96ed3824fused_drop"],[12341.0,110.3,"逐元素","前向","_ZN2at6native27unrolled_elementwise_kernelINS0_15CUDAFunctor_addIfEESt"],[12453.4,122.0,"LayerNorm","前向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f28"],[12578.1,3.5,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[12583.5,19.7,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[12605.2,64.0,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[12671.6,419.9,"矩阵乘法","前向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_relu_f2f_stages_32x1_tn"],[13094.9,256.8,"注意力","前向","_Z40fmha_cutlassF_bf16_aligned_64x64_rf_sm80N22PyTorchMemEffAttention1"],[13353.9,3.5,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[13359.5,7.4,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[13369.1,144.3,"矩阵乘法","前向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_relu_f2f_stages_32x1_tn"],[13516.4,58.3,"其他","前向","_ZN2at6native43_GLOBAL__N__23f31f85_10_Dropout_cu_0e96ed3824fused_drop"],[13577.2,110.2,"逐元素","前向","_ZN2at6native27unrolled_elementwise_kernelINS0_15CUDAFunctor_addIfEESt"],[13689.5,121.7,"LayerNorm","前向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f28"],[13813.2,3.5,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[13819.3,26.2,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[13847.4,64.4,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[13913.8,602.2,"矩阵乘法","前向","ampere_bf16_s16816gemm_bf16_256x128_ldg8_relu_f2f_stages_32x3_tn"],[14518.3,168.1,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZZZNS0_18GeluCUDAKern"],[14689.5,3.2,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[14694.6,25.8,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[14722.3,507.2,"矩阵乘法","前向","_ZN7cutlass6KernelI63cutlass_80_tensorop_bf16_s16816gemm_bf16_128x128_"],[15231.9,55.5,"其他","前向","_ZN2at6native43_GLOBAL__N__23f31f85_10_Dropout_cu_0e96ed3824fused_drop"],[15290.1,108.7,"逐元素","前向","_ZN2at6native27unrolled_elementwise_kernelINS0_15CUDAFunctor_addIfEESt"],[15400.7,112.8,"LayerNorm","前向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f28"],[15515.4,3.2,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[15520.4,19.8,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[15542.6,63.4,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[15607.8,385.5,"矩阵乘法","前向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_relu_f2f_stages_32x1_tn"],[15995.6,238.7,"注意力","前向","_Z40fmha_cutlassF_bf16_aligned_64x64_rf_sm80N22PyTorchMemEffAttention1"],[16236.4,3.1,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[16242.0,7.4,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[16251.4,135.7,"矩阵乘法","前向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_relu_f2f_stages_32x1_tn"],[16389.0,56.9,"其他","前向","_ZN2at6native43_GLOBAL__N__23f31f85_10_Dropout_cu_0e96ed3824fused_drop"],[16447.8,108.8,"逐元素","前向","_ZN2at6native27unrolled_elementwise_kernelINS0_15CUDAFunctor_addIfEESt"],[16558.9,113.0,"LayerNorm","前向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f28"],[16673.9,3.3,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[16679.0,26.1,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[16707.0,63.6,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[16773.2,578.2,"矩阵乘法","前向","ampere_bf16_s16816gemm_bf16_256x128_ldg8_relu_f2f_stages_32x3_tn"],[17353.5,167.9,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZZZNS0_18GeluCUDAKern"],[17523.6,3.2,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[17528.7,26.0,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[17557.0,503.8,"矩阵乘法","前向","_ZN7cutlass6KernelI63cutlass_80_tensorop_bf16_s16816gemm_bf16_128x128_"],[18063.0,55.7,"其他","前向","_ZN2at6native43_GLOBAL__N__23f31f85_10_Dropout_cu_0e96ed3824fused_drop"],[18120.6,109.0,"逐元素","前向","_ZN2at6native27unrolled_elementwise_kernelINS0_15CUDAFunctor_addIfEESt"],[18231.5,112.5,"LayerNorm","前向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f28"],[18346.5,27.4,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[18375.8,64.1,"逐元素","前向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[18441.8,807.4,"矩阵乘法","前向","_ZN7cutlass6KernelI57cutlass_75_tensorop_bf16_s1688gemm_bf16_128x128_t"],[19251.3,216.5,"softmax 与损失","前向","_ZN43_GLOBAL__N__c5dc35cd_10_SoftMax_cu_0af7be2120softmax_warp_forward"],[19470.6,287.5,"逐元素","前向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[19760.2,123.3,"softmax 与损失","前向","_ZN2at6native39_GLOBAL__N__dbbcea37_7_Loss_cu_41dc859c38nll_loss_forwa"],[19885.7,2.2,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIfEE"],[19889.8,164.5,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIfEE"],[20057.0,80.9,"softmax 与损失","反向","_ZN2at6native39_GLOBAL__N__dbbcea37_7_Loss_cu_41dc859c39nll_loss_backw"],[20140.1,249.6,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[20391.7,272.5,"softmax 与损失","反向","_ZN2at6native43_GLOBAL__N__c5dc35cd_10_SoftMax_cu_0af7be2120cunn_SoftM"],[20669.1,717.0,"矩阵乘法","反向","_ZN7cutlass6KernelI57cutlass_75_tensorop_bf16_s1688gemm_bf16_128x256_n"],[21392.6,851.3,"矩阵乘法","反向","_ZN7cutlass6KernelI57cutlass_75_tensorop_bf16_s1688gemm_bf16_256x128_n"],[22245.9,75.9,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[22324.0,31.6,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[22357.5,140.0,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f39"],[22500.2,91.8,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f33"],[22594.3,59.3,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[22655.5,54.1,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_43_GLOBAL__N__23"],[22711.5,515.7,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_nn"],[23230.0,583.8,"矩阵乘法","反向","ampere_bf16_s16816gemm_bf16_64x64_sliced1x2_ldg8_f2f_stages_64x6_nt"],[23819.2,36.9,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[23858.2,28.7,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[23888.8,5.1,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[23895.7,249.0,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZZZNS0_26GeluBackward"],[24146.8,478.2,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn"],[24627.1,628.5,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt"],[25260.3,95.1,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[25357.8,71.0,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[25430.8,30.3,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[25463.0,5.3,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[25470.2,138.6,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f39"],[25611.5,91.6,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f33"],[25705.3,121.1,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_15CUDAFunctor_add"],[25828.7,64.2,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[25895.1,54.6,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_43_GLOBAL__N__23"],[25952.2,141.4,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_64x128_sliced1x2_ldg8_f2f_nn"],[26095.7,171.8,"矩阵乘法","反向","ampere_bf16_s16816gemm_bf16_64x64_sliced1x2_ldg8_f2f_stages_64x6_nt"],[26272.5,35.6,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[26310.3,9.6,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[26322.5,3.8,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[26328.2,41.0,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIhEE"],[26371.1,1091.2,"注意力","反向","_Z49fmha_cutlassB_bf16_aligned_64x64_k64_dropout_sm80N22PyTorchMemEffA"],[27464.5,143.4,"其他","反向","_ZN2at6native40_GLOBAL__N__0b46c3ea_8_Shape_cu_85d9f36c26CatArrayBatch"],[27610.7,362.2,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn"],[27977.8,381.9,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt"],[28364.6,80.4,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[28447.0,72.3,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[28522.1,23.7,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[28547.8,5.3,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[28555.0,138.3,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f39"],[28695.3,92.1,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f33"],[28789.6,120.4,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_15CUDAFunctor_add"],[28912.3,64.2,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[28978.7,54.1,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_43_GLOBAL__N__23"],[29034.8,515.5,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_nn"],[29554.4,588.6,"矩阵乘法","反向","ampere_bf16_s16816gemm_bf16_64x64_sliced1x2_ldg8_f2f_stages_64x6_nt"],[30148.0,36.9,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[30187.4,29.9,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[30219.3,4.6,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[30226.5,249.0,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZZZNS0_26GeluBackward"],[30477.7,478.0,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn"],[30958.1,627.8,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt"],[31590.7,95.7,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[31689.0,72.2,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[31763.1,31.0,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[31795.9,5.4,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[31803.3,133.9,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f39"],[31939.6,92.0,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f33"],[32033.8,120.5,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_15CUDAFunctor_add"],[32156.2,64.1,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[32222.2,54.2,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_43_GLOBAL__N__23"],[32279.2,143.5,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_64x128_sliced1x2_ldg8_f2f_nn"],[32424.8,172.0,"矩阵乘法","反向","ampere_bf16_s16816gemm_bf16_64x64_sliced1x2_ldg8_f2f_stages_64x6_nt"],[32602.0,35.1,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[32639.4,9.5,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[32651.4,3.8,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[32657.1,41.6,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIhEE"],[32700.6,1090.9,"注意力","反向","_Z49fmha_cutlassB_bf16_aligned_64x64_k64_dropout_sm80N22PyTorchMemEffA"],[33794.0,144.2,"其他","反向","_ZN2at6native40_GLOBAL__N__0b46c3ea_8_Shape_cu_85d9f36c26CatArrayBatch"],[33940.8,361.7,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn"],[34307.6,381.7,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt"],[34694.3,81.2,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[34777.7,73.9,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[34854.2,24.4,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[34880.5,5.2,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[34887.6,140.4,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f39"],[35030.2,91.0,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f33"],[35123.8,121.9,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_15CUDAFunctor_add"],[35247.8,64.7,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[35314.4,54.6,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_43_GLOBAL__N__23"],[35371.1,555.6,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_nn"],[35929.5,591.2,"矩阵乘法","反向","ampere_bf16_s16816gemm_bf16_64x64_sliced1x2_ldg8_f2f_stages_64x6_nt"],[36526.6,36.9,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[36565.6,31.4,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[36598.9,4.8,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[36606.1,249.2,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZZZNS0_26GeluBackward"],[36857.5,520.5,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn"],[37380.2,684.8,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt"],[38069.9,96.8,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[38169.2,74.6,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[38245.7,32.2,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[38280.0,5.6,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[38287.5,138.1,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f39"],[38428.2,93.2,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f33"],[38523.6,122.2,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_15CUDAFunctor_add"],[38648.1,64.5,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[38715.1,54.5,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_43_GLOBAL__N__23"],[38772.1,152.1,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_64x128_sliced1x2_ldg8_f2f_nn"],[38926.4,187.2,"矩阵乘法","反向","ampere_bf16_s16816gemm_bf16_64x64_sliced1x2_ldg8_f2f_stages_64x6_nt"],[39119.0,37.0,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[39158.3,10.4,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[39170.7,3.9,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[39176.6,42.1,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIhEE"],[39221.0,1186.8,"注意力","反向","_Z49fmha_cutlassB_bf16_aligned_64x64_k64_dropout_sm80N22PyTorchMemEffA"],[40410.1,145.9,"其他","反向","_ZN2at6native40_GLOBAL__N__0b46c3ea_8_Shape_cu_85d9f36c26CatArrayBatch"],[40558.6,394.3,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn"],[40957.9,415.7,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt"],[41378.7,82.0,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[41462.8,74.2,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[41539.4,24.8,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[41566.4,5.4,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[41573.9,135.7,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f39"],[41711.6,92.7,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f33"],[41807.0,121.3,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_15CUDAFunctor_add"],[41930.7,64.6,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[41997.3,55.0,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_43_GLOBAL__N__23"],[42054.5,556.6,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_nn"],[42614.0,589.9,"矩阵乘法","反向","ampere_bf16_s16816gemm_bf16_64x64_sliced1x2_ldg8_f2f_stages_64x6_nt"],[43208.7,37.7,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[43248.2,31.0,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[43281.2,4.8,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[43288.5,248.2,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZZZNS0_26GeluBackward"],[43538.8,520.6,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn"],[44061.6,686.0,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt"],[44752.6,96.5,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[44851.6,75.2,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[44928.7,31.6,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[44962.4,5.5,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[44969.9,137.5,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f39"],[45110.2,92.8,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f33"],[45205.3,121.8,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_15CUDAFunctor_add"],[45329.3,64.9,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[45396.4,54.8,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_43_GLOBAL__N__23"],[45453.8,153.0,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_64x128_sliced1x2_ldg8_f2f_nn"],[45609.0,186.7,"矩阵乘法","反向","ampere_bf16_s16816gemm_bf16_64x64_sliced1x2_ldg8_f2f_stages_64x6_nt"],[45800.8,36.4,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[45839.2,10.2,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[45851.8,3.9,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[45857.7,41.8,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIhEE"],[45901.6,1180.3,"注意力","反向","_Z49fmha_cutlassB_bf16_aligned_64x64_k64_dropout_sm80N22PyTorchMemEffA"],[47084.3,146.8,"其他","反向","_ZN2at6native40_GLOBAL__N__0b46c3ea_8_Shape_cu_85d9f36c26CatArrayBatch"],[47233.8,394.5,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn"],[47633.4,416.0,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt"],[48054.3,81.3,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[48137.6,75.1,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[48215.2,24.5,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[48241.9,5.6,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[48249.5,136.7,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f39"],[48388.3,91.1,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f33"],[48482.3,121.7,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_15CUDAFunctor_add"],[48606.3,64.5,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[48672.8,55.0,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_43_GLOBAL__N__23"],[48729.8,565.0,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_nn"],[49297.9,592.4,"矩阵乘法","反向","ampere_bf16_s16816gemm_bf16_64x64_sliced1x2_ldg8_f2f_stages_64x6_nt"],[49895.3,37.4,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[49934.8,30.9,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[49967.6,4.8,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[49974.9,249.2,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZZZNS0_26GeluBackward"],[50226.1,520.3,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn"],[50748.8,685.0,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt"],[51438.7,95.7,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[51536.9,74.3,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[51613.3,32.7,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[51647.9,5.7,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[51655.7,136.5,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f39"],[51794.6,91.1,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f33"],[51888.2,121.5,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_15CUDAFunctor_add"],[52012.0,64.7,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[52078.8,54.8,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_43_GLOBAL__N__23"],[52136.0,152.4,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_64x128_sliced1x2_ldg8_f2f_nn"],[52290.6,187.3,"矩阵乘法","反向","ampere_bf16_s16816gemm_bf16_64x64_sliced1x2_ldg8_f2f_stages_64x6_nt"],[52483.1,37.1,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[52522.6,10.3,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[52535.5,3.9,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[52541.4,42.0,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIhEE"],[52585.6,1184.9,"注意力","反向","_Z49fmha_cutlassB_bf16_aligned_64x64_k64_dropout_sm80N22PyTorchMemEffA"],[53772.9,144.5,"其他","反向","_ZN2at6native40_GLOBAL__N__0b46c3ea_8_Shape_cu_85d9f36c26CatArrayBatch"],[53920.0,394.2,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn"],[54319.4,416.0,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt"],[54740.3,81.7,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[54824.2,77.0,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[54903.9,25.2,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[54931.5,5.7,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[54939.2,138.3,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f39"],[55079.6,92.6,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f33"],[55174.9,122.2,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_15CUDAFunctor_add"],[55299.5,64.6,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[55366.1,54.7,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_43_GLOBAL__N__23"],[55422.9,562.0,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_nn"],[55987.7,591.7,"矩阵乘法","反向","ampere_bf16_s16816gemm_bf16_64x64_sliced1x2_ldg8_f2f_stages_64x6_nt"],[56584.3,37.5,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[56624.0,31.0,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[56657.2,4.8,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[56664.7,247.9,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZZZNS0_26GeluBackward"],[56915.0,521.3,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn"],[57438.8,692.9,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt"],[58137.1,96.1,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[58235.6,74.4,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[58312.1,32.7,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[58346.8,5.8,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[58354.6,137.6,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f39"],[58494.7,92.6,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f33"],[58589.5,122.6,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_15CUDAFunctor_add"],[58714.3,64.9,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_25bfloat16_copy_"],[58781.2,54.3,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_43_GLOBAL__N__23"],[58838.2,153.7,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_64x128_sliced1x2_ldg8_f2f_nn"],[58994.2,187.3,"矩阵乘法","反向","ampere_bf16_s16816gemm_bf16_64x64_sliced1x2_ldg8_f2f_stages_64x6_nt"],[59186.6,36.7,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[59225.7,10.2,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[59238.5,3.9,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[59244.6,42.4,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIhEE"],[59289.0,1178.8,"注意力","反向","_Z49fmha_cutlassB_bf16_aligned_64x64_k64_dropout_sm80N22PyTorchMemEffA"],[60470.1,142.4,"其他","反向","_ZN2at6native40_GLOBAL__N__0b46c3ea_8_Shape_cu_85d9f36c26CatArrayBatch"],[60615.0,394.5,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nn"],[61014.6,415.8,"矩阵乘法","反向","ampere_bf16_s1688gemm_bf16_128x128_ldg8_f2f_stages_32x1_nt"],[61435.7,82.6,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS"],[61520.6,74.4,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[61597.6,24.6,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[61624.1,5.6,"逐元素","反向","_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel"],[61631.7,140.5,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f39"],[61774.5,91.1,"LayerNorm","反向","_ZN2at6native53_GLOBAL__N__87a90936_20_layer_norm_kernel_cu_3ff0b71f33"],[61868.2,121.2,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_15CUDAFunctor_add"],[61991.7,95.4,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_43_GLOBAL__N__23"],[62089.5,56.7,"其他","反向","_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIfNS0_14func_wrapp"],[62148.4,4.6,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIfEE"],[62155.5,14.0,"其他","反向","_ZN2at6native45_GLOBAL__N__c56b89ea_12_Embedding_cu_a90d51c333embeddin"],[62171.6,2.6,"逐元素","反向","_ZN50_GLOBAL__N__2530b397_17_RangeFactories_cu_4cc9e74429elementwise_k"],[62183.9,7.7,"其他","反向","_ZN14at_cuda_detail3cub30DeviceRadixSortHistogramKernelINS0_21DeviceRa"],[62194.2,2.9,"其他","反向","_ZN14at_cuda_detail3cub33DeviceRadixSortExclusiveSumKernelINS0_21Devic"],[62202.2,15.5,"其他","反向","_ZN14at_cuda_detail3cub29DeviceRadixSortOnesweepKernelINS0_21DeviceRad"],[62223.3,13.2,"其他","反向","_ZN14at_cuda_detail3cub29DeviceRadixSortOnesweepKernelINS0_21DeviceRad"],[62241.5,10.9,"其他","反向","_ZN14at_cuda_detail3cub29DeviceRadixSortOnesweepKernelINS0_21DeviceRad"],[62257.7,10.9,"其他","反向","_ZN14at_cuda_detail3cub29DeviceRadixSortOnesweepKernelINS0_21DeviceRad"],[62282.9,12.3,"其他","反向","_ZN14at_cuda_detail3cub29DeviceRadixSortOnesweepKernelINS0_21DeviceRad"],[62345.8,10.8,"其他","反向","_ZN14at_cuda_detail3cub29DeviceRadixSortOnesweepKernelINS0_21DeviceRad"],[62361.6,10.9,"其他","反向","_ZN14at_cuda_detail3cub29DeviceRadixSortOnesweepKernelINS0_21DeviceRad"],[62377.6,10.8,"其他","反向","_ZN14at_cuda_detail3cub29DeviceRadixSortOnesweepKernelINS0_21DeviceRad"],[62390.4,17.1,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIfEE"],[62409.6,2.7,"其他","反向","_ZN6thrust8cuda_cub4core13_kernel_agentINS0_15__unique_by_key9InitAgen"],[62414.3,5.7,"其他","反向","_ZN6thrust8cuda_cub4core13_kernel_agentINS0_15__unique_by_key16UniqueB"],[62602.9,2.8,"其他","反向","_ZN2at6native59_GLOBAL__N__9d7aae0c_26_EmbeddingBackwardKernel_cu_5202"],[62645.0,3.7,"其他","反向","_ZN2at6native59_GLOBAL__N__9d7aae0c_26_EmbeddingBackwardKernel_cu_5202"],[62672.5,2.9,"其他","反向","_ZN14at_cuda_detail3cub20DeviceScanInitKernelINS0_13ScanTileStateIxLb1"],[62687.9,5.5,"其他","反向","_ZN14at_cuda_detail3cub16DeviceScanKernelINS0_16DeviceScanPolicyIxE9Po"],[62710.7,3.2,"其他","反向","_ZN2at6native59_GLOBAL__N__9d7aae0c_26_EmbeddingBackwardKernel_cu_5202"],[62728.0,4.1,"其他","反向","_ZN2at6native59_GLOBAL__N__9d7aae0c_26_EmbeddingBackwardKernel_cu_5202"],[62763.3,71.8,"其他","反向","_ZN2at6native59_GLOBAL__N__9d7aae0c_26_EmbeddingBackwardKernel_cu_5202"],[62837.2,42.3,"其他","反向","_ZN2at6native59_GLOBAL__N__9d7aae0c_26_EmbeddingBackwardKernel_cu_5202"],[62882.1,50.8,"逐元素","反向","_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_15CUDAFunctor_add"],[63855.3,7.4,"其他","优化器","_ZN2at6native57_GLOBAL__N__25943659_24_ForeachBinaryOpScalar_cu_86b989"],[63865.4,3415.9,"优化器","优化器","_ZN2at6native52_GLOBAL__N__aed75f65_19_fused_adamw_impl_cu_8b44fa2325m"],[67283.4,3315.3,"优化器","优化器","_ZN2at6native52_GLOBAL__N__aed75f65_19_fused_adamw_impl_cu_8b44fa2325m"],[70601.3,582.6,"优化器","优化器","_ZN2at6native52_GLOBAL__N__aed75f65_19_fused_adamw_impl_cu_8b44fa2325m"]]},"roofline":{"bw":151.9,"peak":9.34,"pts":[["逐元素加法 x + y",0.17,1308.5,0.0256,0.0253,101],["乘加 x * y + z",0.25,1736.5,0.0386,0.038,102],["矩阵 × 向量 1×4096 · 4096×4096",1.0,247.6,0.136,0.152,89],["16×4096 · 4096×4096",15.88,250.7,2.14,2.41,89],["128×4096 · 4096×4096",120.47,448.1,9.58,9.34,103],["GPT 的 MLP 层 4096×384 · 384×1536",285.77,626.3,7.71,9.34,83],["注意力 B16 H6 T256 d64（因果）",64.0,169.8,4.74,9.34,51],["方阵 1024",341.33,271.5,7.91,9.34,85],["方阵 4096",1365.33,15248.4,9.01,9.34,96]]}};
+V.ready(function () {
+  const top0 = row => { row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0"; return row; };
+  const HALO = { style: "paint-order:stroke;stroke:var(--surface);stroke-width:5px" };
+  const f1 = v => v.toFixed(1), f2 = v => v.toFixed(2);
+  const sig3 = v => v.toFixed(Math.max(0, 2 - Math.floor(Math.log10(v))));
+
+  V.chapterMap("#map", { w: 860, h: 230,
+    groups: [{ x: 8, y: 10, w: 270, h: 210, label: "测量" }, { x: 290, y: 10, w: 280, h: 210, label: "找瓶颈" }, { x: 582, y: 10, w: 270, h: 210, label: "对症下药" }],
+    nodes: [
+      { s: 1, x: 143, y: 72, t: "先测量，再优化", w: 150 },
+      { s: 2, x: 143, y: 168, t: "Profiler", w: 140, cls: "accent" },
+      { s: 3, x: 430, y: 72, t: "数据加载", w: 130 },
+      { s: 4, x: 430, y: 168, t: "屋顶线模型", w: 140, cls: "accent" },
+      { s: 5, x: 717, y: 168, t: "算子融合", w: 140 },
+      { s: 6, x: 717, y: 72, t: "优化清单", w: 130 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 2, b: 4 }, { a: 4, b: 5 }, { a: 3, b: 6 }, { a: 5, b: 6 }]
+  });
+
+  /* ---------- 1. 阿姆达尔定律 ---------- */
+  (function () {
+    const host = V.$("#viz-amdahl"), M = D.measure_first;
+    const NM = ["取数据", "前向", "反向", "优化器"], SL = [4, 1, 2, 3];
+    const P = M.phases.map(r => r[1]), PC = M.phases.map(r => r[2]), tot = M.total;
+    const SS = [1, 1.5, 2, 3, 5, 10, 100, Infinity];
+    let k = 2, si = 2;
+    const row = top0(V.controls(host));
+    V.seg(row, NM.map((n, i) => [i, n]), k, v => { k = v; draw(); });
+    V.slider(row, "这一段加速", 0, SS.length - 1, si, 1, v => { si = v; draw(); }, v => SS[v] === Infinity ? "∞ 倍（不花时间）" : SS[v] + " 倍");
+    const svg = V.svg(host, 900, 190), g = V.g(svg);
+    const out = V.stepText(host);
+    const x0 = 110, W = 650, sc = W / tot;
+    const fx = v => v < 1.1 ? v.toFixed(3) : v.toFixed(2);
+    function bar(y, vals, lab, total) {
+      V.text(g, x0 - 12, y + 18, lab, "sm b", "end");
+      let x = x0;
+      vals.forEach((v, i) => {
+        const w = v * sc;
+        if (w >= 1) {
+          const r = V.s("rect", { x, y, width: Math.max(w - 2, 1), height: 36, rx: 3, cls: "v-fill-" + SL[i] }, g);
+          r.style.opacity = i === k ? 0.95 : 0.4;
+          if (w > 100) V.text(g, x + w / 2, y + 18, NM[i] + " " + f1(v) + " ms", "xs b", "middle", HALO);
+        }
+        x += w;
+      });
+      V.text(g, x0 + W + 12, y + 18, f1(total) + " ms", "sm mono b", "start");
+      return x;
+    }
+    function draw() {
+      V.clear(g);
+      const s = SS[si], p = PC[k] / 100;
+      const nv = P.map((v, i) => i === k ? (s === Infinity ? 0 : v / s) : v);
+      const ntot = tot - P[k] + nv[k];
+      bar(14, P, "现在", tot);
+      const xe = bar(84, nv, "加速后", ntot);
+      const saved = tot - ntot;
+      if (saved * sc > 4) {
+        V.s("rect", { x: xe + 1, y: 84, width: saved * sc - 2, height: 36, rx: 3, cls: "v-box ghost" }, g);
+        if (saved * sc > 80) V.text(g, xe + saved * sc / 2, 102, "省下 " + f1(saved) + " ms", "xs mute");
+      }
+      NM.forEach((n, i) => {
+        const lx = x0 + i * 165;
+        V.s("rect", { x: lx, y: 152, width: 12, height: 12, rx: 2, cls: "v-fill-" + SL[i] }, g).style.opacity = i === k ? 0.95 : 0.4;
+        V.text(g, lx + 18, 158, `${n} ${f1(P[i])} ms · ${f1(PC[i])}%`, "xs" + (i === k ? " b" : " mute"), "start");
+      });
+      const ov = 1 / ((1 - p) + (s === Infinity ? 0 : p / s)), mx = 1 / (1 - p);
+      out.innerHTML = `「${NM[k]}」占一步的 ${f1(PC[k])}%。` +
+        (s === 1 ? `不加速时一步 ${f1(tot)} ms。` : `把它${s === Infinity ? "变成 0" : "加速 " + s + " 倍"}：一步从 ${f1(tot)} ms 变成 ${f1(ntot)} ms，整体快 <b>${fx(ov)}</b> 倍。`) +
+        `这一段就算完全不花时间，整体最多也只快 <b>${fx(mx)}</b> 倍。`;
+    }
+    draw();
+  })();
+
+  /* ---------- 2. 优化阶梯 ---------- */
+  (function () {
+    const host = V.$("#viz-ladder"), L = D.measure_first.ladder, PH = D.measure_first.phases;
+    const svg = V.svg(host, 900, 284), g = V.g(svg);
+    const x0 = 190, W = 520, mx = 220, sc = W / mx;
+    const gain = i => i === 0 ? 0 : (L[i - 1][1] - L[i][1]) / L[i - 1][1];
+    const d = (a, b) => f1(a - b) + " ms";
+    const TXT = [
+      c => `朴素写法：FP32，每步都用 <code>loss.item()</code> 把损失取回 CPU，批次在 CPU 上拼好再搬上 GPU。一步 ${f1(c)} ms，每秒处理 ${f1(4096 / c)} 千个词元。`,
+      (c, p) => `不再每步 <code>.item()</code>：损失留在 GPU 上累加，每 50 步取一次。<b>没有变快</b>（${f1(p)} → ${f1(c)} ms）：GPU 本来就一直在忙，CPU 每步停下来等它一次，并不耽误 GPU。`,
+      (c, p) => `打开 TF32：一行 <code>torch.backends.cuda.matmul.allow_tf32 = True</code>，FP32 的矩阵乘法改用张量核心。快了 ${d(p, c)}（${Math.round((p - c) / p * 100)}%）。`,
+      (c, p, b) => `BF16 自动混合精度：矩阵乘法用 BF16，为反向保存的激活值也小了一半。又快了 ${d(p, c)}，累计是朴素写法的 ${f2(b / c)} 倍。`,
+      (c, p) => `融合的 AdamW：<code>AdamW(..., fused=True)</code> 把所有参数的更新合成少数几个核函数。省了 ${d(p, c)}；优化器本来只占一步的 ${f1(PH[3][2])}%。`,
+      (c, p, b) => `数据放在显存里：整份语料一次搬上 GPU，在 GPU 上随机切批次。<b>没有变化</b>（${f1(p)} → ${f1(c)} ms）：取数据本来只占 ${f1(PH[0][2])}%。最终是朴素写法的 ${f2(b / c)} 倍。`
+    ];
+    const steps = L.map((r, i) => ({ text: TXT[i](r[1], i ? L[i - 1][1] : r[1], L[0][1]) }));
+    V.stepper(host, {
+      steps, auto: 1800,
+      render(st, k) {
+        V.clear(g);
+        [0, 50, 100, 150, 200].forEach(v => { const x = x0 + v * sc; V.s("line", { x1: x, x2: x, y1: 8, y2: 250, cls: "v-grid" }, g); V.text(g, x, 262, v, "xs mute mono"); });
+        V.text(g, x0 + W / 2, 278, "每步用时（ms）", "xs mute");
+        L.forEach((r, i) => {
+          const y = 14 + i * 39, w = r[1] * sc, on = i <= k;
+          V.text(g, x0 - 12, y + 13, r[0], "sm" + (i === k ? " b" : "") + (on ? "" : " mute"), "end");
+          if (!on) { V.s("rect", { x: x0, y, width: w, height: 26, rx: 3, cls: "v-box ghost" }, g); return; }
+          const helped = i === 0 || gain(i) > 0.03;
+          const rect = V.s("rect", { x: x0, y, width: w, height: 26, rx: 3, cls: helped ? (i === 0 ? "v-fill-2" : "v-fill-1") : "v-box dim" }, g);
+          if (i !== k && helped) rect.style.opacity = 0.55;
+          V.text(g, x0 + w + 8, y + 13, f1(r[1]) + " ms", "sm mono b", "start");
+          V.text(g, x0 + w + 78, y + 13, "×" + f2(L[0][1] / r[1]), "xs mono b " + (helped && i ? "ok" : "mute"), "start");
+        });
+      }
+    });
+  })();
+
+  /* ---------- 3. 核函数时间线 ---------- */
+  (function () {
+    const host = V.$("#viz-trace"), P = D.profile_step, K = P.kern, span = P.span;
+    const CATS = ["矩阵乘法", "注意力", "逐元素", "LayerNorm", "softmax 与损失", "优化器", "其他"], SL = [1, 7, 2, 3, 5, 6, 4];
+    let z = 1, pos = 0;
+    const row = top0(V.controls(host));
+    V.seg(row, [[1, "整步"], [10, "放大 10 倍"], [100, "放大 100 倍"]], z, v => { z = v; draw(); });
+    const sl = V.slider(row, "窗口位置", 0, 1000, pos, 1, v => { pos = v; draw(); }, v => (v / 10).toFixed(0) + "%");
+    const svg = V.svg(host, 900, 292), g = V.g(svg);
+    const out = V.stepText(host);
+    const x0 = 120, W = 670, LY = 46, LH = 26;
+    const cp = V.s("clipPath", { id: "clip-trace" }, svg.querySelector("defs"));
+    V.s("rect", { x: x0, y: 0, width: W, height: 292 }, cp);
+    const PHS = ["前向", "反向", "优化器"];
+    const phr = PHS.map(ph => { const ks = K.filter(q => q[3] === ph); return [ph, Math.min(...ks.map(q => q[0])), Math.max(...ks.map(q => q[0] + q[1]))]; });
+    const busyAll = Object.values(P.busy).reduce((a, b) => a + b, 0);
+    function draw() {
+      V.clear(g);
+      const win = span / z, t0 = (span - win) * pos / 1000, t1 = t0 + win;
+      sl.disabled = z === 1;
+      const X = t => x0 + (t - t0) / win * W;
+      const gc = V.g(g, { "clip-path": "url(#clip-trace)" });
+      V.text(g, x0 - 10, 24, "阶段", "xs mute", "end");
+      phr.forEach(([ph, a, b], i) => {
+        if (b < t0 || a > t1) return;
+        V.s("rect", { x: X(a), y: 13, width: Math.max(X(b) - X(a), 1), height: 22, rx: 3, cls: "v-fill-" + [1, 2, 6][i] }, gc).style.opacity = 0.2;
+        const l = Math.max(X(a), x0), r = Math.min(X(b), x0 + W);
+        if (r - l > 60) V.text(gc, (l + r) / 2, 24, ph + " " + f1(P.ph[ph] / 1000) + " ms", "xs b");
+      });
+      CATS.forEach((c, j) => {
+        const y = LY + j * LH;
+        V.text(g, x0 - 10, y + LH / 2, c, "xs b", "end");
+        V.s("rect", { x: x0, y: y + 2, width: W, height: LH - 4, rx: 3, cls: "v-box region" }, g);
+        V.text(g, x0 + W + 10, y + LH / 2, f1((P.busy[c] || 0) / 1000) + " ms", "xs mono", "start");
+      });
+      let n = 0, busy = 0;
+      K.forEach((q, i) => {
+        const [s, du, c, ph, name] = q;
+        if (s + du < t0 || s > t1) return;
+        n++; busy += Math.min(s + du, t1) - Math.max(s, t0);
+        const j = CATS.indexOf(c);
+        const r = V.s("rect", { x: X(s), y: LY + j * LH + 5, width: Math.max(du / win * W, 0.9), height: LH - 10, cls: "v-fill-" + SL[j] }, gc);
+        r.style.cursor = "pointer";
+        r.addEventListener("mouseenter", () => {
+          r.style.opacity = 0.45;
+          out.innerHTML = `第 ${i + 1} 个核函数（${c}，${ph}）：在 ${f2(s / 1000)} ms 开始，用时 <b>${du < 1000 ? f1(du) + " μs" : f2(du / 1000) + " ms"}</b><br><code style="word-break:break-all">${name}…</code>`;
+        });
+        r.addEventListener("mouseleave", () => { r.style.opacity = 1; });
+      });
+      const ay = LY + CATS.length * LH + 6;
+      V.s("line", { x1: x0, x2: x0 + W, y1: ay, y2: ay, cls: "v-axis" }, g);
+      const stp = z === 1 ? 10000 : z === 10 ? 1000 : 100;
+      for (let t = Math.ceil(t0 / stp) * stp; t <= t1 + 1e-6; t += stp) {
+        V.s("line", { x1: X(t), x2: X(t), y1: ay, y2: ay + 4, cls: "v-axis" }, g);
+        V.text(g, X(t), ay + 14, z === 100 ? f1(t / 1000) : (t / 1000).toFixed(0), "xs mute mono");
+      }
+      V.text(g, x0 + W / 2, ay + 32, "时间（ms，从这一步的第一个核函数算起）", "xs mute");
+      out.innerHTML = (z === 1
+        ? `最后一步：${K.length} 个核函数，跨度 ${f1(span / 1000)} ms，GPU 忙碌 ${f1(busyAll / 1000)} ms（${Math.round(busyAll / span * 100)}%）。右边一列是每类核函数的总用时。`
+        : `窗口 ${f2(t0 / 1000)} – ${f2(t1 / 1000)} ms：${n} 个核函数，这段时间里 GPU 忙碌 ${Math.round(busy / win * 100)}%。`) +
+        "把鼠标移到一个核函数上，看它的名字和用时。";
+    }
+    draw();
+  })();
+
+  /* ---------- 4. 数据加载流水线 ---------- */
+  (function () {
+    const host = V.$("#viz-loader"), DL = D.dataloader_bench, R = DL.rows;
+    const G = 256 / DL.gpu * 1000;
+    let wi = 0;
+    const row = top0(V.controls(host));
+    V.seg(row, R.map((r, i) => [i, r[0] + " 个工作进程"]), wi, v => { wi = v; draw(); });
+    const svg = V.svg(host, 900, 400), g = V.g(svg);
+    const out = V.stepText(host);
+    const x0 = 120, W = 700, TMAX = 600, X = t => x0 + Math.min(t, TMAX) / TMAX * W;
+    function sim(w, load) {
+      const lanes = Math.max(w, 1), L = lanes * 256 / load * 1000;
+      const free = Array(lanes).fill(0), ld = [], gp = [];
+      let gEnd = 0;
+      for (let i = 0; i < 60; i++) {
+        const j = i % lanes;
+        let st = free[j];
+        if (w > 0 && i >= 2 * w) st = Math.max(st, gp[i - 2 * w][0]);   // 每个工作进程最多提前准备 2 个批次
+        const ready = st + L;
+        ld.push([st, ready, j]);
+        free[j] = ready;
+        const gs = Math.max(ready, gEnd);
+        gp.push([gs, gs + G]);
+        gEnd = gs + G;
+      }
+      return { L, ld, gp, lanes };
+    }
+    function draw() {
+      V.clear(g);
+      const [w, load, both, first] = R[wi];
+      const { L, ld, gp, lanes } = sim(w, load);
+      // 上方：实测吞吐
+      const base = 168, H = 120, sv = v => v / 10000 * H;
+      V.text(g, x0, 14, "实测吞吐（张/秒）", "xs b", "start");
+      [["只加载数据", 4], ["加载 + 训练", 1]].forEach(([t, s], i) => {
+        V.s("rect", { x: 600 + i * 110, y: 8, width: 12, height: 12, rx: 2, cls: "v-fill-" + s }, g);
+        V.text(g, 618 + i * 110, 14, t, "xs", "start");
+      });
+      const gl = base - sv(DL.gpu);
+      V.s("line", { x1: x0, x2: x0 + W, y1: gl, y2: gl, cls: "v-line dash" }, g);
+      V.text(g, x0 + 4, gl - 9, "只训练（数据不花时间）" + DL.gpu, "xs mute", "start", HALO);
+      R.forEach((r, i) => {
+        const gx = x0 + 40 + i * 165, on = i === wi;
+        [[r[1], 4], [r[2], 1]].forEach(([v, s], j) => {
+          const x = gx + j * 58, rect = V.s("rect", { x, y: base - sv(v), width: 52, height: sv(v), rx: 3, cls: "v-fill-" + s }, g);
+          rect.style.opacity = on ? 0.95 : 0.35;
+          V.text(g, x + 26, base - sv(v) - 9, v, "xs mono" + (on ? " b" : " mute"), "middle", HALO);
+        });
+        V.text(g, gx + 55, base + 14, r[0] + " 个工作进程", "xs" + (on ? " b" : " mute"));
+      });
+      V.s("line", { x1: x0, x2: x0 + W, y1: base, y2: base, cls: "v-axis" }, g);
+      // 下方：按实测速度画的时间线
+      const T0 = 214, LH = 30, names = w === 0 ? ["主进程"] : V.range(w).map(i => "工作进程 " + (i + 1)), gy = T0 + lanes * LH + 8;
+      V.text(g, x0, T0 - 8, "前 600 ms 的时间线（按实测速度画的示意）", "xs b", "start");
+      names.forEach((nm, j) => V.text(g, x0 - 10, T0 + j * LH + LH / 2, nm, "xs b", "end"));
+      V.text(g, x0 - 10, gy + LH / 2, "GPU", "xs b", "end");
+      ld.forEach(([a, b, j], i) => {
+        if (a >= TMAX) return;
+        const y = T0 + j * LH + 3, xa = X(a), xb = X(b);
+        V.s("rect", { x: xa, y, width: Math.max(xb - xa - 2, 1), height: LH - 6, rx: 3, cls: "v-fill-4" }, g).style.opacity = 0.8;
+        if (xb - xa > 34) V.text(g, (xa + xb) / 2, y + (LH - 6) / 2, "第 " + (i + 1) + " 批", "xs", "middle");
+      });
+      V.s("rect", { x: x0, y: gy + 3, width: W, height: LH - 6, rx: 3, cls: "v-fill-8" }, g).style.opacity = 0.14;
+      gp.forEach(([a, b]) => {
+        if (a >= TMAX) return;
+        V.s("rect", { x: X(a), y: gy + 3, width: Math.max(X(b) - X(a) - 1.5, 1), height: LH - 6, rx: 3, cls: "v-fill-1" }, g);
+      });
+      const ay = gy + LH + 4;
+      V.s("line", { x1: x0, x2: x0 + W, y1: ay, y2: ay, cls: "v-axis" }, g);
+      for (let t = 0; t <= TMAX; t += 100) { V.s("line", { x1: X(t), x2: X(t), y1: ay, y2: ay + 4, cls: "v-axis" }, g); V.text(g, X(t), ay + 14, t, "xs mute mono"); }
+      V.text(g, x0 + W, ay + 30, "ms（工作进程启动以后）", "xs mute", "end");
+      svg.setAttribute("viewBox", `0 0 900 ${ay + 40}`);
+      out.innerHTML = (w === 0
+        ? `0 个工作进程：主进程自己逐张读图、做增强，准备一批（256 张）约 ${L.toFixed(0)} ms，而 GPU 训练一批只要 ${f1(G)} ms。GPU 是异步的，训练和准备下一批同时进行，但它大部分时间在等数据。`
+        : `${w} 个工作进程并行准备：每个进程准备一批约 ${L.toFixed(0)} ms，平均每 ${f1(L / w)} ms 出一批；GPU 训练一批 ${f1(G)} ms。`) +
+        `实测加载 + 训练 <b>${both}</b> 张/秒，是只训练的 ${Math.round(both / DL.gpu * 100)}%。第一个批次要等 ${first.toFixed(2)} 秒。`;
+    }
+    draw();
+  })();
+
+  /* ---------- 5. 屋顶线 ---------- */
+  (function () {
+    const host = V.$("#viz-roof"), RF = D.roofline, PT = RF.pts;
+    const ridge = RF.peak * 1000 / RF.bw;
+    const SHORT = ["x + y", "乘加", "1 行", "16 行", "128 行", "MLP", "注意力", "1024²", "4096²"];
+    const LAB = [[9, 10, "start"], [-9, -9, "end"], [9, 0, "start"], [9, 0, "start"], [-9, 12, "end"], [-4, 15, "end"], [9, 2, "start"], [9, 4, "start"], [0, 16, "middle"]];
+    let sel = 2, mm = [32, 4096, 4096];
+    const row = top0(V.controls(host));
+    const sl = V.slider(row, "运算", 0, PT.length - 1, sel, 1, v => { sel = v; draw(); }, v => PT[v][0]);
+    const row2 = V.controls(host);
+    row2.appendChild(V.h("span", { class: "muted", style: "font-size:13px" }, "你的矩阵乘法（FP16）："));
+    ["m", "k", "n"].forEach((nm, i) => V.input(row2, nm + " ", mm[i], v => { const x = parseInt(v, 10); if (x > 0 && x <= 65536) { mm[i] = x; draw(); } }, { type: "number", min: 1, max: 65536, style: "width:6.5em" }));
+    const box = V.h("div"); host.appendChild(box);
+    const out = V.stepText(host);
+    const C = V.chart(box, { w: 820, h: 380, margin: { r: 30 }, endLabels: false, hover: false, legend: false,
+      x: { min: 0.1, max: 3000, log: true, ticks: [0.1, 1, 10, 100, 1000], label: "算术强度（FLOP/字节，对数刻度）" },
+      y: { min: 0.01, max: 20, log: true, ticks: [0.01, 0.1, 1, 10], label: "TFLOP/s（对数刻度）" } });
+    C.svg.lastChild.style.pointerEvents = "none";        // 不要悬停层，好让橙点能点
+    function draw() {
+      C.update([{ name: "屋顶", slot: 1, pts: [[0.1, 0.1 * RF.bw / 1000], [ridge, RF.peak], [3000, RF.peak]], width: 2.6 }]);
+      const gd = C.gData, fx = C.fx, fy = C.fy;
+      V.s("line", { x1: fx(ridge), x2: fx(ridge), y1: fy(RF.peak), y2: fy(0.01), cls: "v-line dash" }, gd);
+      V.text(gd, fx(ridge) + 5, fy(0.012), "拐点 " + ridge.toFixed(0), "xs mute", "start");
+      V.text(gd, fx(1000), fy(RF.peak) - 12, "峰值算力 " + RF.peak + " TFLOP/s", "xs b blue", "middle", HALO);
+      const bx = fx(4), byy = fy(4 * RF.bw / 1000) - 14;
+      V.text(gd, bx, byy, "带宽 " + RF.bw + " GB/s × 强度", "xs b blue", "middle", Object.assign({ transform: `rotate(-31 ${bx} ${byy})` }, HALO));
+      V.text(gd, fx(0.3), fy(6), "受带宽限制", "sm mute b", "middle");
+      V.text(gd, fx(700), fy(0.6), "受算力限制", "sm mute b", "middle");
+      PT.forEach((p, i) => {
+        const cx = fx(p[1]), cy = fy(p[3]), on = i === sel;
+        const c = V.s("circle", { cx, cy, r: on ? 8 : 6, cls: "v-fill-2", stroke: on ? "var(--text)" : "var(--surface)", "stroke-width": on ? 2.2 : 2 }, gd);
+        c.style.cursor = "pointer";
+        c.addEventListener("click", () => { sel = i; sl.value = i; sl.dispatchEvent(new Event("input")); });
+        const [dx, dy, an] = LAB[i];
+        V.text(gd, cx + dx, cy + dy, SHORT[i], "xs" + (on ? " b" : ""), an, HALO);
+      });
+      const [m, k, n] = mm, fl = 2 * m * k * n, by = 2 * (m * k + k * n + m * n), ai = fl / by, roof = Math.min(RF.peak, ai * RF.bw / 1000);
+      const dx = fx(Math.min(Math.max(ai, 0.1), 3000)), dy = fy(roof);
+      V.s("rect", { x: dx - 6, y: dy - 6, width: 12, height: 12, cls: "v-fill-7", transform: `rotate(45 ${dx} ${dy})`, stroke: "var(--surface)", "stroke-width": 2 }, gd);
+      const p = PT[sel], lim = p[1] < ridge ? "带宽" : "算力";
+      const t = fl / (roof * 1e12) * 1e6;
+      out.innerHTML = `<b>${p[0]}</b>：强度 ${f2(p[1])} FLOP/字节，${p[1] < ridge ? "低于" : "高于"}拐点 ${ridge.toFixed(0)}，受${lim}限制。屋顶 ${sig3(p[4])} TFLOP/s，实测 ${sig3(p[3])} TFLOP/s，达到屋顶的 ${p[5]}%，用时 ${f1(p[2])} μs。<br>` +
+        `<span style="color:var(--violet)">◆</span> ${m}×${k} · ${k}×${n}：${(fl / 1e9).toFixed(2)} GFLOP，至少读写 ${(by / 1048576).toFixed(1)} MB，强度 ${ai < 10 ? f2(ai) : f1(ai)}，受${ai < ridge ? "带宽" : "算力"}限制，屋顶 ${sig3(roof)} TFLOP/s，按屋顶估算至少要 ${t < 10 ? f1(t) : Math.round(t)} μs。`;
+    }
+    draw();
+  })();
+
+  /* ---------- 6. 算子融合的显存读写 ---------- */
+  (function () {
+    const host = V.$("#viz-fuse"), FU = D.fusion;
+    const MODES = [
+      { label: "手写 GELU", T: ["x", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "y"], K: [["t1 = 0.5 * x", ["x"], "t1"], ["t2 = x ** 3", ["x"], "t2"], ["t3 = 0.044715 * t2", ["t2"], "t3"], ["t4 = x + t3", ["x", "t3"], "t4"], ["t5 = 0.79788 * t4", ["t4"], "t5"], ["t6 = tanh(t5)", ["t5"], "t6"], ["t7 = 1 + t6", ["t6"], "t7"], ["y = t1 * t7", ["t1", "t7"], "y"]] },
+      { label: "F.gelu", T: ["x", "y"], K: [["y = gelu(x)", ["x"], "y"]] },
+      { label: "加偏置 + F.gelu", T: ["x", "b", "t1", "y"], K: [["t1 = x + b", ["x", "b"], "t1"], ["y = gelu(t1)", ["t1"], "y"]] },
+      { label: "融合成一个", T: ["x", "b", "y"], K: [["y = gelu(x + b)", ["x", "b"], "y"]] }
+    ];
+    const MB = 32, MAXMB = 576;
+    let mi = 0, sp;
+    function stepsFor(m) {
+      const M = MODES[m], r = FU.rows[m];
+      const st = [{ text: `开始：输入 ${M.T.includes("b") ? "x 和偏置 b" : "x"} 已经在显存里，每个张量 ${MB} MB（1600 万个 FP16）。下面每一步是一个核函数。` }];
+      let cum = 0;
+      M.K.forEach((k, i) => {
+        const mb = (k[1].length + 1) * MB; cum += mb;
+        const last = i === M.K.length - 1;
+        st.push({ text: `核函数 ${i + 1}：<code>${k[0]}</code>，从显存读 ${k[1].length} 个张量、写回 1 个，共 ${mb} MB。累计 ${cum} MB，按带宽估算 ${Math.round(r[3] * cum / r[2])} μs。` + (last ? `实测 <b>${r[4]}</b> μs。` : "") });
+      });
+      return st;
+    }
+    const svg = V.svg(host, 900, 314), g = V.g(svg);
+    sp = V.stepper(host, {
+      steps: stepsFor(0), auto: 1100,
+      extra: r => V.seg(r, MODES.map((m, i) => [i, m.label]), mi, v => { mi = v; sp.setSteps(stepsFor(mi)); }),
+      render(st, p) {
+        V.clear(g);
+        const M = MODES[mi], n = M.T.length, R = FU.rows[mi], cur = p > 0 ? M.K[p - 1] : null;
+        V.text(g, 20, 16, "核函数", "xs mute b", "start");
+        V.text(g, 310, 16, "读写", "xs mute b", "end");
+        M.K.forEach((k, i) => {
+          const y = 40 + i * 25, done = i < p, on = i === p - 1;
+          if (on) V.s("rect", { x: 12, y: y - 11, width: 306, height: 22, rx: 4, cls: "v-box hl" }, g);
+          V.text(g, 22, y, String(i + 1), "xs mono " + (on ? "b" : "mute"), "start");
+          V.text(g, 40, y, k[0], "sm mono" + (done ? "" : " mute") + (on ? " b" : ""), "start");
+          V.text(g, 310, y, (k[1].length + 1) * MB + " MB", "xs mono" + (done ? "" : " mute"), "end");
+        });
+        const rx0 = 350, rw = 530;
+        V.s("rect", { x: rx0, y: 8, width: rw, height: 96, rx: 8, cls: "v-box region" }, g);
+        V.text(g, rx0 + 10, 20, "显存", "xs mute b", "start");
+        const bw = Math.min(50, (rw - 30 - (n - 1) * 8) / n), tx0 = rx0 + (rw - (n * bw + (n - 1) * 8)) / 2;
+        const TX = t => tx0 + M.T.indexOf(t) * (bw + 8) + bw / 2;
+        M.T.forEach((t, i) => {
+          const x = tx0 + i * (bw + 8), inp = t === "x" || t === "b";
+          const made = inp || M.K.findIndex(q => q[2] === t) < p;
+          const lastUse = Math.max(...M.K.map((q, j) => q[1].includes(t) ? j : -1));
+          const dead = made && !inp && t !== "y" && lastUse < p - 1;
+          const cls = !made ? "ghost" : cur && cur[2] === t ? "hl" : cur && cur[1].includes(t) ? "info" : dead ? "dim" : "";
+          V.box(g, x, 34, bw, 56, { cls, label: t, sub: MB + " MB" });
+        });
+        const smx = rx0 + rw / 2;
+        V.box(g, smx - 150, 188, 300, 44, { cls: cur ? "violet" : "", label: "GPU 的计算单元", sub: "中间结果在寄存器里，算得很快" });
+        if (cur) {
+          cur[1].forEach((t, j) => V.arrow(g, TX(t), 92, smx - 60 + j * 30, 186, { cls: "blue" }));
+          V.arrow(g, smx + 60, 186, TX(cur[2]), 92, { cls: "hl" });
+          V.text(g, smx - 96, 140, "读", "xs b blue", "middle", HALO);
+          V.text(g, smx + 96, 140, "写", "xs b hl", "middle", HALO);
+        }
+        let cum = 0;
+        M.K.slice(0, p).forEach(k => { cum += (k[1].length + 1) * MB; });
+        const bx = 110, bW = 770, by = 262;
+        V.text(g, bx - 10, by + 9, "累计读写", "xs b", "end");
+        V.s("rect", { x: bx, y: by, width: bW, height: 18, rx: 4, cls: "v-box region" }, g);
+        V.s("rect", { x: R[2] / MAXMB * bW + bx - 1, y: by - 4, width: 2, height: 26, cls: "v-fill-8" }, g);
+        if (cum) V.s("rect", { x: bx, y: by, width: cum / MAXMB * bW, height: 18, rx: 4, cls: "v-fill-1" }, g).style.opacity = 0.8;
+        V.text(g, bx + Math.max(cum / MAXMB * bW, 0) + 8, by + 9, cum ? `${cum} MB ≈ ${Math.round(R[3] * cum / R[2])} μs` : "0 MB", "xs mono b", "start", HALO);
+        V.text(g, bx + bW, by + 32, `这种写法一共 ${R[2]} MB（红线）；条的全长是手写版的 576 MB`, "xs mute", "end");
+      }
+    });
+  })();
+
+  /* ---------- 7. torch.compile 的流程与图断开 ---------- */
+  (function () {
+    const host = V.$("#viz-compile");
+    let ex = 1;
+    const row = top0(V.controls(host));
+    V.seg(row, [[0, "GPT 的前向"], [1, "含 .item() 的函数"]], ex, v => { ex = v; draw(); });
+    const svg = V.svg(host, 900, 330), g = V.g(svg);
+    const out = V.stepText(host);
+    const STAGES = [["Python 代码", "model(x)"], ["TorchDynamo", "捕获计算图"], ["AOTAutograd", "生成反向的图"], ["Inductor", "融合，生成 Triton 核函数"], ["运行", "编译好的核函数"]];
+    const CODE = [
+      [["def forward(self, idx, targets=None):", 0], ["    x = self.tok(idx)", 1], ["    x = x + self.pos(torch.arange(T))", 1], ["    x = self.drop(x)", 1], ["    for b in self.blocks:          # 6 个块", 1], ["        x, a = b(x)", 1], ["    logits = self.head(self.ln(x))", 1]],
+      [["def with_item(x):", 0], ["    y = F.gelu(x) * 2", 1], ["    if y.mean().item() > 0:", 3], ["        y = y + 1", 2], ["    return y.relu()", 2]]
+    ];
+    function chain(x, y, ops, slot, title) {
+      V.text(g, x, y - 18, title, "xs b", "start");
+      let cx = x;
+      ops.forEach((o, i) => {
+        const w = Math.max(54, o.length * 7.4 + 16);
+        V.box(g, cx, y, w, 30, { cls: "", label: o, labelCls: "xs mono b" });
+        V.s("rect", { x: cx, y: y + 26, width: w, height: 4, rx: 2, cls: "v-fill-" + slot }, g);
+        if (i < ops.length - 1) V.arrow(g, cx + w + 2, y + 15, cx + w + 16, y + 15);
+        cx += w + 18;
+      });
+    }
+    function draw() {
+      V.clear(g);
+      STAGES.forEach(([a, b], i) => {
+        const x = 14 + i * 176;
+        V.box(g, x, 12, 156, 50, { cls: i === 1 ? "accent" : "", label: a, sub: b });
+        if (i) V.arrow(g, x - 18, 37, x - 2, 37);
+      });
+      V.text(g, 14 + 3 * 176 + 78, 76, "本机缺少 Triton，在这一步失败", "xs b bad");
+      V.s("line", { x1: 14, x2: 886, y1: 98, y2: 98, cls: "v-grid" }, g);
+      CODE[ex].forEach(([ln, k], i) => {
+        const y = 126 + i * 26;
+        if (k) V.s("rect", { x: 14, y: y - 11, width: 5, height: 22, rx: 2, cls: "v-fill-" + [0, 1, 6, 8][k] }, g);
+        V.text(g, 28, y, ln, "sm mono" + (k === 3 ? " b bad" : ""), "start", { style: "white-space:pre" });
+      });
+      if (ex === 1) {
+        chain(470, 140, ["gelu", "mul", "mean"], 1, "图 1");
+        V.box(g, 470, 196, 410, 34, { cls: "bad", label: ".item()：把一个数取回 Python，由 Python 判断 if", labelCls: "xs b" });
+        chain(470, 262, ["add", "relu"], 6, "图 2（走进 if 的那条路）");
+        out.innerHTML = "<code>torch._dynamo.explain</code>：2 张图，断开 1 次，原因是 <code>Tensor.item</code>。<code>if</code> 的条件取决于张量的值，编译时不知道走哪条路，只能停下来交给 Python；后面的代码从断开处再捕获成第 2 张图。";
+      } else {
+        chain(470, 140, ["embedding", "embedding", "add"], 1, "开头");
+        V.box(g, 470, 196, 410, 34, { cls: "info", label: "6 个块：layer_norm → linear → SDPA → linear → add → … → gelu → …", labelCls: "xs b" });
+        chain(470, 262, ["layer_norm", "linear"], 1, "结尾");
+        out.innerHTML = "<code>torch._dynamo.explain</code>：1 张图，97 个运算，断开 0 次。<code>for</code> 循环在捕获时被展开：Dynamo 记下的是实际执行了哪些张量运算，而不是 Python 的控制流。整个前向在一张图里，Inductor 能在整张图的范围内找可以融合的运算。";
+      }
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

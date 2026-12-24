@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>程序设计：Python 与 C++ · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="01">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">课程 01 · 写程序</p>
+  <h1>程序设计：Python 与 C++</h1>
+  <p class="lead">同一组编程概念，用两种性格完全不同的语言各看一遍：Python 让你专注于“做什么”，C++ 逼你想清楚“数据放在哪里、归谁管”。两边对照，概念才看得清。</p>
+</header>
+
+<h2 id="map">课程地图</h2>
+<p>六章由浅入深分三段：先让程序<b>跑起来</b>（第 1–2 章），再理解数据<b>放在哪里</b>（第 3–4 章），最后学会把程序<b>组织好、做可靠</b>（第 5–6 章）。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">六章之间的关系</p>
+  <p class="viz-hint">点击方框进入对应章节。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>会用电脑、会打开终端（命令行）即可，不需要编程经验。中学数学足够。</p></div>
+  <div><h4>需要安装</h4><p><b>Python 3.10+</b>（<code>python --version</code> 检查）；C++ 编译器任选其一：<b>g++</b>（MinGW / Linux）、<b>clang++</b> 或 Visual Studio 的 <b>cl</b>，需支持 C++17。</p></div>
+  <div><h4>怎样运行示例</h4><p>Python：<code>python hello.py</code>。C++：<code>g++ -std=c++17 -Wall hello.cpp -o hello</code>，再运行 <code>./hello</code>（Windows 为 <code>hello.exe</code>）。</p></div>
+</div>
+
+<h2 id="code">配套代码</h2>
+<p>所有完整示例在 <a href="代码示例/README.md"><code>代码示例/</code></a> 目录中，每章末尾列出了对应文件。建议先读正文里的片段，再运行完整程序、改一改看看结果怎样变化。</p>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ch = n => "chapter-0" + n + ".html";
+  V.diagram("#course-map", { w: 800, h: 300,
+    groups: [
+      { x: 10, y: 20, w: 250, h: 270, label: "让程序跑起来" },
+      { x: 275, y: 20, w: 250, h: 270, label: "数据放在哪里" },
+      { x: 540, y: 20, w: 250, h: 270, label: "组织与可靠" }],
+    nodes: [
+      { id: "1", x: 135, y: 95, w: 200, h: 60, label: "1 程序是怎样运行的", sub: "解释/编译 · 类型 · 控制流", href: ch(1), cls: "accent" },
+      { id: "2", x: 135, y: 220, w: 200, h: 60, label: "2 函数与抽象", sub: "调用栈 · 作用域 · 递归", href: ch(2), cls: "accent" },
+      { id: "3", x: 400, y: 95, w: 200, h: 60, label: "3 组织数据：容器", sub: "list/dict/set · vector/map", href: ch(3), cls: "accent" },
+      { id: "4", x: 400, y: 220, w: 200, h: 60, label: "4 内存模型", sub: "引用 · 栈与堆 · RAII", href: ch(4), cls: "accent" },
+      { id: "5", x: 665, y: 95, w: 200, h: 60, label: "5 面向对象与泛型", sub: "封装 · 多态 · 模板", href: ch(5), cls: "accent" },
+      { id: "6", x: 665, y: 220, w: 200, h: 60, label: "6 工程化", sub: "构建 · 测试 · 调试 · 性能", href: ch(6), cls: "accent" }
+    ],
+    edges: [{ a: "1", b: "2" }, { a: "2", b: "3" }, { a: "3", b: "4" }, { a: "4", b: "5" }, { a: "5", b: "6" }, { a: "2", b: "4", dash: true, label: "调用栈", ly: 14 }]
+  });
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 章 算法分析：复杂度与正确性 · 数据结构与算法 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="02" data-chapter="1">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">数据结构与算法 · 第 1 章</p>
+  <h1>算法分析：复杂度与正确性</h1>
+  <p class="lead">评价一个算法，要回答两个问题：它<b>对不对</b>，它<b>有多快</b>。“多快”不能靠在某台电脑上跑一次来回答，我们需要一把与机器无关的尺子——复杂度。这一章打造这把尺子，后面每一章都会用它。</p>
+  <p class="question"><b>核心问题</b>怎样不运行程序，就判断它在大规模输入下是否够快、是否正确？</p>
+  <div class="chips"><span class="chip">约 90 分钟</span><span class="chip">8 节</span><span class="chip">交互：操作计数 · 大 O 定义 · 增长曲线 · 递归树 · 均摊</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>算法：把问题说清楚</h2>
+<div class="key"><b>算法</b>是解决一类问题的明确步骤：对每个合法输入，在有限步内停止，并给出正确输出。写算法之前，先把问题的<b>输入、输出和它们的关系</b>说清楚——这叫问题的规格（契约）。</div>
+<p>以“在列表中查找”为例。“找到 target”这句话不够精确，至少要回答：</p>
+<ul>
+  <li>如果 target 出现多次，返回哪一个？——<b>第一次</b>出现的下标。</li>
+  <li>如果不存在，返回什么？——<b>-1</b>（或抛出异常，但要事先约定）。</li>
+  <li>输入有什么前提？——列表无序；如果有序，可以用更快的算法（第 3 章）。</li>
+</ul>
+<pre data-lang="py">
+def first_index(values, target):
+    """返回 target 第一次出现的下标；不存在则返回 -1。"""
+    for i, v in enumerate(values):
+        if v == target:
+            return i
+    return -1
+</pre>
+<p>规格清楚了，才能讨论正确性（每种输入都满足约定吗？），也才能设计测试（第一次出现、多次出现、不存在、空列表）。同一个问题往往有多种算法，这门课的大部分内容，就是比较它们的<b>代价</b>。</p>
+<div class="def" data-label="数据结构">组织数据的方式，以及在它上面支持的操作和每个操作的代价。选择数据结构，就是在选择“哪些操作便宜，哪些操作昂贵”。比如列表按下标访问便宜、按值查找昂贵；集合按值查找便宜，却不能按下标访问。</div>
+</section>
+
+<section class="sec">
+<h2>从计时到计数</h2>
+<div class="key">程序运行时间受机器、语言、负载影响，不适合用来比较算法。我们改为数<b>基本操作</b>（一次比较、一次赋值、一次算术）的执行次数，把它写成输入规模 <i>n</i> 的函数 <i>T(n)</i>。</div>
+<p>下面四段代码的执行次数各不相同。拖动 <i>n</i>，观察每个格子代表的一次“循环体执行”怎样随 <i>n</i> 增长：</p>
+<div class="viz" id="viz-count">
+  <p class="viz-title">数一数：循环体执行了多少次</p>
+  <p class="viz-hint">每个小方格是一次循环体执行。</p>
+</div>
+<p>注意第三种：内层循环次数随 i 变化，总次数是 0 + 1 + … + (n−1) = n(n−1)/2，画出来是一个三角形——面积约为正方形的一半，但<b>增长方式</b>和正方形一样，都是 n² 级别。第四种每次让 i 翻倍，只需 log₂n 步就能超过 n。</p>
+<div class="tip">分析时只看<b>最内层</b>执行最多的那条语句即可。循环外的初始化、循环条件的检查，次数要么是常数，要么与循环体同阶，不改变结论。</div>
+</section>
+
+<section class="sec">
+<h2>渐近记号：O、Ω、Θ</h2>
+<div class="key">当 n 很大时，T(n) 中<b>增长最快的项</b>决定一切，常数系数也不重要。<b>O(g)</b> 表示“增长不超过 g”（上界），<b>Ω(g)</b> 表示“增长不低于 g”（下界），<b>Θ(g)</b> 表示“和 g 同阶”（既是上界也是下界）。</div>
+<div class="def" data-label="定义">若存在常数 c &gt; 0 和 n₀，使得对所有 n ≥ n₀ 都有 T(n) ≤ c·g(n)，则称 <b>T(n) = O(g(n))</b>。Ω 把 ≤ 换成 ≥；同时满足两者即为 Θ。</div>
+<div class="viz" id="viz-bigo">
+  <p class="viz-title">验证 3n² + 10n + 50 = O(n²)</p>
+  <p class="viz-hint">调整常数 c：只要从某个 n₀ 开始 c·n² 永远在上方，定义就成立。</p>
+</div>
+<p>从图中可以看出：c 取 3 时不行（低阶项让 T(n) 永远略高）；c 取 4 时，从 n₀ = 14 开始 4n² 就永远更大了。定义只要求<b>存在</b>某一组 c 和 n₀，所以 3n² + 10n + 50 = O(n²)。同样它也是 Ω(n²)（取 c = 3），因此是 Θ(n²)。</p>
+<p>化简规则：</p>
+<ul>
+  <li><b>丢掉低阶项</b>：n² + 100n + 7 → n²。</li>
+  <li><b>丢掉常数系数</b>：5n log n → n log n。对数的底数也不重要（log₂n 和 log₁₀n 只差常数倍）。</li>
+  <li><b>顺序执行取最大</b>：先 O(n) 再 O(n²)，合计 O(n²)。<b>嵌套相乘</b>：O(n) 的循环里调用 O(log n) 的函数，合计 O(n log n)。</li>
+</ul>
+<details class="deep"><summary>最好、最坏、平均情况</summary><div class="body">
+<p>同样规模 n 的不同输入，代价可能不同。first_index 在 target 恰好是第一个元素时只需 1 次比较（<b>最好情况</b>），不存在时需要 n 次（<b>最坏情况</b>）；若 target 等概率出现在每个位置，平均约 n/2 次（<b>平均情况</b>）。</p>
+<p>通常说“算法是 O(n)”，指的是最坏情况。最坏情况是一个保证：无论输入是什么，都不会更慢。平均情况需要对输入分布做假设，快速排序（第 3 章）就是一个平均 O(n log n)、最坏 O(n²) 的例子。</p>
+<p>注意：“最坏情况”和“O 记号”是两个独立的概念。最坏情况可以用 Θ 精确描述（first_index 的最坏情况是 Θ(n)）；O 只是一种上界写法。实践中人们常用 O 来表达“紧的界”，看到时要结合上下文理解。</p>
+</div></details>
+</section>
+
+<section class="sec">
+<h2>常见复杂度与代码形状</h2>
+<div class="key">绝大多数算法落在少数几个复杂度等级上：O(1) &lt; O(log n) &lt; O(n) &lt; O(n log n) &lt; O(n²) &lt; O(2ⁿ) &lt; O(n!)。每一级都对应典型的代码形状。n 一大，等级之间的差距是天文数字。</div>
+<div class="viz" id="viz-growth">
+  <p class="viz-title">增长曲线</p>
+  <p class="viz-hint">切换到对数刻度，才能在一张图上看清全部曲线。鼠标悬停查看具体数值。</p>
+</div>
+<table>
+  <thead><tr><th>复杂度</th><th>典型代码形状</th><th>例子</th><th>1 秒内能处理的 n（约 10⁸ 次操作）</th></tr></thead>
+  <tbody>
+    <tr><td>O(1)</td><td>不依赖 n 的固定几步</td><td>数组按下标访问、哈希表查找</td><td>任意</td></tr>
+    <tr><td>O(log n)</td><td>每步把问题规模减半</td><td>二分查找、平衡树查找</td><td>任意</td></tr>
+    <tr><td>O(n)</td><td>一层循环</td><td>线性查找、求和</td><td>约 10⁸</td></tr>
+    <tr><td>O(n log n)</td><td>分成两半递归 + 线性合并；或排序后扫描</td><td>归并排序、堆排序</td><td>约 5×10⁶</td></tr>
+    <tr><td>O(n²)</td><td>两层嵌套循环</td><td>枚举所有数对、插入排序</td><td>约 10⁴</td></tr>
+    <tr><td>O(2ⁿ)</td><td>每个元素选或不选</td><td>枚举所有子集</td><td>约 27</td></tr>
+    <tr><td>O(n!)</td><td>枚举所有排列</td><td>暴力旅行商</td><td>约 11</td></tr>
+  </tbody>
+</table>
+<div class="warn">右列是 C++ 的粗略估计。Python 每条基本操作慢 10–100 倍，1 秒大约只能完成 10⁶–10⁷ 次操作。但等级的差距远大于语言的差距：把 O(n²) 换成 O(n log n)，在 n = 10⁶ 时快约 5 万倍。</div>
+</section>
+
+<section class="sec">
+<h2>空间复杂度</h2>
+<div class="key"><b>空间复杂度</b>衡量算法运行时<b>额外</b>需要的内存（不计输入本身），同样用 O 记号表示。递归调用的栈帧也占空间：递归深度为 d，就至少需要 O(d) 的栈空间。</div>
+<div class="code-pair">
+<pre data-lang="py" data-title="O(1) 额外空间">
+def reverse_in_place(a):
+    i, j = 0, len(a) - 1
+    while i &lt; j:
+        a[i], a[j] = a[j], a[i]
+        i += 1; j -= 1
+</pre>
+<pre data-lang="py" data-title="O(n) 额外空间">
+def reversed_copy(a):
+    out = []
+    for x in reversed(a):
+        out.append(x)
+    return out
+</pre>
+</div>
+<pre data-lang="py" data-title="递归：O(n) 栈空间">
+def total(a, i=0):
+    if i == len(a):
+        return 0
+    return a[i] + total(a, i + 1)   # 递归深度 n，每层一个栈帧
+</pre>
+<p>时间和空间常常可以互相交换：哈希表用 O(n) 的额外空间，把查找从 O(n) 降到 O(1)；动态规划（第 6 章）用一张表记住子问题的答案，避免重复计算。空间的限制往往比时间更“硬”——时间长了只是慢，内存不够程序就直接崩溃了。</p>
+<div class="warn">Python 默认递归深度上限约 1000。即使算法的时间复杂度没问题，O(n) 深度的递归在 n = 10⁵ 时也会触发 RecursionError。这类递归应改写成循环。</div>
+</section>
+
+<section class="sec">
+<h2>正确性：循环不变量</h2>
+<div class="key">怎样确信一个循环是对的？找出一个<b>循环不变量</b>——每次循环开始时都成立的命题。证明三件事：<b>初始化</b>（第一次循环前成立）、<b>保持</b>（若本轮开始时成立，下一轮开始时仍成立）、<b>终止</b>（循环结束时，不变量加上退出条件推出想要的结果）。</div>
+<pre data-lang="py">
+def maximum(a):          # 前提：a 非空
+    best = a[0]
+    for i in range(1, len(a)):
+        # 不变量：best == max(a[0..i))，即前 i 个元素中的最大值
+        if a[i] &gt; best:
+            best = a[i]
+    return best
+</pre>
+<div class="viz" id="viz-inv">
+  <p class="viz-title">循环不变量：best 始终是“已看过部分”的最大值</p>
+  <p class="viz-hint">绿色区域是已处理的前缀 a[0..i)，不变量断言 best 等于其中的最大值。</p>
+</div>
+<ul>
+  <li><b>初始化</b>：i = 1 时，前缀是 a[0..1) = [a[0]]，best = a[0]，成立。</li>
+  <li><b>保持</b>：若 best = max(a[0..i))，本轮比较 a[i] 后 best = max(a[0..i+1))，成立。</li>
+  <li><b>终止</b>：循环结束时 i = n，不变量变成 best = max(a[0..n))，正是整个数组的最大值。</li>
+</ul>
+<p>这和数学归纳法是同一个思路。对简单循环它显得多余，但对二分查找、划分（第 3 章）这类边界容易写错的算法，先写下不变量，再按不变量写代码，几乎能消灭所有“差一”错误。</p>
+</section>
+
+<section class="sec">
+<h2>递归的代价：递推式与递归树</h2>
+<div class="key">递归算法的运行时间可以写成<b>递推式</b>：T(n) = 子问题的代价之和 + 本层的额外工作。把递归展开成一棵<b>递归树</b>，逐层求和，就能得到复杂度。</div>
+<div class="viz" id="viz-rtree">
+  <p class="viz-title">递归树：逐层展开，逐层求和</p>
+  <p class="viz-hint">方框里是子问题规模，右侧是该层的总工作量。选择不同的递推式比较。</p>
+</div>
+<table>
+  <thead><tr><th>递推式</th><th>典型算法</th><th>解</th><th>直觉</th></tr></thead>
+  <tbody>
+    <tr><td>T(n) = T(n/2) + O(1)</td><td>二分查找</td><td>O(log n)</td><td>只有一条路径，共 log n 层</td></tr>
+    <tr><td>T(n) = 2T(n/2) + O(1)</td><td>二叉树遍历</td><td>O(n)</td><td>每层节点数翻倍，叶子层占主导</td></tr>
+    <tr><td>T(n) = 2T(n/2) + O(n)</td><td>归并排序</td><td>O(n log n)</td><td>每层总工作都是 n，共 log n 层</td></tr>
+    <tr><td>T(n) = T(n−1) + O(n)</td><td>选择排序、最坏情况的快速排序</td><td>O(n²)</td><td>n + (n−1) + … + 1</td></tr>
+    <tr><td>T(n) = 2T(n−1) + O(1)</td><td>汉诺塔、朴素斐波那契</td><td>O(2ⁿ)</td><td>每层节点数翻倍，共 n 层</td></tr>
+  </tbody>
+</table>
+<details class="deep"><summary>主定理（Master Theorem）</summary><div class="body">
+<p>对形如 T(n) = a·T(n/b) + O(n<sup>d</sup>) 的递推式（a ≥ 1 个子问题，每个规模 n/b，本层工作 n<sup>d</sup>），比较 d 与 log<sub>b</sub>a：</p>
+<ul>
+  <li>d &gt; log<sub>b</sub>a：本层工作占主导（树“头重”），T(n) = O(n<sup>d</sup>)。</li>
+  <li>d = log<sub>b</sub>a：每层工作相同，T(n) = O(n<sup>d</sup> log n)。归并排序 a = 2, b = 2, d = 1 属于此类。</li>
+  <li>d &lt; log<sub>b</sub>a：叶子占主导（树“脚重”），T(n) = O(n<sup>log<sub>b</sub>a</sup>)。</li>
+</ul>
+<p>例如 Karatsuba 大数乘法 T(n) = 3T(n/2) + O(n)，log₂3 ≈ 1.585 &gt; 1，所以是 O(n<sup>1.585</sup>)，比小学竖式乘法的 O(n²) 快。</p>
+</div></details>
+</section>
+
+<section class="sec">
+<h2>均摊分析</h2>
+<div class="key">有些操作<b>大多数时候很便宜，偶尔很贵</b>。<b>均摊分析</b>计算一长串操作的总代价再平均，得到每次操作的均摊代价。Python list 的 append 偶尔要整体搬家，但均摊代价是 O(1)。</div>
+<p>回忆「程序设计」第 3 章：动态数组容量不够时，申请一块更大的内存，把旧元素全部复制过去。如果每次<b>翻倍</b>，复制发生在第 1、2、4、8、16… 次 append，n 次 append 的复制总量是 1 + 2 + 4 + … &lt; 2n，加上 n 次写入，总代价 &lt; 3n，平均每次不到 3。</p>
+<div class="viz" id="viz-amort">
+  <p class="viz-title">逐次 append 的代价</p>
+  <p class="viz-hint">每根柱是一次 append 的代价（写入 1 + 复制的元素数）；折线是到目前为止的平均代价。</p>
+</div>
+<p>如果每次只多申请固定的 4 个位置，复制总量约为 n²/8，平均代价随 n 线性增长——append 退化成了 O(n)。<b>按比例</b>扩容（×2 或 ×1.5）是保证均摊 O(1) 的关键。</p>
+<div class="note">均摊 O(1) 不等于每次都是 O(1)。对单次延迟敏感的场景（如游戏每帧、实时系统），一次偶发的大复制可能造成卡顿，这时会预先 <code>reserve</code> 足够容量，或使用不需要整体搬家的结构。</div>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>规格先行</b>先说清输入、输出和边界情况，才能讨论正确性和代价。</div>
+  <div><b>计数代替计时</b>数基本操作的次数 T(n)，与机器无关。</div>
+  <div><b>渐近记号</b>O 上界、Ω 下界、Θ 同阶；丢掉常数和低阶项。</div>
+  <div><b>复杂度等级</b>1 &lt; log n &lt; n &lt; n log n &lt; n² &lt; 2ⁿ；等级差距远大于常数差距。</div>
+  <div><b>空间</b>只计额外空间；递归深度也是空间。</div>
+  <div><b>循环不变量</b>初始化、保持、终止三步证明循环正确。</div>
+  <div><b>递归树</b>逐层求和解递推式；每层相同则乘以层数 log n。</div>
+  <div><b>均摊</b>偶尔昂贵的操作平摊到每次；按比例扩容使 append 均摊 O(1)。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>给出下面各函数的 Θ 复杂度：<br>① 5n³ + 2n² + 1000　② 3ⁿ + n¹⁰⁰　③ log(n²)　④ n + n log n　⑤ 100 <span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>① Θ(n³)　② Θ(3ⁿ)（指数增长终将超过任何多项式）　③ log(n²) = 2 log n，Θ(log n)　④ Θ(n log n)　⑤ Θ(1)</div></details></li>
+  <li><p>分析下面代码的时间复杂度：<pre data-lang="py">
+def f(n):
+    count = 0
+    i = n
+    while i &gt; 0:
+        for j in range(i):
+            count += 1
+        i //= 2
+    return count
+</pre><span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>内层循环依次执行 n、n/2、n/4、… 次，总和 n(1 + 1/2 + 1/4 + …) &lt; 2n，所以是 <b>Θ(n)</b>，而不是看起来的 O(n log n)。外层确实循环 log n 次，但每次的工作量在减半，不能简单相乘。</div></details></li>
+  <li><p>为下面的函数写出循环不变量，并证明它返回 a 中所有元素之和。<pre data-lang="py">
+def total(a):
+    s = 0
+    for i in range(len(a)):
+        s += a[i]
+    return s
+</pre><span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>不变量：每次循环开始时 s = a[0] + … + a[i−1]（前 i 个元素之和）。初始化：i = 0 时 s = 0，是空前缀之和。保持：本轮加上 a[i]，下一轮开始时 s 是前 i+1 个元素之和。终止：i = n，s 是全部元素之和。</div></details></li>
+  <li><p>用递归树求解 T(n) = 3T(n/3) + n 和 T(n) = 4T(n/2) + n。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>① 第 k 层有 3ᵏ 个规模 n/3ᵏ 的子问题，每层总工作 n，共 log₃n 层，T(n) = Θ(n log n)。② 第 k 层有 4ᵏ 个规模 n/2ᵏ 的子问题，每层总工作 4ᵏ · n/2ᵏ = 2ᵏ n，逐层翻倍，叶子层（k = log₂n）占主导：2^(log₂n)·n = n²，T(n) = Θ(n²)。主定理：log₂4 = 2 &gt; d = 1，结果 n²。</div></details></li>
+  <li><p>一个计数器用二进制表示，每次加 1 的代价是被翻转的位数（如 0111 → 1000 翻转 4 位）。从 0 开始连续加 n 次，总代价是多少？均摊到每次是多少？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>最低位每次都翻转（n 次），第 1 位每 2 次翻转一次（n/2 次），第 2 位每 4 次一次……总代价 n + n/2 + n/4 + … &lt; 2n，均摊每次 O(1)。虽然最坏的单次加法要翻转 log n 位，但这种情况很少发生。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/first_index.py">first_index.py</a> / <a href="代码示例/first_index.cpp">first_index.cpp</a> <span class="muted">— 规格、边界与测试</span></li>
+  <li><a href="代码示例/recursion.py">recursion.py</a> <span class="muted">— 递归与递归深度</span></li>
+  <li><b>延伸</b> <span class="muted">— 《算法导论》第 2–4 章（循环不变量、渐近记号、递推式）；《算法》（Sedgewick）第 1.4 节“算法分析”。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 210,
+    groups: [{ x: 8, y: 10, w: 160, h: 190, label: "问题" }, { x: 180, y: 10, w: 470, h: 190, label: "有多快" }, { x: 662, y: 10, w: 190, h: 190, label: "对不对" }],
+    nodes: [
+      { s: 1, x: 88, y: 105, t: "规格与算法", w: 130 },
+      { s: 2, x: 262, y: 65, t: "计数", w: 120 },
+      { s: 3, x: 412, y: 65, t: "O、Ω、Θ", w: 120 },
+      { s: 4, x: 570, y: 65, t: "常见复杂度", w: 130 },
+      { s: 5, x: 262, y: 155, t: "空间复杂度", w: 120 },
+      { s: 7, x: 412, y: 155, t: "递归树", w: 120 },
+      { s: 8, x: 570, y: 155, t: "均摊分析", w: 130 },
+      { s: 6, x: 757, y: 105, t: "循环不变量", w: 150 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 3, b: 7 }, { a: 7, b: 8, line: true, dash: true }, { a: 1, b: 6, curve: -60 }]
+  });
+
+  /* 1.2 操作计数网格 */
+  (function () {
+    const host = V.$("#viz-count");
+    const codes = {
+      a: { src: "for i in range(n):\n    work()", f: n => n, formula: n => `n = ${n}`, cell: (i, j, n) => j === 0 && i < n, rows: () => 1 },
+      b: { src: "for i in range(n):\n    for j in range(n):\n        work()", f: n => n * n, formula: n => `n² = ${n * n}`, cell: (i, j, n) => i < n && j < n },
+      c: { src: "for i in range(n):\n    for j in range(i):\n        work()", f: n => n * (n - 1) / 2, formula: n => `n(n−1)/2 = ${n * (n - 1) / 2}`, cell: (i, j, n) => i < n && j < i },
+      d: { src: "i = 1\nwhile i < n:\n    work()\n    i *= 2", f: n => n <= 1 ? 0 : Math.ceil(Math.log2(n)), formula: n => `⌈log₂ n⌉ = ${n <= 1 ? 0 : Math.ceil(Math.log2(n))}` }
+    };
+    let which = "b", n = 8;
+    const row = V.controls(host);
+    V.seg(row, [["a", "单层循环"], ["b", "双层循环"], ["c", "三角形循环"], ["d", "翻倍循环"]], which, v => { which = v; draw(); });
+    V.slider(row, "n = ", 1, 16, n, 1, v => { n = v; draw(); });
+    const [L, R] = V.grid2(host, null, null, "0.9fr 1.1fr");
+    const codeHost = V.h("div", {}); L.appendChild(codeHost);
+    const out = V.h("div", { class: "viz-out", style: "margin-top:10px" }); L.appendChild(out);
+    const svg = V.svg(R, 400, 400);
+    function draw() {
+      const C = codes[which];
+      V.clear(codeHost); V.codeView(codeHost, C.src, "py").hl(which === "d" ? 3 : which === "a" ? 2 : 3);
+      V.clear(svg);
+      const sz = 22, x0 = 34, y0 = 30;
+      V.text(svg, x0 + 8 * sz, 12, "j →", "xs mute");
+      V.text(svg, 12, y0 + 8 * sz, "i ↓", "xs mute");
+      let cnt = 0;
+      if (which === "d") {
+        // 数轴：1..n，标出 i 的取值
+        for (let k = 1; k <= 16; k++) {
+          const x = x0 + (k - 1) * sz;
+          V.rect(svg, x, 170, sz - 3, sz - 3, k <= n ? "ghost" : "dim", 3);
+          V.text(svg, x + (sz - 3) / 2, 170 + sz + 6, k, "xs mute mono");
+        }
+        let i = 1, prev = null;
+        while (i < n) {
+          const x = x0 + (i - 1) * sz;
+          V.rect(svg, x, 170, sz - 3, sz - 3, "hl", 3);
+          if (prev != null) V.arrow(svg, x0 + (prev - 1) * sz + 10, 162, x + 10, 162, { cls: "acc", curve: -Math.min(40, (i - prev) * 6) });
+          prev = i; i *= 2; cnt++;
+        }
+        V.text(svg, 200, 240, "i 的取值：1, 2, 4, 8 … 每次翻倍", "sm mute");
+      } else {
+        for (let i = 0; i < 16; i++) for (let j = 0; j < 16; j++) {
+          const on = which === "a" ? (i === 0 && j < n) : C.cell(i, j, n);
+          const inside = which === "a" ? i === 0 && j < 16 : i < n && j < n;
+          if (on) cnt++;
+          if (which === "a" && i > 0) continue;
+          V.rect(svg, x0 + j * sz, y0 + i * sz, sz - 3, sz - 3, on ? "hl" : inside ? "ghost" : "dim", 3);
+        }
+      }
+      out.innerHTML = `执行次数 <b>${cnt}</b>　公式：${C.formula(n)}<br><span class="muted">n 翻倍时：${which === "a" ? "次数翻倍" : which === "d" ? "次数只加 1" : "次数约变为 4 倍"}</span>`;
+    }
+    draw();
+  })();
+
+  /* 1.3 大 O 定义 */
+  (function () {
+    const host = V.$("#viz-bigo");
+    let c = 4;
+    const row = V.controls(host);
+    const T = n => 3 * n * n + 10 * n + 50;
+    const out = V.h("div", { class: "viz-out" });
+    const opts = { w: 680, h: 300, x: { min: 0, max: 30, label: "n", name: "n" }, y: { min: 0, max: 3600, label: "操作次数", ticks: [0, 1000, 2000, 3000], fmt: v => v ? (v / 1000) + "k" : "0", tipFmt: v => Math.round(v) }, vlines: [], bands: [], series: [] };
+    V.slider(row, "c = ", 1, 8, c, 0.5, v => { c = v; draw(); });
+    const chart = V.chart(host, opts);
+    host.appendChild(out);
+    function draw() {
+      let n0 = null;
+      for (let n = 0; n <= 200; n++) { let ok = true; for (let m = n; m <= 400; m++) if (T(m) > c * m * m) { ok = false; break; } if (ok) { n0 = n; break; } }
+      opts.vlines = n0 != null && n0 <= 30 ? [{ x: n0, label: "n₀ = " + n0 }] : [];
+      opts.bands = n0 != null && n0 <= 30 ? [{ x0: n0, x1: 30 }] : [];
+      chart.update([
+        { name: "T(n) = 3n²+10n+50", slot: 1, pts: V.sample(T, 0, 30, 60) },
+        { name: `c·n² = ${c}n²`, slot: 2, pts: V.sample(n => c * n * n, 0, 30, 60), dash: true }
+      ]);
+      out.innerHTML = n0 == null ? `c = ${c} 时，T(n) 总比 ${c}n² 大（3n² 的系数已经用掉了 c 的全部），<b>找不到 n₀</b>。试试更大的 c。`
+        : `c = ${c}：从 <b>n₀ = ${n0}</b> 起，T(n) ≤ ${c}n² 永远成立（阴影区）。所以 T(n) = O(n²)。`;
+    }
+    draw();
+  })();
+
+  /* 1.4 增长曲线 */
+  (function () {
+    const host = V.$("#viz-growth");
+    const row = V.controls(host);
+    const box = V.h("div", {}); host.appendChild(box);
+    let mode = "lin";
+    V.seg(row, [["lin", "线性刻度"], ["log", "对数刻度"]], mode, v => { mode = v; draw(); });
+    const fs = [["log n", n => Math.log2(n)], ["n", n => n], ["n log n", n => n * Math.log2(n)], ["n²", n => n * n], ["2ⁿ", n => 2 ** n]];
+    function draw() {
+      V.clear(box);
+      const log = mode === "log";
+      const xmax = log ? 64 : 32;
+      const ymax = log ? 1e8 : 300;
+      V.chart(box, { w: 680, h: 320,
+        x: { min: 1, max: xmax, label: "输入规模 n", name: "n", fmt: v => Math.round(v) },
+        y: log ? { min: 1, max: ymax, log: true, label: "操作次数（对数）", fmt: v => v >= 1e6 ? "10^" + Math.round(Math.log10(v)) : v.toLocaleString(), tipFmt: v => v >= 1e6 ? v.toExponential(1) : (+v.toPrecision(3)).toLocaleString() }
+                 : { min: 0, max: ymax, label: "操作次数", tipFmt: v => v > 1e6 ? v.toExponential(1) : +v.toPrecision(3) },
+        series: fs.map(([name, f], k) => ({ name, slot: k + 1, pts: V.range(1, xmax + 1).map(n => [n, f(n) > ymax * 1.05 ? null : f(n)]) }))
+      });
+    }
+    draw();
+  })();
+
+  /* 1.6 循环不变量 */
+  (function () {
+    const host = V.$("#viz-inv");
+    const a = [3, 8, 2, 9, 4, 9, 1, 6];
+    const svg = V.svg(host, 620, 150);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const steps = [];
+    let best = a[0];
+    steps.push({ i: 1, best, cmp: null, text: `初始化：best = a[0] = ${best}。已处理前缀 a[0..1) = [${a[0]}]，不变量成立。` });
+    for (let i = 1; i < a.length; i++) {
+      const upd = a[i] > best;
+      steps.push({ i, best, cmp: i, text: `比较 a[${i}] = ${a[i]} 与 best = ${best}：${upd ? "<b>更大，更新 best</b>" : "不更大，best 不变"}。` });
+      if (upd) best = a[i];
+      steps.push({ i: i + 1, best, cmp: null, text: `进入下一轮前：best = ${best} = max(a[0..${i + 1}))。不变量保持成立。` });
+    }
+    steps.push({ i: a.length, best, cmp: null, done: true, text: `终止：i = n = ${a.length}，不变量即 best = max(整个数组) = <b>${best}</b>。` });
+    V.stepper(host, { steps, auto: 1000, render(s) {
+      V.clear(svg);
+      const W = 60, x0 = 70, y0 = 50;
+      V.rect(svg, x0 - 4, y0 - 6, s.i * W + 8 - 2, 52, "ok", 8);
+      V.drawArray(svg, a, { x: x0, y: y0, w: W - 6, h: 40, gap: 6, cls: i => i === s.cmp ? "hl" : i < s.i ? "" : "dim" });
+      V.text(svg, x0 + (s.i * W) / 2, 24, "已处理 a[0..i)", "sm ok b");
+      V.text(svg, 520, 128, "best = " + s.best, "lg b mono acc");
+      V.text(svg, 34, 70, "a", "b mono mute");
+    } });
+  })();
+
+  /* 1.7 递归树 */
+  (function () {
+    const host = V.$("#viz-rtree");
+    const row = V.controls(host);
+    const svg = V.svg(host, 760, 300);
+    const recs = {
+      ms: { name: "T(n) = 2T(n/2) + n", levels: V.range(5).map(k => ({ count: 2 ** k, size: 16 / 2 ** k, cost: 16 / 2 ** k })), res: "每层都是 16，共 5 层：总计 80 ≈ n·log₂n + n，即 <b>Θ(n log n)</b>。" },
+      bs: { name: "T(n) = T(n/2) + 1", levels: V.range(5).map(k => ({ count: 1, size: 16 / 2 ** k, cost: 1 })), res: "每层只有一个子问题，代价 1，共 log₂16 + 1 = 5 层：<b>Θ(log n)</b>。" },
+      tr: { name: "T(n) = 2T(n/2) + 1", levels: V.range(5).map(k => ({ count: 2 ** k, size: 16 / 2 ** k, cost: 1 })), res: "各层总代价 1, 2, 4, 8, 16：叶子层占了一半，总计 31 = 2n − 1，<b>Θ(n)</b>。" },
+      sq: { name: "T(n) = T(n−1) + n", levels: V.range(8).map(k => ({ count: 1, size: 8 - k, cost: 8 - k })), res: "8 + 7 + … + 1 = 36 = n(n+1)/2：<b>Θ(n²)</b>。规模每次只减 1，层数是 n 而不是 log n。" }
+    };
+    let cur = "ms";
+    let st = null;
+    V.seg(row, [["ms", "2T(n/2)+n 归并排序"], ["bs", "T(n/2)+1 二分查找"], ["tr", "2T(n/2)+1 树遍历"], ["sq", "T(n−1)+n 选择排序"]], cur, v => { cur = v; st.setSteps(mk()); });
+    function mk() {
+      const R = recs[cur]; let sum = 0;
+      return R.levels.map((L, k) => { sum += L.count * L.cost; return { k, sum, text: k === R.levels.length - 1 ? R.res : `第 ${k} 层：${L.count} 个规模为 ${L.size} 的子问题，每个本层工作 ${L.cost}，本层合计 <b>${L.count * L.cost}</b>。累计 ${sum}。` }; });
+    }
+    st = V.stepper(host, { steps: mk(), auto: 1100, render(s) {
+      const R = recs[cur];
+      V.clear(svg);
+      V.text(svg, 300, 14, R.name + "　（n = " + R.levels[0].size + "）", "sm b");
+      const lh = Math.min(52, 250 / R.levels.length);
+      R.levels.forEach((L, k) => {
+        if (k > s.k) return;
+        const y = 34 + k * lh, W = 600, bw = Math.min(60, W / L.count - 4);
+        for (let j = 0; j < L.count; j++) {
+          const cx = (j + 0.5) * W / L.count;
+          V.box(svg, cx - bw / 2, y, bw, lh - 14, { label: String(L.size), cls: k === s.k ? "hl" : "", labelCls: "b mono xs", rx: 5 });
+          if (k > 0) { const pc = (Math.floor(j / (L.count / R.levels[k - 1].count)) + 0.5) * W / R.levels[k - 1].count; V.line(svg, pc, y - 14, cx, y, "thin"); }
+        }
+        V.text(svg, 640, y + (lh - 14) / 2, `${L.count} × ${L.cost} = ${L.count * L.cost}`, "sm mono " + (k === s.k ? "b acc" : "mute"), "start");
+      });
+      V.line(svg, 625, 30, 625, 290, "thin dash");
+    } });
+  })();
+
+  /* 1.8 均摊 */
+  (function () {
+    const host = V.$("#viz-amort");
+    const row = V.controls(host);
+    const svg = V.svg(host, 760, 260);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let mode = "dbl";
+    V.seg(row, [["dbl", "容量翻倍"], ["add", "每次 +4"]], mode, v => { mode = v; draw(); });
+    function draw() {
+      const N = 48, costs = [];
+      let cap = 1, size = 0, total = 0;
+      for (let k = 0; k < N; k++) {
+        let c = 1;
+        if (size === cap) { c += size; cap = mode === "dbl" ? cap * 2 : cap + 4; }
+        size++; total += c; costs.push(c);
+      }
+      V.clear(svg);
+      const x0 = 50, y0 = 20, W = 680, H = 190, max = 48;
+      [0, 12, 24, 36, 48].forEach(v => { const y = y0 + H - v / max * H; V.s("line", { x1: x0, x2: x0 + W, y1: y, y2: y, cls: "v-grid" }, svg); V.text(svg, x0 - 8, y, v, "xs mute mono", "end"); });
+      V.drawBars(svg, costs, { x: x0, y: y0, w: W, h: H, max, labels: false, cls: (i, v) => v > 1 ? "hl" : "blue" });
+      let run = 0;
+      const d = costs.map((c, i) => { run += c; const avg = run / (i + 1); return (i ? "L" : "M") + (x0 + (i + 0.5) * W / N).toFixed(1) + "," + (y0 + H - avg / max * H).toFixed(1); }).join(" ");
+      V.s("path", { d, cls: "v-line", style: "stroke:var(--text)", "stroke-width": 2.4 }, svg);
+      V.text(svg, x0 + W + 4, y0 + H - (total / N) / max * H, "平均", "xs b", "start");
+      V.text(svg, x0 + W / 2, y0 + H + 18, "第 1 … 48 次 append", "xs mute");
+      V.s("line", { x1: x0, x2: x0 + W, y1: y0 + H, y2: y0 + H, cls: "v-axis" }, svg);
+      out.innerHTML = `48 次 append 总代价 <b>${total}</b>，平均每次 <b>${(total / N).toFixed(2)}</b>。` + (mode === "dbl" ? "橙色的高柱（搬家）越来越高，但也越来越稀疏，平均值稳定在 3 以下。" : "搬家每 4 次就发生一次，而且越来越贵，平均值一路上升。");
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

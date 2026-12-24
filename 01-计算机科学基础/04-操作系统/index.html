@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>操作系统 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="04">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">课程 04 · 机器怎样执行</p>
+  <h1>操作系统</h1>
+  <p class="lead">你的电脑上同时跑着上百个程序，每一个都以为自己独占了 CPU 和全部内存，都能放心地把文件写进磁盘而不怕和别人冲突。制造这些“幻觉”的，就是操作系统。这门课沿着三条主线——<b>虚拟化</b>、<b>并发</b>、<b>持久化</b>——看它怎样管理硬件，又给程序提供了哪些抽象。</p>
+</header>
+
+<h2 id="map">课程地图</h2>
+<p>第 1 章先弄清操作系统的位置：它运行在特权模式下，程序通过系统调用请它办事。接下来是三条主线：第 2、4 章讲<b>虚拟化</b>，把一个 CPU 变成许多个（进程与调度），把一块物理内存变成许多个独立的地址空间（虚拟内存）；第 3 章讲<b>并发</b>，多个执行流共享数据时怎样不出错；第 5 章讲<b>持久化</b>，数据怎样在断电和崩溃后依然完好。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">五章之间的关系</p>
+  <p class="viz-hint">点击方框进入对应章节。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="lab">试验台</h2>
+<p>和章节并行的一个动手项目：从“程序直接使用物理地址”出发，一版只解决一个问题，依次加上基址与界限、分页、TLB、按需调页、页面置换和多级页表。可以在学第 4 章之前先走一遍建立直觉，也可以学完后用它检验理解。</p>
+<div class="chapter-cards" id="lab-cards"></div>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>「程序设计」（会写 Python，能读简单的 C）；「计算机组成原理」第 3 章（指令与栈）和第 5 章（缓存与 TLB）。</p></div>
+  <div><h4>学习环境</h4><p>建议准备一个 Linux 环境（虚拟机、WSL 或云服务器），文中的 <code>ps</code>、<code>strace</code>、<code>/proc</code> 等命令都可以亲手试一试。Windows 和 macOS 上的概念相同，只是工具不同。</p></div>
+  <div><h4>学习方法</h4><p>每个交互模型都对应一个真实的机制：调度器、锁、页表、日志。先在模型里看懂规则，再用代码示例和系统命令去验证它。</p></div>
+</div>
+
+<h2 id="extras">配套资源</h2>
+<ul class="resources">
+  <li><a href="lab.html">试验台：从 0 到 1 造虚拟内存</a> <span class="muted">— 本课的动手项目：七个版本，从直接使用物理地址升级到带 TLB、按需调页和多级页表的虚拟内存</span></li>
+  <li><a href="代码示例/README.md">代码示例/</a> <span class="muted">— 本课程的 Python 小实验：调度、锁、生产者消费者、页面置换、原子写文件……每章末尾列出对应文件</span></li>
+  <li><b>推荐教材</b> <span class="muted">— 《Operating Systems: Three Easy Pieces》（OSTEP，免费在线阅读，本课程的三条主线即来自此书）；MIT 6.1810 的 xv6 讲义（一个只有几千行的教学用 Unix 内核）。</span></li>
+</ul>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ch = n => "chapter-0" + n + ".html";
+  V.diagram("#course-map", { w: 800, h: 300,
+    groups: [
+      { x: 10, y: 20, w: 180, h: 270, label: "位置" },
+      { x: 200, y: 20, w: 210, h: 270, label: "虚拟化" },
+      { x: 420, y: 20, w: 180, h: 270, label: "并发" },
+      { x: 610, y: 20, w: 180, h: 270, label: "持久化" }],
+    nodes: [
+      { id: "1", x: 100, y: 155, w: 160, h: 64, label: "1 系统调用", sub: "特权级 · 中断 · 内核", href: ch(1), cls: "accent" },
+      { id: "2", x: 305, y: 95, w: 180, h: 64, label: "2 进程与调度", sub: "fork · 上下文切换 · 调度", href: ch(2), cls: "accent" },
+      { id: "4", x: 305, y: 220, w: 180, h: 64, label: "4 虚拟内存", sub: "分页 · 页表 · 置换", href: ch(4), cls: "accent" },
+      { id: "3", x: 510, y: 95, w: 160, h: 64, label: "3 并发与同步", sub: "锁 · 条件变量 · 死锁", href: ch(3), cls: "accent" },
+      { id: "5", x: 700, y: 155, w: 160, h: 64, label: "5 文件系统与 I/O", sub: "inode · fsync · 日志", href: ch(5), cls: "accent" }
+    ],
+    edges: [{ a: "1", b: "2" }, { a: "1", b: "4" }, { a: "2", b: "3" }, { a: "2", b: "4", line: true, dash: true }, { a: "4", b: "5", dash: true, label: "页缓存 · mmap", ly: 16 }, { a: "3", b: "5", dash: true }]
+  });
+});
+</script>
+</body>
+</html>

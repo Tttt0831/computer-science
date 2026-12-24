@@ -1,0 +1,7 @@
+{
+  "data": "../../../../03-数据工程/代码示例/data/paragraphs-clean.jsonl",
+  "seed": 0,
+  "test_ratio": 0.2,
+  "ngram": [1, 2],
+  "alpha": 0.1
+}

@@ -1,0 +1,550 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 6 章 算法设计范式 · 数据结构与算法 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="02" data-chapter="6">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">数据结构与算法 · 第 6 章</p>
+  <h1>算法设计范式</h1>
+  <p class="lead">前面各章的算法看起来五花八门，但背后只有少数几种思路：把问题拆成独立的小问题（分治）、每步做眼前最好的选择（贪心）、记住重叠子问题的答案（动态规划）、系统地试探并及时放弃（回溯）。掌握这些范式，面对新问题时就有了出发点。</p>
+  <p class="question"><b>核心问题</b>面对一个没见过的问题，怎样系统地设计出一个高效的算法？</p>
+  <div class="chips"><span class="chip">约 120 分钟</span><span class="chip">8 节</span><span class="chip">交互：分治 · 活动选择 · 记忆化 · 编辑距离 · 背包 · N 皇后</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>从暴力解出发</h2>
+<div class="key">设计算法的第一步，是写出一个<b>正确但慢</b>的暴力解：枚举所有可能的候选答案，逐个检查。它给出正确答案的基准，也揭示了哪里在做重复工作——那正是优化的入口。</div>
+<p>贯穿本章前半部分的例子：<b>最大子数组和</b>——在整数数组中找一段连续子数组，使其元素和最大。</p>
+<div class="viz" id="viz-brute">
+  <p class="viz-title">暴力枚举所有子数组</p>
+  <p class="viz-hint">长度为 n 的数组有 n(n+1)/2 个子数组。橙色是当前子数组，绿色是目前最好的。</p>
+</div>
+<pre data-lang="py">
+def max_subarray_brute(a):                # O(n²)
+    best = a[0]
+    for i in range(len(a)):
+        s = 0
+        for j in range(i, len(a)):
+            s += a[j]                     # 复用 a[i..j-1] 的和，而不是重新求和（否则 O(n³)）
+            best = max(best, s)
+    return best
+</pre>
+<p>同一个问题，后面会依次看到分治的 O(n log n) 解和动态规划的 O(n) 解。注意上面代码中已经有一个小优化：用 <code>s += a[j]</code> 复用前一段的和，把 O(n³) 降到了 O(n²)。“不重复计算已经算过的东西”正是动态规划的核心思想。</p>
+</section>
+
+<section class="sec">
+<h2>分治</h2>
+<div class="key"><b>分治</b>三步：<b>分</b>——把问题拆成若干个规模更小的、<b>相互独立</b>的同类子问题；<b>治</b>——递归求解；<b>合</b>——把子问题的答案组合成原问题的答案。难点通常在“合”。</div>
+<p>最大子数组用分治：从中间切开，答案要么完全在左半，要么完全在右半（递归求解），要么<b>跨过中点</b>。跨中点的最大和可以 O(n) 求出：从中点向左延伸找最大和，向右延伸找最大和，两者相加。</p>
+<div class="viz" id="viz-dc">
+  <p class="viz-title">分治求最大子数组：最顶层的“合”</p>
+  <p class="viz-hint">左右两半的答案由递归给出，这里只演示怎样计算跨过中点的最大和。</p>
+</div>
+<p>递推式 T(n) = 2T(n/2) + O(n)，和归并排序一样是 O(n log n)。分治的经典例子：归并排序、快速排序（第 3 章）、二分查找（每次只需递归一半）、快速幂、大整数乘法（Karatsuba）、快速傅里叶变换（FFT）。</p>
+<pre data-lang="py">
+def power(x, n):                 # 快速幂：x^n = (x^(n/2))^2，O(log n) 次乘法
+    if n == 0:
+        return 1
+    half = power(x, n // 2)      # 只递归一次，结果复用两次
+    return half * half * (x if n % 2 else 1)
+</pre>
+</section>
+
+<section class="sec">
+<h2>贪心：局部最优何时等于全局最优</h2>
+<div class="key"><b>贪心</b>每一步都做当前看起来最好的选择，并且<b>永不反悔</b>。它简单高效，但只在问题具有“贪心选择性质”时才能得到最优解——这需要证明，而不能凭直觉。</div>
+<div class="viz" id="viz-greedy">
+  <p class="viz-title">贪心：成功与失败</p>
+  <p class="viz-hint">活动选择：选出最多的互不重叠的活动。找零：用最少的硬币凑出金额。</p>
+</div>
+<p><b>活动选择</b>的贪心策略是“按<b>结束时间</b>排序，能选就选”。证明（交换论证）：设最优解中第一个结束的活动是 x，而贪心选的是最早结束的 g。把 x 换成 g，g 结束得不比 x 晚，不会和后面的活动冲突，所以替换后仍是最优解。依次类推，贪心的每一步都可以“对齐”到某个最优解。</p>
+<p>而<b>找零</b>问题，若硬币面额是 1、3、4，凑 6 元：贪心先拿最大的 4，再拿两个 1，共 3 枚；而最优解是 3 + 3，只要 2 枚。贪心在这里失败了，需要动态规划。（人民币、美元等常见面额体系恰好被设计成贪心可行的。）</p>
+<table>
+  <thead><tr><th>贪心正确的经典问题</th><th>贪心策略</th></tr></thead>
+  <tbody>
+    <tr><td>活动选择 / 区间调度</td><td>按结束时间排序，能选就选</td></tr>
+    <tr><td>最小生成树（第 5 章）</td><td>Kruskal：最轻的不成环边；Prim：离树最近的顶点</td></tr>
+    <tr><td>单源最短路（第 5 章）</td><td>Dijkstra：确定当前最近的顶点</td></tr>
+    <tr><td>哈夫曼编码</td><td>反复合并频率最小的两个节点</td></tr>
+    <tr><td>分数背包</td><td>按单位价值从高到低装</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2>动态规划：记住子问题的答案</h2>
+<div class="key">当递归拆出的子问题<b>大量重叠</b>（同一个子问题被反复求解）时，把每个子问题的答案存起来，下次直接查表。这就是<b>动态规划</b>（DP）。它能把指数级的递归变成多项式时间。</div>
+<div class="viz" id="viz-fib">
+  <p class="viz-title">fib(6) 的递归树</p>
+  <p class="viz-hint">同色的节点是同一个子问题。切换到“记忆化”，看看重复的分支怎样被剪掉。</p>
+</div>
+<div class="code-pair">
+<pre data-lang="py" data-title="自顶向下：记忆化递归">
+from functools import cache
+
+@cache                              # 自动把结果存入字典
+def fib(n):
+    if n &lt; 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+</pre>
+<pre data-lang="py" data-title="自底向上：填表">
+def fib(n):
+    if n &lt; 2:
+        return n
+    prev, cur = 0, 1
+    for _ in range(n - 1):          # 按依赖顺序从小到大算
+        prev, cur = cur, prev + cur
+    return cur                      # 只保留最近两项：O(1) 空间
+</pre>
+</div>
+<p>回到最大子数组：设 f[i] 为“以 a[i] <b>结尾</b>的最大子数组和”。以 a[i] 结尾的子数组，要么只有 a[i] 自己，要么接在以 a[i−1] 结尾的最优子数组后面：f[i] = max(a[i], f[i−1] + a[i])。答案是所有 f[i] 的最大值。一遍扫描，O(n)——这就是 <b>Kadane 算法</b>。</p>
+<pre data-lang="py">
+def max_subarray(a):                # O(n) 时间，O(1) 空间
+    best = cur = a[0]
+    for x in a[1:]:
+        cur = max(x, cur + x)       # f[i] = max(a[i], f[i-1] + a[i])
+        best = max(best, cur)
+    return best
+</pre>
+<div class="compare">
+  <div><h4>动态规划 vs 分治</h4><p>都是把问题拆成子问题。分治的子问题<b>互相独立</b>（归并排序的左右两半毫无关系）；DP 的子问题<b>大量重叠</b>，需要记录答案避免重复计算。</p></div>
+  <div><h4>动态规划 vs 贪心</h4><p>贪心每步只考虑一个选择并且不反悔；DP 考虑每一步的<b>所有</b>选择，比较各自子问题的最优值后再决定。DP 更通用，贪心更快。</p></div>
+</div>
+</section>
+
+<section class="sec">
+<h2>动态规划四步法</h2>
+<div class="key">设计 DP：① <b>定义状态</b>——dp[i][j] 代表什么（最关键也最难的一步）；② <b>写转移方程</b>——dp[i][j] 怎样由更小的状态得到；③ 确定<b>初始条件和边界</b>；④ 确定<b>计算顺序</b>，保证用到的状态都已算好。最后检查答案在哪个状态里。</div>
+<p>例子：<b>编辑距离</b>——把单词 s 变成 t，最少需要多少次插入、删除或替换？拼写检查、DNA 序列比对、<code>git diff</code> 都基于类似的算法。</p>
+<ol>
+  <li><b>状态</b>：dp[i][j] = 把 s 的前 i 个字符变成 t 的前 j 个字符的最少操作数。</li>
+  <li><b>转移</b>：若 s[i−1] == t[j−1]，dp[i][j] = dp[i−1][j−1]（最后一个字符不用动）；否则取三种操作中最好的：<br>　替换 dp[i−1][j−1] + 1，删除 dp[i−1][j] + 1，插入 dp[i][j−1] + 1。</li>
+  <li><b>边界</b>：dp[i][0] = i（删光），dp[0][j] = j（全插入）。</li>
+  <li><b>顺序</b>：每个格子依赖左、上、左上三个格子，所以逐行从左到右填。</li>
+</ol>
+<div class="viz" id="viz-edit">
+  <p class="viz-title">编辑距离：horse → ros</p>
+  <p class="viz-hint">橙色是正在计算的格子，蓝色是它依赖的三个格子。最后沿箭头回溯得到具体的编辑步骤。</p>
+</div>
+<pre data-lang="py">
+def edit_distance(s, t):
+    m, n = len(s), len(t)
+    dp = [[0] * (n + 1) for _ in range(m + 1)]
+    for i in range(m + 1): dp[i][0] = i
+    for j in range(n + 1): dp[0][j] = j
+    for i in range(1, m + 1):
+        for j in range(1, n + 1):
+            if s[i - 1] == t[j - 1]:
+                dp[i][j] = dp[i - 1][j - 1]
+            else:
+                dp[i][j] = 1 + min(dp[i - 1][j - 1], dp[i - 1][j], dp[i][j - 1])
+    return dp[m][n]
+</pre>
+</section>
+
+<section class="sec">
+<h2>背包问题</h2>
+<div class="key"><b>0/1 背包</b>：n 件物品各有重量和价值，背包容量为 W，每件物品最多拿一次，求最大总价值。状态 dp[i][w] = 只考虑前 i 件物品、容量为 w 时的最大价值；对第 i 件物品只有两个选择：<b>不拿</b>，或<b>拿</b>（前提是放得下）。</div>
+<p>转移：dp[i][w] = max(dp[i−1][w]，dp[i−1][w − wᵢ] + vᵢ)。时间和空间都是 O(nW)。</p>
+<div class="viz" id="viz-knap">
+  <p class="viz-title">0/1 背包（容量 7）</p>
+  <p class="viz-hint">每行加入一件新物品。橙色格子的值取自上方（不拿）或左上某格加上价值（拿），取较大者。</p>
+</div>
+<pre data-lang="py">
+def knapsack(items, W):                    # items: [(重量, 价值)]
+    dp = [0] * (W + 1)                     # 一维滚动数组
+    for wt, val in items:
+        for w in range(W, wt - 1, -1):     # 必须倒序：保证每件物品只用一次
+            dp[w] = max(dp[w], dp[w - wt] + val)
+    return dp[W]
+</pre>
+<div class="warn">注意 O(nW) 中的 W 是一个<b>数值</b>而不是输入的长度。W = 10⁹ 时这个算法完全不可行。0/1 背包本质上是 NP 难问题：目前不知道是否存在关于输入长度的多项式时间算法。</div>
+<details class="deep"><summary>找零问题的 DP 解</summary><div class="body">
+<p>回到贪心失败的找零问题：dp[x] = 凑出金额 x 所需的最少硬币数。最后一枚硬币可以是任意面额 c，所以 dp[x] = min(dp[x − c] + 1)，对所有 c ≤ x 取最小。dp[0] = 0。</p>
+<pre data-lang="py">
+def min_coins(coins, amount):
+    INF = float("inf")
+    dp = [0] + [INF] * amount
+    for x in range(1, amount + 1):
+        for c in coins:
+            if c &lt;= x and dp[x - c] + 1 &lt; dp[x]:
+                dp[x] = dp[x - c] + 1
+    return dp[amount] if dp[amount] &lt; INF else -1
+# min_coins([1, 3, 4], 6) → 2
+</pre>
+</div></details>
+</section>
+
+<section class="sec">
+<h2>回溯：搜索树与剪枝</h2>
+<div class="key">需要<b>列出所有解</b>或在巨大的组合空间中找一个可行解时，用<b>回溯</b>：逐步构造候选解，每一步做一个选择、递归深入；发现当前部分解已经不可能成功时立即<b>撤销</b>选择、退回上一步（<b>剪枝</b>）。本质是对搜索树做 DFS。</div>
+<div class="viz" id="viz-queens">
+  <p class="viz-title">6 皇后：在 6×6 棋盘上放 6 个互不攻击的皇后</p>
+  <p class="viz-hint">逐行放置。橙色：正在尝试；红色：与已放的皇后冲突，剪枝。点击“播放”观看完整的搜索，直到找到第一个解。</p>
+</div>
+<pre data-lang="py">
+def solve_queens(n):
+    cols, diag1, diag2, board, out = set(), set(), set(), [], []
+    def place(r):
+        if r == n:
+            out.append(board[:]); return
+        for c in range(n):
+            if c in cols or r - c in diag1 or r + c in diag2:
+                continue                      # 剪枝：冲突，不往下搜
+            cols.add(c); diag1.add(r - c); diag2.add(r + c); board.append(c)   # 做选择
+            place(r + 1)                                                       # 深入
+            cols.remove(c); diag1.remove(r - c); diag2.remove(r + c); board.pop()  # 撤销
+    place(0)
+    return out
+</pre>
+<p>回溯的模板永远是“选择 → 递归 → 撤销”。不剪枝时 6 皇后要检查 6⁶ = 46656 种放法；剪枝后只需访问几百个节点。剪得越早，省得越多。适用回溯的问题：全排列、子集、组合总和、数独、图着色、正则表达式匹配。</p>
+</section>
+
+<section class="sec">
+<h2>怎样选择方法</h2>
+<div class="key">面对新问题：先写暴力解并估算规模；观察是否有可利用的结构——子问题独立吗？重叠吗？局部最优能推出全局最优吗？再结合数据规模反推可接受的复杂度。</div>
+<div class="viz" id="viz-choose">
+  <p class="viz-title">选择设计范式的思路</p>
+  <p class="viz-hint">这是经验法则，不是机械规则。很多问题需要组合使用多种方法。</p>
+</div>
+<table>
+  <thead><tr><th>数据规模 n</th><th>可接受的复杂度</th><th>常见方法</th></tr></thead>
+  <tbody>
+    <tr><td>≤ 10</td><td>O(n!)</td><td>全排列枚举、回溯</td></tr>
+    <tr><td>≤ 20</td><td>O(2ⁿ)</td><td>子集枚举、状态压缩 DP</td></tr>
+    <tr><td>≤ 500</td><td>O(n³)</td><td>区间 DP、Floyd</td></tr>
+    <tr><td>≤ 5000</td><td>O(n²)</td><td>二维 DP、双重循环</td></tr>
+    <tr><td>≤ 10⁶</td><td>O(n log n)</td><td>排序、堆、分治、二分</td></tr>
+    <tr><td>更大</td><td>O(n) 或 O(log n)</td><td>哈希、双指针、贪心、线性 DP、数学</td></tr>
+  </tbody>
+</table>
+<p>最后，许多实际问题被证明是 <b>NP 难</b>的（旅行商、背包的一般形式、图着色）——目前没有已知的多项式时间算法。面对它们，工程上的选择是：问题规模小就用回溯 + 剪枝精确求解；规模大就接受近似解（贪心启发式、局部搜索、模拟退火），或者利用实际数据的特殊结构。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>暴力解</b>正确性基准；暴露重复计算之处。</div>
+  <div><b>分治</b>独立子问题 + 合并；T(n) = aT(n/b) + f(n)。</div>
+  <div><b>贪心</b>每步局部最优、不反悔；必须证明（交换论证）。</div>
+  <div><b>动态规划</b>重叠子问题 + 最优子结构；记忆化或填表。</div>
+  <div><b>四步法</b>状态、转移、边界、顺序。状态定义是关键。</div>
+  <div><b>背包</b>选或不选；O(nW) 伪多项式。</div>
+  <div><b>回溯</b>选择 → 递归 → 撤销；尽早剪枝。</div>
+  <div><b>选择方法</b>由结构和规模共同决定；NP 难问题用近似或剪枝。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>爬楼梯：每次可以爬 1 或 2 级台阶，爬到第 n 级有多少种方法？写出状态、转移和边界。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>dp[i] = 到达第 i 级的方法数。最后一步是从 i−1 爬 1 级或从 i−2 爬 2 级：dp[i] = dp[i−1] + dp[i−2]。dp[0] = 1，dp[1] = 1。就是斐波那契数列，O(n) 时间、O(1) 空间。</div></details></li>
+  <li><p>最长递增子序列（LIS）：求数组中最长的严格递增子序列（不要求连续）的长度。给出 O(n²) 的 DP。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>dp[i] = 以 a[i] 结尾的最长递增子序列长度。dp[i] = 1 + max(dp[j])，对所有 j &lt; i 且 a[j] &lt; a[i]（没有则为 1）。答案是 max(dp)。O(n²)。进一步可以用“长度为 k 的递增子序列的最小结尾”数组配合二分查找优化到 O(n log n)。</div></details></li>
+  <li><p>给定会议的开始和结束时间，最少需要几间会议室？（提示：贪心 + 堆）<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>按开始时间排序，用最小堆记录每间会议室的结束时间。每个会议到来时，如果堆顶（最早空出的房间）结束时间 ≤ 当前开始时间，就复用它（弹出）；然后把当前会议的结束时间压入堆。最后堆的大小就是答案。O(n log n)。</div></details></li>
+  <li><p>用回溯生成 [1, 2, 3] 的所有子集，并画出搜索树。共有多少个子集？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>对每个元素做“选 / 不选”两个分支，搜索树是深度为 3 的满二叉树，8 片叶子对应 2³ = 8 个子集：[], [3], [2], [2,3], [1], [1,3], [1,2], [1,2,3]。<pre data-lang="py">
+def subsets(a):
+    out, cur = [], []
+    def go(i):
+        if i == len(a):
+            out.append(cur[:]); return
+        cur.append(a[i]); go(i + 1); cur.pop()   # 选
+        go(i + 1)                                # 不选
+    go(0)
+    return out
+</pre></div></details></li>
+  <li><p>矩阵中从左上角走到右下角，每次只能向右或向下，每个格子有一个代价，求最小路径和。如果允许向上、下、左、右四个方向走（代价非负），还能用同样的 DP 吗？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>只能右、下时：dp[i][j] = grid[i][j] + min(dp[i−1][j], dp[i][j−1])，按行填表 O(mn)。允许四个方向后，状态之间出现了循环依赖，不存在一个合法的“计算顺序”，DP 不再适用。此时应把格子看作图的顶点、代价看作边权，用 Dijkstra（第 5 章）求最短路。DP 要求子问题依赖关系构成 DAG。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/merge_sort.py">merge_sort.py</a>、<a href="代码示例/quick_sort.py">quick_sort.py</a> <span class="muted">— 分治</span></li>
+  <li><a href="代码示例/intervals.py">intervals.py</a> <span class="muted">— 贪心：区间选择</span></li>
+  <li><a href="代码示例/dynamic_programming.py">dynamic_programming.py</a> / <a href="代码示例/minimum_coins.cpp">minimum_coins.cpp</a> <span class="muted">— 动态规划：找零</span></li>
+  <li><a href="代码示例/backtracking.py">backtracking.py</a> <span class="muted">— 回溯</span></li>
+  <li><b>延伸</b> <span class="muted">— 《算法设计》（Kleinberg &amp; Tardos）第 4–6 章，对贪心、分治、DP 的讲解最好；《算法导论》第 14–15 章；《算法设计手册》（Skiena）的“战争故事”。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 210,
+    groups: [{ x: 8, y: 10, w: 844, h: 190, label: "从暴力解出发，利用问题的结构" }],
+    nodes: [
+      { s: 1, x: 90, y: 110, t: "暴力解", w: 120 },
+      { s: 2, x: 270, y: 60, t: "分治", w: 110 },
+      { s: 3, x: 270, y: 160, t: "贪心", w: 110 },
+      { s: 4, x: 450, y: 60, t: "动态规划", w: 130 },
+      { s: 5, x: 610, y: 60, t: "DP 四步法", w: 120 },
+      { s: 6, x: 610, y: 160, t: "背包", w: 120 },
+      { s: 7, x: 450, y: 160, t: "回溯与剪枝", w: 130 },
+      { s: 8, x: 775, y: 110, t: "怎样选择", w: 110, cls: "accent" }
+    ],
+    edges: [{ a: 1, b: 2, label: "子问题独立" }, { a: 1, b: 3, label: "局部最优" }, { a: 2, b: 4, label: "子问题重叠" }, { a: 4, b: 5 }, { a: 5, b: 6 }, { a: 1, b: 7, label: "需要所有解" }]
+  });
+
+  const A = [-2, 1, -3, 4, -1, 2, 1, -5, 4];
+
+  /* 6.1 暴力 */
+  (function () {
+    const host = V.$("#viz-brute");
+    const svg = V.svg(host, 700, 140);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const steps = []; let best = -Infinity, bi = 0, bj = 0, cnt = 0;
+    for (let i = 0; i < A.length; i++) { let s = 0; for (let j = i; j < A.length; j++) { s += A[j]; cnt++; const nb = s > best; if (nb) { best = s; bi = i; bj = j; } steps.push({ i, j, s, best, bi, bj, cnt, text: `子数组 a[${i}..${j}]，和 = ${s}。${nb ? "<b>刷新最大值</b>。" : ""} 已检查 ${cnt} 个。` }); } }
+    steps[steps.length - 1].text += ` 全部 ${cnt} 个子数组检查完毕，最大和 <b>${best}</b>（a[${bi}..${bj}]）。`;
+    V.stepper(host, { steps, auto: 220, render(s) {
+      V.clear(svg);
+      const x0 = 60, w = 64;
+      V.rect(svg, x0 + s.bi * w - 3, 36, (s.bj - s.bi + 1) * w + 2, 50, "ok", 8);
+      V.drawArray(svg, A, { x: x0, y: 42, w: w - 6, h: 38, gap: 6, cls: k => k >= s.i && k <= s.j ? "hl" : "" });
+      V.text(svg, x0 + (s.i + s.j + 1) * w / 2, 20, "和 = " + s.s, "sm b hl");
+      V.text(svg, 620, 128, "best = " + s.best, "sm b ok");
+    } });
+  })();
+
+  /* 6.2 分治 */
+  (function () {
+    const host = V.$("#viz-dc");
+    const svg = V.svg(host, 720, 190);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const mid = 4; // 左 [0..4]，右 [5..8]
+    const steps = [{ text: "从中间切开：左半 a[0..4]，右半 a[5..8]。递归得到：左半最大 4（[4]），右半最大 4（[4]）。" }];
+    let s = 0, bestL = -Infinity, li = mid;
+    for (let i = mid; i >= 0; i--) { s += A[i]; if (s > bestL) { bestL = s; li = i; } steps.push({ L: [i, mid], sL: s, bestL, li, text: `从中点向左延伸到 ${i}：和 ${s}，向左最佳 ${bestL}（从 ${li} 开始）。` }); }
+    s = 0; let bestR = -Infinity, ri = mid + 1;
+    for (let j = mid + 1; j < A.length; j++) { s += A[j]; if (s > bestR) { bestR = s; ri = j; } steps.push({ L: [li, mid], R: [mid + 1, j], bestL, li, bestR, ri, text: `从中点向右延伸到 ${j}：和 ${s}，向右最佳 ${bestR}（到 ${ri} 结束）。` }); }
+    steps.push({ L: [li, mid], R: [mid + 1, ri], bestL, li, bestR, ri, done: true, text: `跨中点的最大和 = ${bestL} + ${bestR} = <b>${bestL + bestR}</b>（a[${li}..${ri}]）。三者取最大：max(4, 4, ${bestL + bestR}) = <b>${Math.max(4, bestL + bestR)}</b>。` });
+    V.stepper(host, { steps, auto: 900, render(st) {
+      V.clear(svg);
+      const x0 = 60, w = 64;
+      V.rect(svg, x0 - 4, 40, (mid + 1) * w, 54, "region", 8); V.rect(svg, x0 + (mid + 1) * w - 4, 40, (A.length - mid - 1) * w, 54, "region", 8);
+      V.text(svg, x0 + (mid + 1) * w / 2, 24, "左半", "xs b mute"); V.text(svg, x0 + (mid + 1) * w + (A.length - mid - 1) * w / 2, 24, "右半", "xs b mute");
+      V.line(svg, x0 + (mid + 1) * w - 5, 30, x0 + (mid + 1) * w - 5, 110, "dash acc");
+      const inL = k => st.L && k >= st.L[0] && k <= st.L[1], inR = k => st.R && k >= st.R[0] && k <= st.R[1];
+      V.drawArray(svg, A, { x: x0, y: 48, w: w - 6, h: 38, gap: 6, cls: k => st.done && (inL(k) || inR(k)) ? "ok" : inL(k) || inR(k) ? "hl" : "" });
+      if (st.bestL != null) V.text(svg, 140, 160, "向左最佳 = " + st.bestL, "sm b blue");
+      if (st.bestR != null) V.text(svg, 400, 160, "向右最佳 = " + st.bestR, "sm b violet");
+      if (st.done) V.text(svg, 620, 160, "跨中点 = " + (st.bestL + st.bestR), "sm b ok");
+    } });
+  })();
+
+  /* 6.3 贪心 */
+  (function () {
+    const host = V.$("#viz-greedy");
+    const row = V.controls(host);
+    const svg = V.svg(host, 720, 280);
+    let mode = "act", st;
+    V.seg(row, [["act", "活动选择（贪心成功）"], ["coin", "找零 6 元（贪心失败）"]], mode, v => { mode = v; st.setSteps(mk()); });
+    const acts = [["a", 1, 4], ["b", 3, 5], ["c", 0, 6], ["d", 5, 7], ["e", 3, 9], ["f", 5, 9], ["g", 6, 10], ["h", 8, 11], ["i", 8, 12], ["j", 2, 14], ["k", 12, 16]];
+    function mk() {
+      if (mode === "act") {
+        const sorted = acts.slice().sort((x, y) => x[2] - y[2]); let end = -1; const pick = new Set(), rej = new Set();
+        const steps = [{ pick: new Set(), rej: new Set(), text: "按结束时间从早到晚排序（图中已按此排列）。" }];
+        sorted.forEach(([n, s, e]) => { const ok = s >= end; if (ok) { pick.add(n); end = e; } else rej.add(n); steps.push({ pick: new Set(pick), rej: new Set(rej), cur: n, end, text: ok ? `${n}（${s}–${e}）开始于 ${s} ≥ 上一个结束时间，<b>选中</b>。` : `${n}（${s}–${e}）与已选活动重叠，跳过。` }); });
+        steps[steps.length - 1].text += ` 共选 <b>${pick.size}</b> 个，这是最优的。`;
+        return steps.map(s => Object.assign(s, { sorted }));
+      }
+      return [
+        { coin: [], text: "面额 1、3、4，凑 6 元。贪心：每次拿不超过剩余金额的最大面额。" },
+        { coin: [4], text: "拿 4，剩 2。" },
+        { coin: [4, 1], text: "3 &gt; 2 拿不了，拿 1，剩 1。" },
+        { coin: [4, 1, 1], text: "再拿 1。贪心共用 <b>3 枚</b>。" },
+        { coin: [4, 1, 1], opt: [3, 3], text: "但 3 + 3 只要 <b>2 枚</b>。第一步拿 4 看似最好，却把后面逼进了死角——贪心不能反悔。" }
+      ];
+    }
+    st = V.stepper(host, { steps: mk(), auto: 900, render(s) {
+      V.clear(svg);
+      if (mode === "act") {
+        const x0 = 60, u = 38;
+        for (let t = 0; t <= 16; t += 2) { V.line(svg, x0 + t * u, 10, x0 + t * u, 262, "thin dash"); V.text(svg, x0 + t * u, 272, t, "xs mono mute"); }
+        s.sorted.forEach(([n, a, b], k) => {
+          const y = 12 + k * 22;
+          V.rect(svg, x0 + a * u, y, (b - a) * u, 17, n === s.cur ? "hl" : s.pick.has(n) ? "ok" : s.rej.has(n) ? "dim" : "", 4);
+          V.text(svg, x0 - 12, y + 9, n, "sm mono b");
+        });
+      } else {
+        const coinRow = (arr, y, label, cls) => { V.text(svg, 110, y, label, "sm b", "end"); arr.forEach((c, i) => { V.circle(svg, 160 + i * 64, y, 26, cls); V.text(svg, 160 + i * 64, y, c, "b lg"); }); };
+        coinRow(s.coin, 80, "贪心", "hl");
+        if (s.opt) coinRow(s.opt, 180, "最优", "ok");
+      }
+    } });
+  })();
+
+  /* 6.4 斐波那契递归树 */
+  (function () {
+    const host = V.$("#viz-fib");
+    const row = V.controls(host);
+    const svg = V.svg(host, 780, 300);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let memo = false;
+    V.seg(row, [[false, "朴素递归"], [true, "记忆化"]], memo, v => { memo = v; draw(); });
+    const colors = { 6: "violet", 5: "info", 4: "accent", 3: "hl", 2: "ok", 1: "", 0: "" };
+    function build(n, seen) {
+      const node = { v: n, c: [] };
+      if (memo && seen.has(n)) { node.cached = true; return node; }
+      seen.add(n);
+      if (n >= 2) node.c = [build(n - 1, seen), build(n - 2, seen)];
+      return node;
+    }
+    function draw() {
+      V.clear(svg);
+      const root = build(6, new Set());
+      const L = V.layoutTree(root);
+      const dx = Math.min(48, 760 / L.width), g = V.g(svg, { transform: `translate(${(780 - L.width * dx) / 2},6)` });
+      V.drawTree(g, root, { binary: false, dx, dy: 52, r: 15, cls: n => n.cached ? "dim" : colors[n.v] || "", label: n => n.v, textCls: "sm" });
+      const calls = L.nodes.length;
+      out.innerHTML = memo ? `记忆化后只有 <b>${calls}</b> 次调用：每个 fib(k) 只真正计算一次，之后直接查表（灰色节点）。fib(n) 变为 O(n)。` : `朴素递归共 <b>${calls}</b> 次调用。fib(3) 算了 3 次，fib(2) 算了 5 次……调用次数本身就按斐波那契数增长，约 O(1.618ⁿ)。`;
+    }
+    draw();
+  })();
+
+  /* 6.5 编辑距离 */
+  (function () {
+    const host = V.$("#viz-edit");
+    const s = "horse", t = "ros", m = s.length, n = t.length;
+    const svg = V.svg(host, 520, 330);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const dp = Array.from({ length: m + 1 }, (_, i) => Array.from({ length: n + 1 }, (_, j) => i === 0 ? j : j === 0 ? i : null));
+    const steps = [{ dp: dp.map(r => r.slice()), text: "边界：dp[i][0] = i（删除 i 个字符），dp[0][j] = j（插入 j 个字符）。" }];
+    for (let i = 1; i <= m; i++) for (let j = 1; j <= n; j++) {
+      let txt;
+      if (s[i - 1] === t[j - 1]) { dp[i][j] = dp[i - 1][j - 1]; txt = `s[${i - 1}] = t[${j - 1}] = “${s[i - 1]}”，相同，直接继承左上角：dp[${i}][${j}] = ${dp[i][j]}。`; }
+      else { dp[i][j] = 1 + Math.min(dp[i - 1][j - 1], dp[i - 1][j], dp[i][j - 1]); txt = `“${s[i - 1]}” ≠ “${t[j - 1]}”：1 + min(替换 ${dp[i - 1][j - 1]}, 删除 ${dp[i - 1][j]}, 插入 ${dp[i][j - 1]}) = ${dp[i][j]}。`; }
+      steps.push({ dp: dp.map(r => r.slice()), i, j, text: txt });
+    }
+    // 回溯
+    const path = []; let i = m, j = n; const ops = [];
+    while (i > 0 || j > 0) {
+      path.push([i, j]);
+      if (i > 0 && j > 0 && s[i - 1] === t[j - 1] && dp[i][j] === dp[i - 1][j - 1]) { i--; j--; }
+      else if (i > 0 && j > 0 && dp[i][j] === dp[i - 1][j - 1] + 1) { ops.push(`把 ${s[i - 1]} 替换为 ${t[j - 1]}`); i--; j--; }
+      else if (i > 0 && dp[i][j] === dp[i - 1][j] + 1) { ops.push(`删除 ${s[i - 1]}`); i--; }
+      else { ops.push(`插入 ${t[j - 1]}`); j--; }
+    }
+    path.push([0, 0]);
+    steps.push({ dp: dp.map(r => r.slice()), path, text: `答案 dp[${m}][${n}] = <b>${dp[m][n]}</b>。从右下角沿来源回溯，得到编辑步骤：${ops.reverse().join("，")}。` });
+    V.stepper(host, { steps, auto: 700, render(st) {
+      V.clear(svg);
+      const c = 52, x0 = 90, y0 = 60;
+      ["", ...t].forEach((ch, j) => V.text(svg, x0 + j * c + c / 2, y0 - 16, ch || "∅", "b mono " + (st.j === j ? "hl" : "mute")));
+      ["", ...s].forEach((ch, i) => V.text(svg, x0 - 22, y0 + i * c + c / 2, ch || "∅", "b mono " + (st.i === i ? "hl" : "mute")));
+      V.text(svg, x0 + (n + 1) * c / 2, 14, "t = ros", "xs b mute"); V.text(svg, 22, y0 + (m + 1) * c / 2, "s", "xs b mute");
+      for (let i = 0; i <= m; i++) for (let j = 0; j <= n; j++) {
+        const v = st.dp[i][j];
+        const isCur = st.i === i && st.j === j;
+        const dep = st.i != null && ((i === st.i - 1 && j === st.j - 1) || (i === st.i - 1 && j === st.j) || (i === st.i && j === st.j - 1));
+        const onPath = st.path && st.path.some(([a, b]) => a === i && b === j);
+        V.rect(svg, x0 + j * c, y0 + i * c, c - 4, c - 4, isCur ? "hl" : dep ? "info" : onPath ? "ok" : v == null ? "ghost" : "", 5);
+        if (v != null) V.text(svg, x0 + j * c + c / 2 - 2, y0 + i * c + c / 2 - 2, v, "b mono");
+      }
+    } });
+  })();
+
+  /* 6.6 背包 */
+  (function () {
+    const host = V.$("#viz-knap");
+    const items = [["书", 1, 1], ["相机", 3, 4], ["电脑", 4, 5], ["水壶", 5, 7]], W = 7;
+    const svg = V.svg(host, 720, 280);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const dp = Array.from({ length: items.length + 1 }, () => Array(W + 1).fill(null));
+    dp[0].fill(0);
+    const steps = [{ dp: dp.map(r => r.slice()), text: "第 0 行：不考虑任何物品，价值都是 0。" }];
+    items.forEach(([name, wt, val], k) => {
+      const i = k + 1;
+      for (let w = 0; w <= W; w++) {
+        const no = dp[i - 1][w], yes = w >= wt ? dp[i - 1][w - wt] + val : null;
+        dp[i][w] = yes != null && yes > no ? yes : no;
+        steps.push({ dp: dp.map(r => r.slice()), i, w, from: yes != null && yes > no ? [i - 1, w - wt] : [i - 1, w], alt: yes != null ? [i - 1, w - wt] : null, text: `${name}（重 ${wt}，价值 ${val}），容量 ${w}：不拿 = ${no}` + (yes != null ? `，拿 = dp[${i - 1}][${w - wt}] + ${val} = ${yes}` : "，放不下") + `，取 <b>${dp[i][w]}</b>。` });
+      }
+    });
+    let w = W; const chosen = [];
+    for (let i = items.length; i > 0; i--) if (dp[i][w] !== dp[i - 1][w]) { chosen.push(items[i - 1][0]); w -= items[i - 1][1]; }
+    steps.push({ dp: dp.map(r => r.slice()), text: `最大价值 dp[4][7] = <b>${dp[items.length][W]}</b>。回溯：某行的值与上一行不同，说明拿了这件物品。选中：${chosen.reverse().join("、")}。` });
+    V.stepper(host, { steps, auto: 450, render(st) {
+      V.clear(svg);
+      const c = 54, x0 = 170, y0 = 40, h = 40;
+      for (let w = 0; w <= W; w++) V.text(svg, x0 + w * c + c / 2, y0 - 14, "w=" + w, "xs mono " + (st.w === w ? "hl b" : "mute"));
+      ["（无）"].concat(items.map(([n, wt, v]) => `${n} ${wt}kg ¥${v}`)).forEach((lab, i) => V.text(svg, x0 - 10, y0 + i * h + h / 2, lab, "sm " + (st.i === i ? "b hl" : ""), "end"));
+      for (let i = 0; i <= items.length; i++) for (let w = 0; w <= W; w++) {
+        const v = st.dp[i][w], cur = st.i === i && st.w === w;
+        const from = st.from && st.from[0] === i && st.from[1] === w, alt = st.alt && st.alt[0] === i && st.alt[1] === w, up = st.i != null && i === st.i - 1 && w === st.w;
+        V.rect(svg, x0 + w * c, y0 + i * h, c - 4, h - 4, cur ? "hl" : from ? "ok" : alt || up ? "info" : v == null ? "ghost" : "", 4);
+        if (v != null) V.text(svg, x0 + w * c + c / 2 - 2, y0 + i * h + h / 2 - 2, v, "b mono");
+      }
+    } });
+  })();
+
+  /* 6.7 N 皇后 */
+  (function () {
+    const host = V.$("#viz-queens");
+    const N = 6, svg = V.svg(host, 640, 330);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const steps = [], board = []; let nodes = 0, found = false;
+    const ok = (r, c) => board.every((cc, rr) => cc !== c && Math.abs(cc - c) !== r - rr);
+    const conflictWith = (r, c) => board.findIndex((cc, rr) => cc === c || Math.abs(cc - c) === r - rr);
+    (function place(r) {
+      if (found) return;
+      if (r === N) { found = true; steps.push({ b: board.slice(), done: true, nodes, text: `6 个皇后全部放好，<b>找到第一个解</b>！共尝试了 ${nodes} 个位置，而不剪枝要检查 6⁶ = 46656 种放法。` }); return; }
+      for (let c = 0; c < N && !found; c++) {
+        nodes++;
+        if (!ok(r, c)) { const k = conflictWith(r, c); steps.push({ b: board.slice(), tr: [r, c], bad: true, cw: k, nodes, text: `第 ${r + 1} 行第 ${c + 1} 列：与第 ${k + 1} 行的皇后冲突，剪枝。` }); continue; }
+        board.push(c); steps.push({ b: board.slice(), tr: [r, c], nodes, text: `第 ${r + 1} 行放在第 ${c + 1} 列，进入下一行。` });
+        place(r + 1);
+        if (found) return;
+        board.pop(); steps.push({ b: board.slice(), back: r, nodes, text: `第 ${r + 2 <= N ? r + 2 : N} 行无处可放：<b>回溯</b>，撤销第 ${r + 1} 行的皇后，尝试下一列。` });
+      }
+    })(0);
+    V.stepper(host, { steps, auto: 160, render(s) {
+      V.clear(svg);
+      const c = 48, x0 = 30, y0 = 20;
+      for (let r = 0; r < N; r++) for (let k = 0; k < N; k++) {
+        const rect = V.rect(svg, x0 + k * c, y0 + r * c, c, c, (r + k) % 2 ? "fill" : "", 0);
+        if (s.tr && s.tr[0] === r && s.tr[1] === k) rect.setAttribute("class", "v-box " + (s.bad ? "bad" : "hl"));
+      }
+      s.b.forEach((k, r) => { V.text(svg, x0 + k * c + c / 2, y0 + r * c + c / 2, "♛", "lg " + (s.done ? "ok" : s.cw === r ? "bad" : "")); });
+      if (s.tr && s.bad) { const [r, k] = s.tr; V.text(svg, x0 + k * c + c / 2, y0 + r * c + c / 2, "✕", "lg bad b"); const rr = s.cw; V.line(svg, x0 + s.b[rr] * c + c / 2, y0 + rr * c + c / 2, x0 + k * c + c / 2, y0 + r * c + c / 2, "bad dash"); }
+      V.text(svg, 340, 60, "已尝试位置：" + s.nodes, "sm b", "start");
+      V.text(svg, 340, 90, "当前深度：" + s.b.length + " / " + N, "sm", "start");
+      V.text(svg, 340, 140, "选择 → 递归 → 撤销", "sm mute", "start");
+    } });
+  })();
+
+  /* 6.8 选择方法 */
+  V.diagram("#viz-choose", { w: 800, h: 300,
+    nodes: [
+      { id: "q", x: 400, y: 30, w: 260, h: 40, label: "先写暴力解，估算规模", cls: "accent" },
+      { id: "all", x: 120, y: 120, w: 190, h: 48, label: "要列出所有解？", sub: "或规模很小" },
+      { id: "sub", x: 400, y: 120, w: 210, h: 48, label: "能拆成同类子问题？" },
+      { id: "gr", x: 680, y: 120, w: 190, h: 48, label: "局部最优 ⇒ 全局最优？", sub: "能证明吗" },
+      { id: "bt", x: 120, y: 240, w: 170, h: 48, label: "回溯 + 剪枝", cls: "ok" },
+      { id: "dc", x: 320, y: 240, w: 150, h: 48, label: "分治", sub: "子问题独立", cls: "ok" },
+      { id: "dp", x: 490, y: 240, w: 150, h: 48, label: "动态规划", sub: "子问题重叠", cls: "ok" },
+      { id: "g", x: 680, y: 240, w: 150, h: 48, label: "贪心", cls: "ok" }
+    ],
+    edges: [{ a: "q", b: "all" }, { a: "q", b: "sub" }, { a: "q", b: "gr" }, { a: "all", b: "bt", label: "是" }, { a: "sub", b: "dc" }, { a: "sub", b: "dp" }, { a: "gr", b: "g", label: "是" }, { a: "gr", b: "dp", label: "否", dash: true }]
+  });
+});
+</script>
+</body>
+</html>

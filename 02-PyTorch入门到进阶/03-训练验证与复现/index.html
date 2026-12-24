@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>训练、验证与复现 · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="03">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">阶段 03 · 流程</p>
+  <h1>训练、验证与复现</h1>
+  <p class="lead">阶段 02 准备好了零件：模块、损失、优化器、数据管道。这一阶段把它们装成一个真正能用的训练流程，并回答流程里最常见的三个问题：模型到底学会了没有（验证与指标），为什么换一批数据就不行了（泛化与正则化），实验怎样才能重复、中断后接着跑、站在别人的模型上开始（复现、检查点与迁移学习）。全部实验都在 FashionMNIST（6 万张 28 × 28 的服装图片）上真实运行。</p>
+</header>
+
+<h2 id="map">阶段地图</h2>
+<p>第 1 章搭出标准训练循环，并学会读训练曲线；曲线暴露出过拟合，第 2 章研究怎样对付它；第 3 章让整个流程可重复、可中断、可迁移。三章最好按顺序读。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">从训练循环到可靠的实验</p>
+  <p class="viz-hint">点击方框进入对应章节。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>阶段 02 全部内容：<code>nn.Module</code>、交叉熵与 Adam、学习率调度、<code>Dataset</code> 与 <code>DataLoader</code>、<code>train()</code> 和 <code>eval()</code> 的区别。</p></div>
+  <div><h4>学习环境</h4><p>脚本第一次运行会把 FashionMNIST（约 30 MB）下载到 <code>02-PyTorch入门到进阶/data/</code>，<code>transfer_learning.py</code> 还会下载约 45 MB 的 ResNet-18 权重。有 GPU 时每个脚本几秒到几分钟；只有 CPU 也能跑，但 <code>transfer_learning.py</code> 会很慢，可以把训练步数改小。</p></div>
+  <div><h4>学习方法</h4><p>这一阶段的结论都来自对照实验，而且有几个结论和直觉不同：正则化没能提高准确率、两个学习率分不出好坏、冻结特征被从头训练追上。先猜结果，再看数字。</p></div>
+</div>
+
+<h2 id="code">配套代码</h2>
+<p>都在本阶段的 <a href="代码示例/">代码示例/</a> 目录下，在命令行里运行（例如 <code>python train_loop.py</code>）。GPU 上的结果每次可能有微小差别，第 3 章解释了原因。</p>
+<table>
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="代码示例/train_loop.py">train_loop.py</a></td><td>1</td><td>完整训练循环：验证、测试、混淆矩阵、召回率与精确率</td></tr>
+    <tr><td><a href="代码示例/curve_zoo.py">curve_zoo.py</a></td><td>1</td><td>基准、数据太少、学习率太大、学习率太小四种训练曲线</td></tr>
+    <tr><td><a href="代码示例/debug_checks.py">debug_checks.py</a></td><td>1</td><td>初始损失、过拟合一个批次、标签错位</td></tr>
+    <tr><td><a href="代码示例/poly_fit.py">poly_fit.py</a></td><td>2</td><td>多项式阶数与误差、L2 正则（岭回归）</td></tr>
+    <tr><td><a href="代码示例/capacity_data.py">capacity_data.py</a></td><td>2</td><td>隐藏层宽度 × 训练数据量的准确率网格</td></tr>
+    <tr><td><a href="代码示例/regularize.py">regularize.py</a></td><td>2</td><td>2000 条数据上的权重衰减、Dropout、数据增强对比与强度扫描</td></tr>
+    <tr><td><a href="代码示例/batchnorm_demo.py">batchnorm_demo.py</a></td><td>2</td><td>手算 BN、10 层网络有无 BN、忘了 eval() 的后果</td></tr>
+    <tr><td><a href="代码示例/randomness.py">randomness.py</a></td><td>3</td><td>随机来源、GPU 不确定算子、10 个种子之间的差异</td></tr>
+    <tr><td><a href="代码示例/checkpoint_resume.py">checkpoint_resume.py</a></td><td>3</td><td>完整检查点与只存权重的续训对比，检查点各部分大小</td></tr>
+    <tr><td><a href="代码示例/transfer_learning.py">transfer_learning.py</a></td><td>3</td><td>ImageNet 预训练 ResNet-18：从头训练、冻结特征、全部微调</td></tr>
+    <tr><td><a href="代码示例/experiment_log.py">experiment_log.py</a></td><td>3</td><td>一个 30 行左右的实验记录器</td></tr>
+  </tbody>
+</table>
+
+<h2 id="extras">学完之后</h2>
+<p>第 2 章的结论是：在 FashionMNIST 上，全连接网络无论怎样正则化，验证准确率都停在 0.88 左右，因为它不知道图像里相邻像素有关系、同一件衣服平移几个像素还是同一件衣服。阶段 04 换一种思路：把这些关于数据的知识直接写进网络结构，先是处理图像的卷积网络，再是处理序列的注意力机制和 Transformer。第 3 章当作黑盒使用的 ResNet，也会在那里拆开来看。</p>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ch = n => "chapter-0" + n + ".html";
+  V.diagram("#course-map", { w: 860, h: 260,
+    nodes: [
+      { id: "p", x: 92, y: 130, w: 150, h: 60, label: "阶段 02 的零件", sub: "模块 · 损失 · 数据", cls: "ghost" },
+      { id: "c1", x: 300, y: 130, w: 190, h: 66, label: "1 训练循环", sub: "验证 · 指标 · 曲线 · 排查", href: ch(1), cls: "accent" },
+      { id: "c2", x: 560, y: 66, w: 220, h: 66, label: "2 泛化与正则化", sub: "早停 · 衰减 · Dropout · BN · 增强", href: ch(2), cls: "accent" },
+      { id: "c3", x: 560, y: 196, w: 220, h: 66, label: "3 复现与检查点", sub: "种子 · 确定性 · 断点续训", href: ch(3), cls: "accent" },
+      { id: "c4", x: 790, y: 196, w: 120, h: 66, label: "3 迁移学习", sub: "冻结 · 微调", href: ch(3), cls: "accent" },
+      { id: "n", x: 790, y: 66, w: 120, h: 66, label: "阶段 04", sub: "更好的结构", cls: "ghost" }
+    ],
+    edges: [{ a: "p", b: "c1" }, { a: "c1", b: "c2" }, { a: "c1", b: "c3" }, { a: "c3", b: "c4" }, { a: "c2", b: "n", dash: true }]
+  });
+});
+</script>
+</body>
+</html>

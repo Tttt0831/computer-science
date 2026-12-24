@@ -1,0 +1,530 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 2 章 张量 · 张量与自动微分 · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="01" data-chapter="2">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">张量与自动微分 · 第 2 章</p>
+  <h1>张量</h1>
+  <p class="lead">上一章用 Python 列表存 8 个数，用 for 循环逐个计算。真实的数据是一批批图片、一段段文字，动辄上百万个数，逐个循环慢得无法接受。PyTorch 把数据统一装进<b>张量</b>：一个带形状的多维数组，一条指令就能对所有元素做同样的运算，还能整体搬到 GPU 上去算。</p>
+  <p class="question"><b>核心问题</b>深度学习里的数据为什么都是张量？怎样又快又对地操作它们？</p>
+  <div class="chips"><span class="chip">约 90 分钟</span><span class="chip">8 节</span><span class="chip">交互：张量的形状 · 索引与切片 · 广播规则 · 矩阵乘法 · 归约 · 改变形状 · 步长计算 · CPU 与 GPU</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>从标量到张量：形状与维度</h2>
+<div class="key"><b>张量</b>就是多维数组。一个数是 0 维张量（标量），一列数是 1 维（向量），一张表是 2 维（矩阵），再往上可以有任意多维。张量最重要的属性是<b>形状</b>（shape）：每一维有多长。维数叫 <code>ndim</code>，元素总数叫 <code>numel</code>。</div>
+<div class="viz" id="viz-shape">
+  <p class="viz-title">常见数据的张量形状</p>
+  <p class="viz-hint">切换不同的例子。每个箭头是一个维度，旁边是这一维的编号（dim）和长度。</p>
+</div>
+<p>每一维的<b>含义</b>是约定出来的，PyTorch 只管形状。下面是本课程会反复遇到的几种约定，第一维几乎总是<b>批大小</b>（batch），即一次处理多少个样本：</p>
+<table>
+  <thead><tr><th>数据</th><th>形状</th><th>各维含义</th></tr></thead>
+  <tbody>
+    <tr><td>表格数据</td><td><code>(B, F)</code></td><td>样本数 × 特征数，例如 64 位用户 × 10 个属性</td></tr>
+    <tr><td>图片</td><td><code>(B, C, H, W)</code></td><td>图片数 × 通道（RGB 为 3）× 高 × 宽</td></tr>
+    <tr><td>文本</td><td><code>(B, T)</code> → <code>(B, T, D)</code></td><td>句子数 × 词元数；嵌入后每个词元变成长 D 的向量（第四阶段）</td></tr>
+    <tr><td>模型权重</td><td><code>(out, in)</code></td><td>全连接层：输出维度 × 输入维度（阶段 02 第 1 章）</td></tr>
+  </tbody>
+</table>
+<p>写深度学习代码时，大部分 bug 都是<b>形状 bug</b>：维度顺序弄反、少了一维、多了一维。养成习惯：在每一步旁边用注释写下形状，比如 <code># (B, 3, 224, 224)</code>。</p>
+</section>
+
+<section class="sec">
+<h2>创建张量与数据类型</h2>
+<div class="key">张量里的所有元素都是同一种<b>数据类型</b>（dtype）。小数默认是 <code>float32</code>（每个 4 字节），整数默认是 <code>int64</code>（8 字节）。模型参数和输入几乎都用浮点数；标签、下标用整数。dtype 决定了精度、取值范围和占多少内存。</div>
+<pre data-lang="py">
+import torch
+torch.tensor([[1., 2.], [3., 4.]])   # 从 Python 列表创建，形状 (2, 2)
+torch.zeros(2, 3)                    # 全 0
+torch.ones(2, 3, dtype=torch.int64)  # 全 1，指定类型
+torch.arange(0, 10, 2)               # 0, 2, 4, 6, 8
+torch.linspace(0, 1, 5)              # 0 到 1 均匀取 5 个点
+torch.rand(2, 3)                     # [0, 1) 均匀分布的随机数
+torch.randn(2, 3)                    # 标准正态分布的随机数（初始化参数常用）
+torch.zeros_like(x)                  # 和 x 形状、类型都相同的全 0 张量
+</pre>
+<table>
+  <thead><tr><th>dtype</th><th>每个元素</th><th>大致精度 / 范围</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>float32</code></td><td>4 字节</td><td>约 7 位有效数字</td><td>默认：参数、输入、计算</td></tr>
+    <tr><td><code>float16</code></td><td>2 字节</td><td>约 3 位有效数字，最大 65504</td><td>混合精度训练与推理（第五阶段）</td></tr>
+    <tr><td><code>bfloat16</code></td><td>2 字节</td><td>约 2–3 位有效数字，范围同 float32</td><td>新一代 GPU 上的混合精度</td></tr>
+    <tr><td><code>int64</code></td><td>8 字节</td><td>整数</td><td>分类标签、下标</td></tr>
+    <tr><td><code>bool</code></td><td>1 字节</td><td>True / False</td><td>掩码</td></tr>
+  </tbody>
+</table>
+<p>一批 32 张 224 × 224 的 RGB 图片有 32 × 3 × 224 × 224 ≈ 482 万个数，用 float32 存要 19 MB，用 float16 只要一半。不同类型的张量一起运算时，结果会<b>提升</b>到更“宽”的类型：<code>int64 + float32</code> 得到 <code>float32</code>。</p>
+<div class="warn">分类任务的标签要用整数类型（<code>int64</code>），而模型输出是浮点数。最常见的类型错误之一，就是把从 NumPy 读进来的 <code>float64</code> 数据直接喂给 <code>float32</code> 的模型，报错 “expected scalar type Float but found Double”。用 <code>x.float()</code> 或 <code>x.to(torch.float32)</code> 转换。</div>
+</section>
+
+<section class="sec">
+<h2>索引与切片</h2>
+<div class="key">张量的索引和 Python 列表、NumPy 数组一样：每一维用一个下标或一个切片 <code>start:stop:step</code>，用逗号隔开。用<b>整数</b>索引会去掉那一维，用<b>切片</b>会保留那一维。还可以用布尔张量（掩码）或下标列表挑出任意元素。</div>
+<div class="viz" id="viz-index">
+  <p class="viz-title">从一个 4 × 6 的张量里取元素</p>
+  <p class="viz-hint">x = torch.arange(24).reshape(4, 6)。选一个表达式，橙色是被选中的元素，下方是结果的形状。</p>
+</div>
+<p>注意结果形状的规律：<code>x[1]</code> 用整数选了第 0 维，这一维消失，结果是长 6 的向量；<code>x[1:2]</code> 用切片选同样的一行，结果是 <code>(1, 6)</code>，维度保留。很多形状 bug 就出在这里。</p>
+<div class="note" data-label="切片是视图">基本的切片（下标和 <code>start:stop:step</code>）返回的是原张量的<b>视图</b>：不复制数据，修改切片会改到原张量。布尔掩码和下标列表（高级索引）则会复制出一个新张量。第 7 节会解释为什么能做到不复制。</div>
+</section>
+
+<section class="sec">
+<h2>逐元素运算与广播</h2>
+<div class="key">形状相同的两个张量做 <code>+ − * /</code>，就是对应元素分别计算。形状不同时，PyTorch 会尝试<b>广播</b>：把两个形状<b>从最右边开始对齐</b>，每一维要么长度相等，要么其中一个是 1（缺的维度当作 1）；长度为 1 的那一维会被“复制”到和对方一样长。不满足就报错。</div>
+<div class="viz" id="viz-bcast">
+  <p class="viz-title">广播规则</p>
+  <p class="viz-hint">选一对形状。上方表格按维度从右对齐逐维检查；下方是 2 维时的示意，虚线格子是被“复制”出来的，实际并不占内存。</p>
+</div>
+<p>广播非常常用：给一批样本的每个特征减去均值 <code>x - x.mean(dim=0)</code>，形状 <code>(B, F) − (F,)</code>；给每张图片的每个通道乘一个系数，<code>(B, 3, H, W) * (3, 1, 1)</code>。广播不会真的复制数据，所以又快又省内存。</p>
+<div class="warn">广播也会“静悄悄”地制造 bug。预测 <code>pred</code> 形状是 <code>(B, 1)</code>，标签 <code>y</code> 形状是 <code>(B,)</code>，<code>pred - y</code> 不会报错，而是广播成 <code>(B, B)</code>：每个预测和每个标签都减了一遍，损失算出来完全不对。计算损失前，先确认两者形状一致。</div>
+</section>
+
+<section class="sec">
+<h2>矩阵乘法与归约</h2>
+<div class="key"><b>矩阵乘法</b> <code>A @ B</code>：形状 <code>(m, k) @ (k, n) → (m, n)</code>，结果第 i 行第 j 列等于 A 的第 i 行和 B 的第 j 列对应相乘再相加。中间的 k 必须相等。<b>归约</b>（sum、mean、max……）沿某一维把多个数合成一个数，这一维消失；加上 <code>keepdim=True</code> 则保留为长度 1。</div>
+<div class="viz" id="viz-matmul">
+  <p class="viz-title">矩阵乘法：一行乘一列</p>
+  <p class="viz-hint">逐步播放，看结果的每个元素是怎样算出来的。</p>
+</div>
+<p>矩阵乘法是深度学习里最重要的运算，全连接层、注意力、卷积（经过变换后）本质上都是矩阵乘法。GPU 之所以适合深度学习，就是因为它特别擅长矩阵乘法。超过 2 维时，<code>@</code> 对最后两维做矩阵乘法，前面的维度当作“批”广播：<code>(B, m, k) @ (B, k, n) → (B, m, n)</code>。</p>
+<div class="viz" id="viz-reduce">
+  <p class="viz-title">沿哪一维归约</p>
+  <p class="viz-hint">dim=0 是“沿着行的方向往下压”，把每一列压成一个数；dim=1 把每一行压成一个数。</p>
+</div>
+<p>记 dim 的诀窍：<b>dim 是哪一维，哪一维就消失</b>。形状 <code>(4, 6)</code> 的张量 <code>sum(dim=0)</code> 得到 <code>(6,)</code>，<code>sum(dim=1)</code> 得到 <code>(4,)</code>。分类模型输出 <code>(B, 10)</code> 的分数，<code>argmax(dim=1)</code> 得到每个样本得分最高的类别，形状 <code>(B,)</code>。</p>
+</section>
+
+<section class="sec">
+<h2>改变形状：view、reshape 与 permute</h2>
+<div class="key">张量的元素在内存里排成一行（按“最后一维变得最快”的顺序，叫<b>行优先</b>）。<code>view</code> / <code>reshape</code> 只是换一种方式解读这一行：元素顺序不变，只改形状。<code>permute</code> / <code>transpose</code> 则交换维度的顺序，元素的逻辑顺序变了。</div>
+<div class="viz" id="viz-reshape">
+  <p class="viz-title">同样 12 个数，不同的形状</p>
+  <p class="viz-hint">颜色从浅到深表示元素在内存中的先后。reshape 后颜色仍按行连续；转置后颜色变成按列连续。</p>
+</div>
+<table>
+  <thead><tr><th>操作</th><th>例子（x 形状 (2, 3, 4)）</th><th>结果形状</th></tr></thead>
+  <tbody>
+    <tr><td><code>view</code> / <code>reshape</code></td><td><code>x.view(6, 4)</code>，<code>x.reshape(2, -1)</code></td><td>(6, 4)，(2, 12)　−1 表示“自动算出这一维”</td></tr>
+    <tr><td><code>flatten</code></td><td><code>x.flatten(1)</code></td><td>(2, 12)　从第 1 维起全部压平，常用在卷积层和全连接层之间</td></tr>
+    <tr><td><code>unsqueeze</code> / <code>squeeze</code></td><td><code>x.unsqueeze(0)</code>，<code>y.squeeze(1)</code></td><td>(1, 2, 3, 4)　插入或去掉长度为 1 的维度</td></tr>
+    <tr><td><code>permute</code></td><td><code>x.permute(2, 0, 1)</code></td><td>(4, 2, 3)　按给定顺序重排所有维度</td></tr>
+    <tr><td><code>transpose</code></td><td><code>x.transpose(1, 2)</code></td><td>(2, 4, 3)　交换两维</td></tr>
+  </tbody>
+</table>
+<p>一个常见场景：用图片库读进来的图片是 <code>(H, W, 3)</code>（通道在最后），PyTorch 的卷积层要 <code>(3, H, W)</code>（通道在前）。这时要用 <code>permute(2, 0, 1)</code>，而不是 <code>view(3, H, W)</code>：后者形状对了，但把像素全打乱了，而且不会报任何错。</p>
+</section>
+
+<section class="sec">
+<h2>内存布局：步长与连续性</h2>
+<div class="key">张量 = 一块连续的<b>存储</b> + 形状 + <b>步长</b>（stride）。步长说明每一维前进 1 格，在存储里要跳过几个元素。元素 (i, j) 在存储里的位置是 <span class="math">i·stride[0] + j·stride[1]</span>。转置、切片只改步长不搬数据，所以几乎不花时间；代价是结果可能不再<b>连续</b>。</div>
+<div class="viz" id="viz-stride">
+  <p class="viz-title">步长计算器</p>
+  <p class="viz-hint">选一种视图，再点击上方逻辑张量中的任意一格，看它对应存储中的第几个元素。</p>
+</div>
+<p>“连续”的意思是：按行优先顺序遍历这个张量，访问到的存储位置恰好是 0、1、2、……依次排下来。<code>x.t()</code> 不连续，所以 <code>x.t().view(12)</code> 会报错（view 要求不搬数据就能换形状）；<code>reshape</code> 发现做不到时会悄悄复制一份；<code>.contiguous()</code> 则明确地复制出一份连续的。</p>
+<pre data-lang="out" data-title="tensor_memory.py 的输出（节选）">
+x 形状 (3, 4) 步长 (4, 1) 连续? True
+x.t() 形状 (4, 3) 步长 (1, 4) 连续? False
+共享同一块存储? True
+t[2,1] = 6，存储位置 = 2*1 + 1*4 = 6
+t.reshape(12): [0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11] 复制了? True
+改 v[0,0] 后 x[0,0] = 100
+</pre>
+<p>最后一行说明视图和原张量共享存储：改一个，另一个也跟着变。需要一份独立的副本时用 <code>x.clone()</code>。</p>
+</section>
+
+<section class="sec">
+<h2>设备：CPU 与 GPU</h2>
+<div class="key">每个张量都在某个<b>设备</b>上：CPU 内存或 GPU 显存。<code>x.to("cuda")</code> 把它复制到 GPU。参与同一次运算的张量必须在同一个设备上。GPU 算矩阵乘法快得多，但数据在 CPU 和 GPU 之间来回搬运也要时间，所以通常是“一次搬过去，在 GPU 上算完很多步”。</div>
+<div class="viz" id="viz-device">
+  <p class="viz-title">本机实测：2048 × 2048 矩阵乘法</p>
+  <p class="viz-hint">数据来自本章 device_speed.py 在本机（RTX 3050 笔记本 GPU）上的一次运行；换一台机器数字会不同，量级关系不变。</p>
+</div>
+<pre data-lang="py">
+device = "cuda" if torch.cuda.is_available() else "cpu"  # 有 GPU 就用 GPU
+x = torch.randn(64, 10).to(device)       # 先在 CPU 上创建，再复制过去
+w = torch.randn(10, 1, device=device)    # 直接在 GPU 上创建
+y = x @ w                                # 在 GPU 上计算
+print(y.device)                          # cuda:0
+y.cpu().numpy()                          # 转成 NumPy 之前先搬回 CPU
+</pre>
+<div class="warn">“Expected all tensors to be on the same device” 是另一个高频报错：模型搬到了 GPU，输入却还在 CPU（或者反过来）。另外，GPU 上的运算是<b>异步</b>的，Python 发出指令就立刻往下走了。计时要在前后调用 <code>torch.cuda.synchronize()</code>，否则测到的只是“发指令”的时间（第五阶段第 1 章详细讲）。</div>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>张量</b>多维数组；关键属性是形状、dtype、设备。第一维通常是批大小。</div>
+  <div><b>dtype</b>默认 float32 / int64；混合运算向更宽的类型提升。</div>
+  <div><b>索引</b>整数去掉一维、切片保留一维；切片是视图，高级索引会复制。</div>
+  <div><b>广播</b>从右对齐，每维相等或有一个是 1；小心 (B,1) 与 (B,) 的意外广播。</div>
+  <div><b>矩阵乘法</b>(m,k)@(k,n)→(m,n)；归约沿 dim 压缩，那一维消失。</div>
+  <div><b>形状变换</b>view/reshape 不改元素顺序；permute/transpose 改维度顺序。</div>
+  <div><b>步长</b>位置 = Σ 下标 × 步长；转置和切片只改步长，可能导致不连续。</div>
+  <div><b>设备</b>同一运算的张量要在同一设备；GPU 快但搬运有代价、执行是异步的。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>x 的形状是 <code>(8, 3, 32, 32)</code>。写出下列结果的形状：<code>x[0]</code>、<code>x[:, 0]</code>、<code>x[:, :1]</code>、<code>x.mean(dim=(2, 3))</code>、<code>x.flatten(1)</code>。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div><code>(3, 32, 32)</code>、<code>(8, 32, 32)</code>、<code>(8, 1, 32, 32)</code>、<code>(8, 3)</code>（对每张图每个通道求平均，第五阶段的全局平均池化就是这个）、<code>(8, 3072)</code>。</div></details></li>
+  <li><p>下面哪些可以广播，结果形状是什么？① <code>(5, 3) + (3,)</code>　② <code>(5, 3) + (5,)</code>　③ <code>(5, 1) + (1, 3)</code>　④ <code>(2, 5, 3) + (5, 1)</code>　⑤ <code>(2, 5, 3) + (2, 3)</code><span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>① (5, 3)；② 不行：从右对齐后 3 和 5 冲突（想按行加要写成 <code>(5, 1)</code>）；③ (5, 3)；④ (2, 5, 3)；⑤ 不行：中间一维 5 和 2 冲突。</div></details></li>
+  <li><p>一个 float32 张量形状 <code>(3, 4, 5)</code>，行优先存储。它的步长是多少？元素 <code>[2, 1, 3]</code> 在存储中是第几个？对它调用 <code>permute(2, 0, 1)</code> 后，形状和步长分别是什么？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>步长 (20, 5, 1)；位置 2×20 + 1×5 + 3×1 = 48。permute(2, 0, 1) 把第 2、0、1 维依次放到新的第 0、1、2 维，形状 (5, 3, 4)，步长也按同样顺序重排：(1, 20, 5)。它不连续。</div></details></li>
+  <li><p>不用 for 循环，计算一批向量两两之间的距离：<code>a</code> 形状 <code>(N, D)</code>，<code>b</code> 形状 <code>(M, D)</code>，要得到 <code>(N, M)</code> 的欧氏距离矩阵。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div><code>diff = a[:, None, :] - b[None, :, :]</code>，形状 (N, 1, D) − (1, M, D) 广播成 (N, M, D)；再 <code>diff.pow(2).sum(dim=-1).sqrt()</code> 得到 (N, M)。<code>None</code> 等价于 <code>unsqueeze</code>。D 很大时中间张量很占内存，可以改用 <code>(a**2).sum(1)[:, None] + (b**2).sum(1)[None] - 2 * a @ b.T</code>，或直接用 <code>torch.cdist(a, b)</code>。</div></details></li>
+  <li><p>运行 <code>device_speed.py</code>。如果把矩阵从 2048 改成 128，GPU 还比 CPU 快吗？为什么小运算不一定适合放到 GPU 上？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>本机实测（各重复 100 次取平均）：128 × 128 时 CPU 0.019 ms、GPU 0.020 ms，几乎一样；如果每次都要把输入拷到 GPU、结果拷回 CPU，GPU 要 0.14 ms，反而慢了 7 倍。到 512 × 512，GPU 0.13 ms，CPU 0.71 ms，GPU 才明显占优。原因是 128 × 128 的乘法只有约 420 万次运算，CPU 一眨眼就算完；GPU 每次启动计算有固定开销（几微秒），几千个核心大部分闲着，拷贝的开销更大。GPU 的优势来自<b>大批量的并行计算</b>，这也是训练时要用足够大的批、并且把数据留在 GPU 上的原因。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/tensor_basics.py">tensor_basics.py</a> <span class="muted">— 创建、dtype 与类型提升、索引、广播（含一次报错）、矩阵乘法与归约</span></li>
+  <li><a href="代码示例/tensor_memory.py">tensor_memory.py</a> <span class="muted">— 步长、转置不复制、view 与 reshape 的区别、视图共享存储</span></li>
+  <li><a href="代码示例/device_speed.py">device_speed.py</a> <span class="muted">— CPU 与 GPU 矩阵乘法计时（正确使用 synchronize），以及拷贝到 GPU 的耗时</span></li>
+  <li><a href="https://pytorch.org/docs/stable/tensors.html" target="_blank" rel="noopener">PyTorch 文档：torch.Tensor</a> · <a href="https://pytorch.org/docs/stable/notes/broadcasting.html" target="_blank" rel="noopener">Broadcasting semantics</a></li>
+  <li><a href="../../数学知识/03-线性代数/index.html">数学知识 · 线性代数</a> <span class="muted">— 向量、矩阵乘法的几何意义</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script src="../assets/pt.js"></script>
+<script>
+V.ready(function () {
+  const top0 = row => { row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0"; return row; };
+
+  V.chapterMap("#map", { w: 860, h: 300,
+    groups: [{ x: 8, y: 10, w: 200, h: 280, label: "是什么" }, { x: 220, y: 10, w: 410, h: 280, label: "怎样操作" }, { x: 642, y: 10, w: 210, h: 280, label: "放在哪里" }],
+    nodes: [
+      { s: 1, x: 108, y: 90, t: "形状与维度", w: 160, cls: "accent" },
+      { s: 2, x: 108, y: 200, t: "创建与 dtype", w: 160 },
+      { s: 3, x: 320, y: 60, t: "索引与切片", w: 170 },
+      { s: 4, x: 320, y: 150, t: "逐元素与广播", w: 170 },
+      { s: 5, x: 320, y: 240, t: "矩阵乘法与归约", w: 170 },
+      { s: 6, x: 530, y: 150, t: "view · permute", w: 170 },
+      { s: 7, x: 747, y: 90, t: "步长与连续性", w: 170 },
+      { s: 8, x: 747, y: 200, t: "CPU 与 GPU", w: 170 }
+    ],
+    edges: [{ a: 1, b: 3 }, { a: 1, b: 4 }, { a: 1, b: 5 }, { a: 2, b: 5, dash: true }, { a: 3, b: 6, dash: true }, { a: 6, b: 7 }, { a: 3, b: 7, dash: true, label: "视图", ly: -10 }, { a: 5, b: 8, dash: true, label: "GPU 擅长", ly: 14 }]
+  });
+
+  /* 2.1 形状 */
+  (function () {
+    const host = V.$("#viz-shape");
+    const row = top0(V.controls(host));
+    let k = "mat";
+    const EX = {
+      s: { shape: [], name: "标量", eg: "一次的损失值 loss、学习率", code: "torch.tensor(3.5)" },
+      v: { shape: [5], name: "向量", eg: "一个样本的 5 个特征", code: "torch.zeros(5)" },
+      mat: { shape: [3, 4], name: "矩阵", eg: "3 个样本 × 4 个特征；或者一个全连接层的权重", code: "torch.zeros(3, 4)" },
+      t3: { shape: [2, 3, 4], name: "3 维张量", eg: "2 句话 × 每句 3 个词元 × 每个词元 4 维的向量", code: "torch.zeros(2, 3, 4)" },
+      t4: { shape: [2, 3, 4, 4], name: "4 维张量", eg: "2 张图片 × 3 个通道（RGB）× 高 4 × 宽 4", code: "torch.zeros(2, 3, 4, 4)" }
+    };
+    V.seg(row, [["s", "标量 0 维"], ["v", "向量 1 维"], ["mat", "矩阵 2 维"], ["t3", "3 维"], ["t4", "4 维（图片批）"]], k, v => { k = v; draw(); });
+    const svg = V.svg(host, 900, 280), out = V.stepText(host);
+    function mat(g, x, y, r, c, cell, cls) {
+      V.s("rect", { x: x - 2, y: y - 2, width: c * cell + 1, height: r * cell + 1, rx: 4, style: "fill:var(--surface)" }, g);
+      for (let i = 0; i < r; i++) for (let j = 0; j < c; j++) V.rect(g, x + j * cell, y + i * cell, cell - 3, cell - 3, cls, 3);
+    }
+    // side: l 标签在起点左侧；t 标签在上方；b 标签在下方
+    function dimArrow(g, x1, y1, x2, y2, d, len, side, extra) {
+      V.arrow(g, x1, y1, x2, y2, {});
+      const st = {}, lab = `dim ${d}：${len}` + (extra ? `（${extra}）` : "");
+      if (side === "l") V.text(g, Math.min(x1, x2) - 8, (y1 + y2) / 2, lab, "xs b", "end", st);
+      else if (side === "t") V.text(g, (x1 + x2) / 2, Math.min(y1, y2) - 10, lab, "xs b", "middle", st);
+      else V.text(g, (x1 + x2) / 2, Math.max(y1, y2) + 14, lab, "xs b", "middle", st);
+    }
+    function draw() {
+      V.clear(svg); const g = V.g(svg);
+      const E = EX[k], sh = E.shape;
+      if (k === "s") { V.rect(g, 427, 110, 46, 46, "fill", 6); V.text(g, 450, 133, "3.5", "mono b"); V.text(g, 450, 180, "没有维度，形状是 ()", "sm mute"); }
+      if (k === "v") { mat(g, 375, 120, 1, 5, 30, "fill"); dimArrow(g, 375, 104, 522, 104, 0, 5, "t"); }
+      if (k === "mat") { mat(g, 390, 90, 3, 4, 30, "fill"); dimArrow(g, 376, 90, 376, 177, 0, 3, "l", "行"); dimArrow(g, 390, 76, 507, 76, 1, 4, "t", "列"); }
+      if (k === "t3") {
+        mat(g, 418, 102, 3, 4, 30, "violet"); mat(g, 400, 120, 3, 4, 30, "info");
+        dimArrow(g, 390, 112, 410, 92, 0, 2, "l", "句子");
+        dimArrow(g, 386, 126, 386, 207, 1, 3, "l", "词元");
+        dimArrow(g, 400, 222, 517, 222, 2, 4, "b", "向量的长度");
+      }
+      if (k === "t4") {
+        const CH = ["bad", "ok", "info"];
+        [262, 552].forEach((ox, bi) => {
+          for (let c = 2; c >= 0; c--) mat(g, ox + c * 18, 110 - c * 18, 4, 4, 24, CH[c]);
+          V.text(g, ox + 66, 268, `第 ${bi + 1} 张图片`, "sm mute");
+        });
+        V.text(g, 262 + 36 + 48, 66, "R G B 三个通道", "xs mute");
+        dimArrow(g, 250, 34, 668, 34, 0, 2, "t", "第几张图片");
+        dimArrow(g, 254, 104, 290, 68, 1, 3, "l", "通道");
+        dimArrow(g, 250, 116, 250, 203, 2, 4, "l", "高");
+        dimArrow(g, 262, 218, 355, 218, 3, 4, "b", "宽");
+      }
+      const numel = sh.reduce((a, b) => a * b, 1);
+      out.innerHTML = `<b>${E.name}</b>：<code>${E.code}</code>　形状 <code>(${sh.join(", ")}${sh.length === 1 ? "," : ""})</code>，ndim = ${sh.length}，numel = ${numel}。例子：${E.eg}。`;
+    }
+    draw();
+  })();
+
+  /* 2.3 索引 */
+  (function () {
+    const host = V.$("#viz-index");
+    const row = top0(V.controls(host));
+    const R = 4, C = 6, val = (i, j) => i * C + j;
+    const EX = {
+      "x[1]": { sel: (i, j) => i === 1, shape: "(6,)", note: "整数下标选中第 1 行，第 0 维消失。" },
+      "x[1:2]": { sel: (i, j) => i === 1, shape: "(1, 6)", note: "同样一行，但用切片：第 0 维保留，长度 1。" },
+      "x[:, 2]": { sel: (i, j) => j === 2, shape: "(4,)", note: "第 0 维全要（:），第 1 维取下标 2：一整列，结果是 1 维。" },
+      "x[1:3, ::2]": { sel: (i, j) => i >= 1 && i < 3 && j % 2 === 0, shape: "(2, 3)", note: "行取 1、2（不含 3），列从 0 开始每隔一个取一个。" },
+      "x[-1, -2:]": { sel: (i, j) => i === 3 && j >= 4, shape: "(2,)", note: "负数从末尾数：最后一行的最后两个。" },
+      "x[x % 5 == 0]": { sel: (i, j) => val(i, j) % 5 === 0, shape: "(5,)", note: "布尔掩码：先算出一个同形状的 True/False 张量，再取出所有 True 的位置，结果总是 1 维。会复制数据。" },
+      "x[[0, 3]]": { sel: (i, j) => i === 0 || i === 3, shape: "(2, 6)", note: "下标列表（高级索引）：按列表取第 0 行和第 3 行。会复制数据。" },
+      "x[..., -1]": { sel: (i, j) => j === C - 1, shape: "(4,)", note: "... 表示“前面所有的维度”。不管张量有几维，都取最后一维的最后一个。" }
+    };
+    let k = "x[1:3, ::2]";
+    V.seg(row, Object.keys(EX).map(e => [e, e]), k, v => { k = v; draw(); });
+    const svg = V.svg(host, 700, 236), out = V.stepText(host);
+    function draw() {
+      V.clear(svg); const g = V.g(svg);
+      const E = EX[k];
+      for (let j = 0; j < C; j++) V.text(g, 196 + j * 52 + 23, 14, j, "xs mute mono");
+      for (let i = 0; i < R; i++) V.text(g, 182, 47 + i * 52, i, "xs mute mono", "end");
+      PT.grid(g, 196, 24, V.range(R).map(i => V.range(C).map(j => val(i, j))), { cell: 46, gap: 6, cls: (i, j) => E.sel(i, j) ? "hl" : "" });
+      V.text(g, 140, 14, "列 →", "xs mute");
+      V.text(g, 150, 100, "行", "xs mute"); V.text(g, 150, 116, "↓", "xs mute");
+      const vals = []; for (let i = 0; i < R; i++) for (let j = 0; j < C; j++) if (E.sel(i, j)) vals.push(val(i, j));
+      out.innerHTML = `<code>${k}</code> → 形状 <b>${E.shape}</b>，取到 ${vals.join(", ")}。${E.note}`;
+    }
+    draw();
+  })();
+
+  /* 2.4 广播 */
+  (function () {
+    const host = V.$("#viz-bcast");
+    const row = top0(V.controls(host));
+    const PAIRS = [[[4, 6], [6]], [[4, 1], [6]], [[4, 1], [1, 6]], [[4, 6], [4, 1]], [[4, 6], [4]], [[2, 4, 6], [4, 1]], [[2, 4, 6], [2, 6]]];
+    let k = 1;
+    V.seg(row, PAIRS.map((p, i) => [i, `(${p[0].join(",")}${p[0].length === 1 ? "," : ""}) + (${p[1].join(",")}${p[1].length === 1 ? "," : ""})`]), k, v => { k = v; draw(); });
+    const svg = V.svg(host, 940, 236), out = V.stepText(host);
+    function draw() {
+      V.clear(svg); const g = V.g(svg);
+      const [a, b] = PAIRS[k], n = Math.max(a.length, b.length);
+      const A = Array(n - a.length).fill(null).concat(a), B = Array(n - b.length).fill(null).concat(b);
+      const res = [], ok = [];
+      for (let d = 0; d < n; d++) {
+        const x = A[d] == null ? 1 : A[d], y = B[d] == null ? 1 : B[d];
+        const good = x === y || x === 1 || y === 1; ok.push(good); res.push(good ? Math.max(x, y) : "✗");
+      }
+      // 对齐表
+      const x0 = 120, cw = 70;
+      V.text(g, x0 - 10, 26, "a", "b mono", "end"); V.text(g, x0 - 10, 56, "b", "b mono", "end"); V.text(g, x0 - 10, 90, "结果", "b", "end");
+      for (let d = 0; d < n; d++) {
+        const cx = x0 + (4 - n + d) * cw;
+        V.rect(g, cx, 12, cw - 8, 26, A[d] == null ? "ghost" : "", 4); V.text(g, cx + (cw - 8) / 2, 25, A[d] == null ? "(1)" : A[d], "mono" + (A[d] == null ? " mute" : ""));
+        V.rect(g, cx, 42, cw - 8, 26, B[d] == null ? "ghost" : "", 4); V.text(g, cx + (cw - 8) / 2, 55, B[d] == null ? "(1)" : B[d], "mono" + (B[d] == null ? " mute" : ""));
+        V.rect(g, cx, 76, cw - 8, 28, ok[d] ? "ok" : "bad", 4); V.text(g, cx + (cw - 8) / 2, 90, res[d], "mono b");
+      }
+      V.text(g, x0 + 4 * cw + 10, 25, "← 从最右边开始对齐；缺的维度当作 1", "xs mute", "start");
+      const good = ok.every(Boolean);
+      // 2 维示意
+      if (good && a.length <= 2 && b.length <= 2) {
+        const R = res[n - 2] || 1, Cc = res[n - 1];
+        const a2 = a.length === 1 ? [1, a[0]] : a, b2 = b.length === 1 ? [1, b[0]] : b;
+        const cell = 20, gy = 140;
+        const box = (ox, sh, name, cls) => {
+          V.text(g, ox + Cc * cell / 2, gy - 12, name, "sm b mono");
+          for (let i = 0; i < R; i++) for (let j = 0; j < Cc; j++) {
+            const real = i < sh[0] && j < sh[1];
+            V.rect(g, ox + j * cell, gy + i * cell, cell - 3, cell - 3, real ? cls : "ghost", 3);
+          }
+        };
+        box(40, a2, `a (${a.join(",")}${a.length === 1 ? "," : ""})`, "info");
+        V.text(g, 40 + Cc * cell + 30, gy + R * cell / 2, "+", "lg b");
+        box(40 + Cc * cell + 60, b2, `b (${b.join(",")}${b.length === 1 ? "," : ""})`, "violet");
+        V.text(g, 40 + 2 * Cc * cell + 90, gy + R * cell / 2, "=", "lg b");
+        box(40 + 2 * Cc * cell + 120, [R, Cc], `结果 (${R}, ${Cc})`, "ok");
+      } else if (good) {
+        V.text(g, 470, 170, "3 维的情形不画格子：规则完全一样，按上表逐维检查即可。", "sm mute");
+      } else {
+        V.text(g, 470, 170, "有一维两边长度不同、又都不是 1：无法广播，PyTorch 报错。", "sm bad");
+      }
+      const shp = s => `(${s.join(", ")}${s.length === 1 ? "," : ""})`;
+      out.innerHTML = good ? `<code>${shp(a)} + ${shp(b)}</code> → <b>${shp(res)}</b>。` + (k === 2 ? "两边都在“复制”：a 沿列方向复制成 6 列，b 沿行方向复制成 4 行，这就是“外加”。" : k === 0 ? "最常见的情形：给每一行加上同一个向量，比如给每个样本加上偏置。" : k === 3 ? "(4, 1) 是“每行一个数”：给每一行加上各自的数。" : "")
+        : `<code>${shp(a)} + ${shp(b)}</code> → <b class="bad">报错</b>：<code>The size of tensor a (${A[ok.indexOf(false)]}) must match the size of tensor b (${B[ok.indexOf(false)]}) at non-singleton dimension ${ok.indexOf(false)}</code>。` + (k === 4 ? "想给每一行加一个数，要把 b 写成 (4, 1)：<code>b[:, None]</code> 或 <code>b.unsqueeze(1)</code>。" : "");
+    }
+    draw();
+  })();
+
+  /* 2.5 矩阵乘法 */
+  (function () {
+    const host = V.$("#viz-matmul");
+    const A = [[1, 2, 0], [0, 1, 3]], B = [[1, 0, 2, 1], [0, 1, 1, 0], [2, 1, 0, 1]];
+    const Cm = A.map(r => B[0].map((_, j) => r.reduce((s, v, k) => s + v * B[k][j], 0)));
+    const steps = [{ i: -1, j: -1, text: "A 形状 (2, 3)，B 形状 (3, 4)。A 的列数 3 等于 B 的行数 3，可以相乘，结果形状 (2, 4)。" }];
+    for (let i = 0; i < 2; i++) for (let j = 0; j < 4; j++) steps.push({ i, j, text: `C[${i}, ${j}] = A 第 ${i} 行 · B 第 ${j} 列 = ${A[i].map((v, k) => `${v}×${B[k][j]}`).join(" + ")} = <b>${Cm[i][j]}</b>` });
+    const svg = V.svg(host, 760, 200);
+    V.stepper(host, { steps, auto: 1300, render(st) {
+      V.clear(svg); const g = V.g(svg);
+      const cell = 38;
+      V.text(g, 60 + 1.5 * cell, 30, "A (2, 3)", "sm b mono");
+      PT.grid(g, 60, 70, A, { cell, gap: 4, cls: (i) => i === st.i ? "hl" : "info" });
+      V.text(g, 60 + 3 * 42 + 20, 70 + cell, "@", "lg b");
+      V.text(g, 230 + 2 * 42, 30, "B (3, 4)", "sm b mono");
+      PT.grid(g, 230, 46, B, { cell, gap: 4, cls: (i, j) => j === st.j ? "hl" : "violet" });
+      V.text(g, 230 + 4 * 42 + 26, 70 + cell, "=", "lg b");
+      V.text(g, 450 + 2 * 42, 30, "C (2, 4)", "sm b mono");
+      const done = (i, j) => st.i > i || (st.i === i && st.j >= j);
+      PT.grid(g, 450, 70, Cm, { cell, gap: 4, cls: (i, j) => i === st.i && j === st.j ? "hl" : done(i, j) ? "ok" : "ghost", label: (i, j, v) => done(i, j) ? v : "" });
+    } });
+  })();
+
+  /* 2.5 归约 */
+  (function () {
+    const host = V.$("#viz-reduce");
+    const row = top0(V.controls(host));
+    const X = [[3, 1, 4, 1, 5, 9], [2, 6, 5, 3, 5, 8], [9, 7, 9, 3, 2, 3], [8, 4, 6, 2, 6, 4]];
+    let op = "sum0";
+    const OPS = { sum0: "x.sum(dim=0)", sum1: "x.sum(dim=1)", sum1k: "x.sum(dim=1, keepdim=True)", max1: "x.argmax(dim=1)", all: "x.sum()" };
+    V.seg(row, Object.entries(OPS).map(([k, v]) => [k, v]), op, v => { op = v; draw(); });
+    const svg = V.svg(host, 760, 244), out = V.stepText(host);
+    function draw() {
+      V.clear(svg); const g = V.g(svg);
+      const cell = 36;
+      PT.grid(g, 40, 20, X, { cell, gap: 4, cls: (i, j) => op === "max1" && X[i][j] === Math.max(...X[i]) && X[i].indexOf(X[i][j]) === j ? "hl" : "" });
+      const colS = X[0].map((_, j) => X.reduce((s, r) => s + r[j], 0)), rowS = X.map(r => r.reduce((a, b) => a + b, 0));
+      let res, shape;
+      if (op === "sum0") { V.arrow(g, 40 + 3 * 40, 186, 40 + 3 * 40, 200, { cls: "hl" }); PT.grid(g, 40, 200, [colS], { cell, gap: 4, cls: () => "ok" }); res = colS; shape = "(6,)"; }
+      if (op === "sum1" || op === "sum1k" || op === "max1") {
+        const v = op === "max1" ? X.map(r => r.indexOf(Math.max(...r))) : rowS;
+        V.arrow(g, 290, 100, 320, 100, { cls: "hl" });
+        PT.grid(g, 330, 20, op === "sum1" || op === "max1" ? [v] : v.map(x => [x]), { cell, gap: 4, cls: () => "ok" });
+        res = v; shape = op === "sum1k" ? "(4, 1)" : "(4,)";
+        if (op !== "sum1k") V.text(g, 330 + 2 * 40, 76, "（1 维：横着画只是为了省地方）", "xs mute");
+      }
+      if (op === "all") { V.arrow(g, 290, 100, 320, 100, { cls: "hl" }); PT.grid(g, 330, 82, [[rowS.reduce((a, b) => a + b, 0)]], { cell: 44, cls: () => "ok" }); shape = "()"; res = [rowS.reduce((a, b) => a + b, 0)]; }
+      out.innerHTML = `x 形状 (4, 6)。<code>${OPS[op]}</code> → 形状 <b>${shape}</b>，结果 ${res.join(", ")}。` +
+        { sum0: "dim=0 消失：每一列的 4 个数加成 1 个。", sum1: "dim=1 消失：每一行的 6 个数加成 1 个。", sum1k: "keepdim 保留了长度为 1 的第 1 维，结果可以直接和 x 广播，比如 <code>x / x.sum(dim=1, keepdim=True)</code> 让每行之和为 1。", max1: "每一行最大值所在的列号。分类模型就是这样从分数得到预测类别的。", all: "不指定 dim，所有元素加成一个标量。" }[op];
+    }
+    draw();
+  })();
+
+  /* 2.6 改变形状 */
+  (function () {
+    const host = V.$("#viz-reshape");
+    const row = top0(V.controls(host));
+    const OPS = {
+      "x  (3, 4)": { r: 3, c: 4, at: (i, j) => i * 4 + j },
+      "x.view(4, 3)": { r: 4, c: 3, at: (i, j) => i * 3 + j },
+      "x.view(2, 6)": { r: 2, c: 6, at: (i, j) => i * 6 + j },
+      "x.view(12)": { r: 1, c: 12, at: (i, j) => j },
+      "x.t()  (4, 3)": { r: 4, c: 3, at: (i, j) => j * 4 + i, perm: true },
+      "x.view(4, 3) ≠ x.t()": { r: 4, c: 3, at: (i, j) => i * 3 + j, cmp: true }
+    };
+    let k = "x.view(4, 3)";
+    V.seg(row, Object.keys(OPS).map(e => [e, e]), k, v => { k = v; draw(); });
+    const svg = V.svg(host, 900, 252), out = V.stepText(host);
+    const col = v => `fill:color-mix(in srgb, var(--blue) ${Math.round(10 + v / 11 * 70)}%, var(--surface))`;
+    function drawGrid(g, x0, y0, O, title) {
+      V.text(g, x0, y0 - 12, title, "sm b mono", "start");
+      for (let i = 0; i < O.r; i++) for (let j = 0; j < O.c; j++) {
+        const v = O.at(i, j), x = x0 + j * 40, y = y0 + i * 40;
+        V.s("rect", { x, y, width: 36, height: 36, rx: 4, cls: "v-box", style: col(v) }, g);
+        V.text(g, x + 18, y + 18, v, "sm mono b", "middle", { style: v > 6 ? "fill:#fff" : "" });
+      }
+    }
+    function draw() {
+      V.clear(svg); const g = V.g(svg);
+      // 存储
+      V.text(g, 20, 14, "存储（内存里的一行）", "xs mute", "start");
+      for (let s = 0; s < 12; s++) { V.s("rect", { x: 20 + s * 36, y: 22, width: 32, height: 26, rx: 3, cls: "v-box", style: col(s) }, g); V.text(g, 36 + s * 36, 35, s, "xs mono b", "middle", { style: s > 6 ? "fill:#fff" : "" }); }
+      const O = OPS[k];
+      if (O.cmp) { drawGrid(g, 120, 84, OPS["x.view(4, 3)"], "x.view(4, 3)"); drawGrid(g, 420, 84, OPS["x.t()  (4, 3)"], "x.t()"); }
+      else drawGrid(g, 120, 84, O, k.replace(/\s+\(.*/, ""));
+      out.innerHTML = O.cmp ? "形状都是 (4, 3)，内容却不同：view 按行优先重新切分这 12 个数（颜色仍按行连续）；转置交换了行和列（颜色按列连续）。想“交换维度”时用 view，就会得到错误但不报错的结果。"
+        : O.perm ? "转置后第 i 行第 j 列是原来的第 j 行第 i 列。按行读，颜色不再连续：它是存储上的一个“跳着读”的视图，下一节解释。"
+        : "形状变了，但按行读下来，颜色（存储中的先后）始终从浅到深连续：view 只是换一种方式切分同一行数据。";
+    }
+    draw();
+  })();
+
+  /* 2.7 步长 */
+  (function () {
+    const host = V.$("#viz-stride");
+    const row = top0(V.controls(host));
+    const VIEWS = {
+      x: { name: "x = arange(12).view(3, 4)", r: 3, c: 4, off: 0, st: [4, 1] },
+      t: { name: "x.t()", r: 4, c: 3, off: 0, st: [1, 4] },
+      s: { name: "x[:, 1:3]", r: 3, c: 2, off: 1, st: [4, 1] },
+      e: { name: "x[::2]", r: 2, c: 4, off: 0, st: [8, 1] }
+    };
+    let k = "t", pi = 2, pj = 1;
+    V.seg(row, Object.entries(VIEWS).map(([kk, v]) => [kk, v.name]), k, v => { k = v; pi = 0; pj = 0; draw(); });
+    const svg = V.svg(host, 900, 196), out = V.stepText(host);
+    function draw() {
+      V.clear(svg); const g = V.g(svg);
+      const Vw = VIEWS[k];
+      const pos = (i, j) => Vw.off + i * Vw.st[0] + j * Vw.st[1];
+      V.text(g, 40, 14, `逻辑上：形状 (${Vw.r}, ${Vw.c})，步长 (${Vw.st.join(", ")})，起点偏移 ${Vw.off}`, "sm b", "start");
+      for (let i = 0; i < Vw.r; i++) for (let j = 0; j < Vw.c; j++) {
+        const grp = V.g(g, { cls: "v-click" });
+        V.rect(grp, 40 + j * 44, 28 + i * 40, 40, 36, i === pi && j === pj ? "hl" : "info", 4);
+        V.text(grp, 60 + j * 44, 46 + i * 40, pos(i, j), "mono b");
+        grp.addEventListener("click", () => { pi = i; pj = j; draw(); });
+      }
+      V.text(g, 340, 14, "存储（12 个元素，从未移动）", "sm b", "start");
+      const used = new Set(); for (let i = 0; i < Vw.r; i++) for (let j = 0; j < Vw.c; j++) used.add(pos(i, j));
+      const p = pos(pi, pj);
+      for (let s = 0; s < 12; s++) { V.rect(g, 340 + s * 44, 28, 40, 36, s === p ? "hl" : used.has(s) ? "" : "ghost", 4); V.text(g, 360 + s * 44, 46, s, "mono" + (used.has(s) ? " b" : " mute")); }
+      V.arrow(g, 44 + Vw.c * 44, 46 + pi * 40, 360 + p * 44, 68, { cls: "hl", curve: 20 });
+      // 连续性判断
+      let contig = true, expect = Vw.off; for (let i = 0; i < Vw.r && contig; i++) for (let j = 0; j < Vw.c; j++) { if (pos(i, j) !== expect) { contig = false; break; } expect++; }
+      V.text(g, 340, 132, "位置 =", "lg b", "start"); V.text(g, 400, 132, `${Vw.off ? Vw.off + " + " : ""}${pi} × ${Vw.st[0]} + ${pj} × ${Vw.st[1]} = ${p}`, "lg b mono", "start");
+      V.text(g, 340, 164, contig ? "按行读下来，存储位置连续：is_contiguous() = True" : "按行读下来，存储位置有跳跃：is_contiguous() = False", "sm " + (contig ? "ok" : "bad"), "start");
+      out.innerHTML = { x: "原张量：第 0 维前进 1 格要跳过一整行（4 个元素），第 1 维前进 1 格跳过 1 个。", t: "转置只交换了步长 (4, 1) → (1, 4)，一个元素都没搬。代价是不再连续：<code>view(12)</code> 会报错，<code>reshape(12)</code> 会复制一份。", s: "切片 1:3 只是把起点偏移到 1，步长不变。中间那两列在存储里是断开的，所以也不连续。", e: "每隔一行取一行：第 0 维的步长从 4 变成 8。" }[k];
+    }
+    draw();
+  })();
+
+  /* 2.8 设备 */
+  (function () {
+    const host = V.$("#viz-device");
+    const svg = V.svg(host, 860, 250), g = V.g(svg);
+    V.box(g, 20, 40, 170, 70, { label: "CPU 内存", sub: "张量默认在这里" });
+    V.box(g, 330, 40, 170, 70, { label: "GPU 显存", sub: 'x.to("cuda")', cls: "accent" });
+    V.arrow(g, 194, 66, 326, 66, { cls: "hl", label: "PCIe 拷贝", ly: -10 });
+    V.arrow(g, 326, 88, 194, 88, { label: ".cpu()", ly: 14 });
+    const bars = [["CPU 矩阵乘法", 46.9, "orange"], ["GPU 矩阵乘法", 6.7, "blue"], ["拷 16 MB 到 GPU", 3.2, "violet"]];
+    const x0 = 560, w = 260;
+    V.text(g, x0, 18, "每次耗时（毫秒）", "sm b", "start");
+    bars.forEach(([name, v, c], i) => {
+      const y = 36 + i * 52;
+      V.text(g, x0, y, name, "xs", "start");
+      V.s("rect", { x: x0, y: y + 8, width: Math.max(3, v / 50 * w), height: 22, rx: 4, style: `fill:var(--${c})` }, g);
+      V.text(g, x0 + v / 50 * w + 8, y + 19, v + " ms", "sm b mono", "start");
+    });
+    V.text(g, 20, 160, "同一个 2048 × 2048 的 float32 矩阵乘法（约 172 亿次浮点运算）：", "sm", "start");
+    V.text(g, 20, 184, "CPU 约 0.37 TFLOPS，GPU 约 2.6 TFLOPS，GPU 快 7 倍。", "sm b", "start");
+    V.text(g, 20, 208, "但把一个矩阵拷到 GPU 就要 3.2 ms，差不多是 GPU 算一次乘法的一半。", "sm", "start");
+    V.text(g, 20, 232, "所以训练时把模型和数据留在 GPU 上，尽量少来回搬。", "sm", "start");
+  })();
+});
+</script>
+</body>
+</html>

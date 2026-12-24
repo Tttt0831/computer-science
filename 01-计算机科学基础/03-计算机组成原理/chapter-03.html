@@ -1,0 +1,461 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 3 章 指令集与处理器 · 计算机组成原理 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="03" data-chapter="3">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">计算机组成原理 · 第 3 章</p>
+  <h1>指令集与处理器</h1>
+  <p class="lead">上一章造好了零件：ALU、寄存器、多路选择器。这一章把它们组装成一台能执行程序的处理器。我们先看软件和硬件之间的约定——指令集，看 C 代码怎样变成一条条指令；再看硬件怎样按照指令，指挥数据在零件之间流动。</p>
+  <p class="question"><b>核心问题</b>CPU 怎样一条一条地执行程序？</p>
+  <div class="chips"><span class="chip">约 110 分钟</span><span class="chip">7 节</span><span class="chip">交互：指令周期 · 指令编码 · C 与汇编对照 · 调用栈 · 数据通路 · 微型 CPU</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>存储程序：指令也是数据</h2>
+<div class="key">程序是一串存放在内存中的<b>指令</b>，每条指令也是一串比特。CPU 用一个特殊的寄存器——<b>程序计数器（PC）</b>——记住下一条指令的地址，然后不停地重复<b>取指 → 译码 → 执行</b>的循环。这个循环从开机一直转到关机。</div>
+<div class="viz" id="viz-cycle">
+  <p class="viz-title">指令周期：执行一条 lw x6, 8(x2)</p>
+  <p class="viz-hint">经典的 5 个阶段。不是每条指令都需要全部阶段，但这个划分会在第 4 章的流水线中再次出现。</p>
+</div>
+<p>正因为指令就是数据，才有了今天的软件世界：编译器是“生成指令的程序”，操作系统的加载器把可执行文件中的指令复制进内存，JIT 编译器（如 JavaScript 引擎）在运行时现场生成指令。它也带来了安全问题：如果攻击者能让 CPU 把他写入的数据当作指令执行，就能控制程序——所以现代操作系统把内存页标记为“可写”或“可执行”，但不同时两者（「操作系统」第 4 章）。</p>
+</section>
+
+<section class="sec">
+<h2>指令集：软件与硬件的约定</h2>
+<div class="key"><b>指令集架构（ISA）</b>规定了 CPU 能执行哪些指令、每条指令的编码格式、有哪些寄存器、怎样访问内存。它是软件与硬件之间的<b>接口</b>：同一个 ISA 的程序可以在不同厂商、不同代的 CPU 上运行，而硬件可以在 ISA 之下自由地改进实现。</div>
+<p>本章使用 <b>RISC-V</b>：一个开放、简洁、在教学和工业界都越来越常见的 ISA。它有 32 个通用寄存器 x0–x31（x0 永远是 0），每条指令固定 32 位。按照用途，指令分成几种<b>格式</b>：</p>
+<div class="viz" id="viz-enc">
+  <p class="viz-title">RISC-V 指令编码</p>
+  <p class="viz-hint">选择一条指令，查看它的 32 位怎样划分成各个字段。同色的字段在不同格式中位置相同，这让译码电路非常简单。</p>
+</div>
+<table>
+  <thead><tr><th></th><th>RISC（RISC-V、ARM）</th><th>CISC（x86）</th></tr></thead>
+  <tbody>
+    <tr><td>指令长度</td><td>固定（32 位）</td><td>可变（1–15 字节）</td></tr>
+    <tr><td>访问内存</td><td>只有 load / store 能访问内存，运算只在寄存器之间</td><td>很多运算指令可以直接以内存为操作数</td></tr>
+    <tr><td>指令数量</td><td>少而规整</td><td>多，包含很多复杂指令</td></tr>
+    <tr><td>现状</td><td>手机、嵌入式、Apple M 系列</td><td>PC 和服务器。现代 x86 内部会先把复杂指令拆成类 RISC 的微操作再执行</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2>从 C 到汇编</h2>
+<div class="key"><b>汇编语言</b>是机器指令的文字形式，一行对应一条指令。编译器把 C 中的变量分配到寄存器，把循环和 if 翻译成比较与<b>条件跳转</b>，把数组访问翻译成“基地址 + 下标 × 元素大小”的地址计算和 load 指令。</div>
+<div class="viz" id="viz-c2asm">
+  <p class="viz-title">一个求和函数的翻译</p>
+  <p class="viz-hint">单步查看每一行 C 代码对应哪几条汇编指令。参数 a 在寄存器 a0，n 在 a1。</p>
+</div>
+<p>几点观察：</p>
+<ul>
+  <li>高级语言的 for 循环在汇编中只剩下<b>比较 + 跳转</b>。if、while、break、continue 也都是如此——CPU 只认识“顺序执行”和“跳到某个地址”。</li>
+  <li><code>a[i]</code> 变成了 <code>a + i × 4</code>：数组下标就是地址偏移，这就是 C 数组从 0 开始编号、越界访问不会报错的原因（「程序设计」第 4 章）。</li>
+  <li>变量 s、i 被放在寄存器 t0、t1 中，完全不需要访问内存。寄存器分配是编译器优化中最重要的一项。</li>
+</ul>
+<pre data-lang="sh">
+gcc -O1 -S sum.c -o sum.s         # 生成汇编文件（本机通常是 x86-64）
+riscv64-unknown-elf-gcc -O1 -S sum.c   # 生成 RISC-V 汇编（需交叉编译器）
+</pre>
+<div class="tip">不想装工具链，可以在 Compiler Explorer（godbolt.org）网页上实时查看任意编译器、任意优化级别生成的汇编。把 -O0 换成 -O2，看看编译器做了哪些改动。</div>
+</section>
+
+<section class="sec">
+<h2>函数调用与栈</h2>
+<div class="key">函数调用靠一组<b>调用约定</b>实现：参数放在 a0–a7，返回值放在 a0；<code>call</code> 指令把返回地址存入 <b>ra</b> 寄存器再跳转，<code>ret</code> 跳回 ra。函数需要的局部存储、需要保存的寄存器，都放在<b>栈</b>上——sp 寄存器指向栈顶，栈向低地址增长。</div>
+<div class="viz" id="viz-call">
+  <p class="viz-title">f(3) 调用 g(4) 时的寄存器与栈</p>
+  <p class="viz-hint">单步执行 f 的汇编，观察 sp 怎样移动、ra 和 s0 怎样被保存与恢复。</p>
+</div>
+<p>为什么 f 要把 ra 存到栈上？因为 f 自己调用 g 时，<code>call</code> 会覆盖 ra；如果不先保存，f 就找不到回 main 的路了。g 是<b>叶子函数</b>（不再调用别的函数），不需要栈帧。这正是「程序设计」第 2 章调用栈的硬件实现：每个栈帧就是 sp 向下移动开辟的一段内存。</p>
+<div class="warn">缓冲区溢出攻击正是利用了这个机制：栈上的局部数组写越界，会覆盖保存在其后的返回地址；函数 ret 时就跳到了攻击者指定的地方。栈保护（canary）、地址随机化（ASLR）、不可执行栈都是针对它的防御。</div>
+</section>
+
+<section class="sec">
+<h2>数据通路：执行一条指令要经过哪些部件</h2>
+<div class="key"><b>数据通路</b>是数据在 CPU 中流动的路径：PC 给出地址 → 指令存储器取出指令 → 寄存器堆读出操作数 → ALU 计算 → 数据存储器读写 → 结果写回寄存器堆。不同指令使用其中不同的部分，由多路选择器决定数据走哪条路。</div>
+<div class="viz" id="viz-dp">
+  <p class="viz-title">单周期数据通路</p>
+  <p class="viz-hint">选择指令类型，高亮显示它实际用到的部件和连线。下方是控制单元为这条指令产生的控制信号。</p>
+</div>
+<ul>
+  <li><b>add</b>：两个寄存器 → ALU → 写回寄存器。不碰数据存储器。</li>
+  <li><b>lw</b>：寄存器 + 立即数 → ALU 算出地址 → 读数据存储器 → 写回寄存器。路径最长，决定了单周期 CPU 的时钟周期。</li>
+  <li><b>sw</b>：同样算出地址，但把寄存器的值写入存储器，不写回寄存器。</li>
+  <li><b>beq</b>：ALU 做减法比较两个寄存器；若相等（Zero = 1），下一个 PC 选择“PC + 偏移”而不是“PC + 4”。</li>
+</ul>
+<p>在<b>单周期</b>设计中，每条指令都在一个时钟周期内走完全程，周期必须容纳最慢的 lw。这很浪费：add 本可以更快完成。第 4 章的流水线将解决这个问题。</p>
+</section>
+
+<section class="sec">
+<h2>控制单元</h2>
+<div class="key"><b>控制单元</b>读取指令的操作码字段，产生一组<b>控制信号</b>：是否写寄存器、ALU 的第二个操作数来自寄存器还是立即数、是否读写存储器、写回的是 ALU 结果还是内存数据、是否是分支……它本身就是一个组合电路：输入是操作码，输出是这张真值表。</div>
+<table>
+  <thead><tr><th>信号</th><th>作用</th><th>add</th><th>lw</th><th>sw</th><th>beq</th></tr></thead>
+  <tbody>
+    <tr><td>RegWrite</td><td>写回寄存器堆</td><td>1</td><td>1</td><td>0</td><td>0</td></tr>
+    <tr><td>ALUSrc</td><td>ALU 第二操作数：0 = 寄存器，1 = 立即数</td><td>0</td><td>1</td><td>1</td><td>0</td></tr>
+    <tr><td>MemRead</td><td>读数据存储器</td><td>0</td><td>1</td><td>0</td><td>0</td></tr>
+    <tr><td>MemWrite</td><td>写数据存储器</td><td>0</td><td>0</td><td>1</td><td>0</td></tr>
+    <tr><td>MemToReg</td><td>写回数据：0 = ALU 结果，1 = 内存数据</td><td>0</td><td>1</td><td>–</td><td>–</td></tr>
+    <tr><td>Branch</td><td>是否为分支指令</td><td>0</td><td>0</td><td>0</td><td>1</td></tr>
+    <tr><td>ALUOp</td><td>ALU 做什么</td><td>由 funct 决定</td><td>加</td><td>加</td><td>减</td></tr>
+  </tbody>
+</table>
+<p>“–”表示无关（don't care）：这条指令不写回寄存器，MUX 选哪个都无所谓。直接用门电路实现这张表叫<b>硬连线控制</b>，速度快，RISC 处理器普遍采用。复杂的 CISC 指令则常用<b>微程序控制</b>：把每条机器指令拆成一串存储在控制存储器里的微指令，用一个小“CPU 中的 CPU”来执行，灵活但更慢。</p>
+</section>
+
+<section class="sec">
+<h2>完整走一遍：微型 CPU 模拟器</h2>
+<div class="key">把前面的一切放在一起：一个只有 4 个寄存器、几种指令的微型 CPU，程序和数据放在同一块内存中。单步观察每条指令的取指、译码、执行，以及 PC、寄存器和内存怎样变化。</div>
+<div class="viz" id="viz-cpu">
+  <p class="viz-title">微型 CPU：计算 1 + 2 + … + n</p>
+  <p class="viz-hint">内存地址 0–7 是指令，16–17 是数据（n 和结果）。每条指令 16 位：4 位操作码、4 位寄存器号、8 位地址或立即数。可以修改 n 后重新运行。</p>
+</div>
+<p>这个模拟器只有几十行 JavaScript：一个 while 循环，每次读 <code>mem[pc]</code>、按操作码分情况更新寄存器和 PC。你在 Python 里也能写出一模一样的东西（见配套代码 <code>tiny_cpu.py</code>）。真实的 CPU 在本质上做的是同一件事，区别在于：它用电路而不是软件实现这个循环，并且用第 4–6 章的各种技巧让它每秒转上数十亿圈。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>存储程序</b>指令是内存中的数据；PC 指向下一条指令；取指 → 译码 → 执行。</div>
+  <div><b>ISA</b>软硬件接口：指令、编码、寄存器、寻址。RISC 规整，CISC 复杂。</div>
+  <div><b>汇编</b>控制流变成比较 + 跳转；数组访问变成地址计算 + load。</div>
+  <div><b>调用约定</b>参数 a0–a7、返回 a0；call 存 ra；栈帧保存 ra 和寄存器。</div>
+  <div><b>数据通路</b>PC → 指令存储器 → 寄存器堆 → ALU → 数据存储器 → 写回。</div>
+  <div><b>控制单元</b>按操作码产生控制信号，驱动各个 MUX 和读写使能。</div>
+  <div><b>单周期</b>每条指令一个周期，周期由最慢指令决定——引出流水线。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>RISC-V 寄存器有 32 个，所以寄存器字段是 5 位。如果把寄存器增加到 64 个，R 型指令的编码会受到什么影响？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>每个寄存器字段要 6 位，R 型指令有三个寄存器字段，多出 3 位，必须从 funct7 / funct3 / opcode 中挤出来，或者把指令变长。寄存器更多能减少访存，但会让指令更长、寄存器堆更大更慢、上下文切换要保存的状态更多——这就是 ISA 设计中的权衡。</div></details></li>
+  <li><p>把下面的 C 代码翻译成 RISC-V 汇编（a 在 a0，b 在 a1，结果放 a0）：<code>if (a &lt; b) a = b;</code><span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="asm">
+    bge  a0, a1, skip    # 条件取反：a &gt;= b 时跳过赋值
+    mv   a0, a1
+skip:
+</pre>编译器翻译 if 时，通常把条件取反后“跳过”then 分支。</div></details></li>
+  <li><p>在单周期数据通路中，假设各部件延迟为：指令存储器 200 ps、寄存器读 100 ps、ALU 150 ps、数据存储器 200 ps、寄存器写 50 ps。add 和 lw 各需要多长时间？时钟周期至少多长？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>add：200 + 100 + 150 + 50 = 500 ps。lw：200 + 100 + 150 + 200 + 50 = 700 ps。时钟周期必须容纳最慢的 lw，至少 700 ps。即使 add 只需 500 ps，也要等满 700 ps——单周期设计浪费了约 30% 的时间。</div></details></li>
+  <li><p>修改微型 CPU 的程序，使它计算 n 的阶乘（假设有 MUL 指令）。需要改哪几条指令？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>把 0 号指令改为 <code>LOADI R0, 1</code>（累乘的初值是 1 而不是 0），把 3 号指令 <code>ADD R0, R0, R1</code> 改为 <code>MUL R0, R0, R1</code>。其余循环控制不变。</div></details></li>
+  <li><p>递归函数 <code>fact(n)</code> 每次调用都要在栈上保存 ra 和 n。fact(10000) 需要多少栈空间（每帧 16 字节）？默认栈大小为 8 MB 时会怎样？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>10000 × 16 = 160 KB，远小于 8 MB，没问题。但若每帧更大（比如函数里有 1 KB 的局部数组），10000 层就是 10 MB，超出栈空间，访问到栈底以下未映射的保护页，触发段错误（Stack Overflow）。这就是递归深度受限的硬件根源，也是 Python 设置递归深度上限的原因之一。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/tiny_cpu.py">tiny_cpu.py</a> <span class="muted">— 用 Python 实现的微型 CPU：取指、译码、执行</span></li>
+  <li><a href="lab.html">试验台：从 0 到 1 造一台计算机</a> <span class="muted">— 本课动手项目：给计算器加上 PC、IR 和控制器，再一步步加寄存器、跳转、栈与设备</span></li>
+  <li><a href="https://www.bilibili.com/video/BV1wi4y157D3/" target="_blank" rel="noopener">Ele 实验室视频</a> <span class="muted">— 第 6–11 话：指令集、汇编、RAM 寻址、程序计数器、跳转</span></li>
+  <li><b>延伸</b> <span class="muted">— 《计算机组成与设计：硬件/软件接口》（Patterson &amp; Hennessy，RISC-V 版）第 2、4 章；《深入理解计算机系统》第 3 章（x86-64 汇编）；RISC-V 官方规范第 2 章。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 210,
+    groups: [{ x: 8, y: 10, w: 400, h: 190, label: "软件看到的：ISA" }, { x: 420, y: 10, w: 432, h: 190, label: "硬件怎样实现" }],
+    nodes: [
+      { s: 1, x: 85, y: 105, t: "存储程序", w: 120 },
+      { s: 2, x: 225, y: 60, t: "指令集", w: 110 },
+      { s: 3, x: 225, y: 150, t: "C → 汇编", w: 110 },
+      { s: 4, x: 350, y: 150, t: "调用与栈", w: 90 },
+      { s: 5, x: 520, y: 70, t: "数据通路", w: 120 },
+      { s: 6, x: 520, y: 150, t: "控制单元", w: 120 },
+      { s: 7, x: 740, y: 110, t: "微型 CPU", w: 140, cls: "accent" }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 2, b: 5, label: "实现" }, { a: 5, b: 6, line: true }, { a: 5, b: 7 }, { a: 6, b: 7 }]
+  });
+
+  /* 3.1 指令周期 */
+  (function () {
+    const host = V.$("#viz-cycle");
+    const D = V.diagram(host, { w: 780, h: 170,
+      nodes: [
+        { id: "IF", x: 80, y: 70, w: 120, h: 56, label: "取指 IF", sub: "按 PC 读指令" },
+        { id: "ID", x: 235, y: 70, w: 120, h: 56, label: "译码 ID", sub: "读寄存器" },
+        { id: "EX", x: 390, y: 70, w: 120, h: 56, label: "执行 EX", sub: "ALU 计算" },
+        { id: "MEM", x: 545, y: 70, w: 120, h: 56, label: "访存 MEM", sub: "读写数据" },
+        { id: "WB", x: 700, y: 70, w: 120, h: 56, label: "写回 WB", sub: "写寄存器" }
+      ],
+      edges: [{ a: "IF", b: "ID" }, { a: "ID", b: "EX" }, { a: "EX", b: "MEM" }, { a: "MEM", b: "WB" }, { a: "WB", b: "IF", curve: -60, label: "下一条指令", ly: 52 }]
+    });
+    const steps = [
+      ["IF", "取指：以 PC = 0x1000 为地址，从内存读出 32 位指令 0x00812303，同时 PC ← PC + 4。"],
+      ["ID", "译码：识别出这是 lw；从寄存器堆读出 x2 的值（假设 0x8000），并取出立即数 8。"],
+      ["EX", "执行：ALU 计算地址 x2 + 8 = 0x8008。"],
+      ["MEM", "访存：从数据内存地址 0x8008 读出 4 字节。"],
+      ["WB", "写回：把读出的值写入寄存器 x6。这条指令完成，回到取指，PC 已经指向下一条。"]
+    ].map(([k, text]) => ({ k, text }));
+    V.stepper(host, { steps, auto: 1300, render(s) { ["IF", "ID", "EX", "MEM", "WB"].forEach(k => D.set(k, k === s.k ? "hl" : null)); } });
+  })();
+
+  /* 3.2 指令编码 */
+  (function () {
+    const host = V.$("#viz-enc");
+    const row = V.controls(host);
+    const svg = V.svg(host, 780, 170);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const bin = (v, w) => ((v >>> 0) & ((1 << w) - 1 >>> 0 || 0xFFFFFFFF)).toString(2).padStart(w, "0").slice(-w);
+    const R = (f7, rs2, rs1, f3, rd, op) => [["funct7", f7, "fill"], ["rs2", bin(rs2, 5), "violet"], ["rs1", bin(rs1, 5), "info"], ["funct3", f3, "fill"], ["rd", bin(rd, 5), "ok"], ["opcode", op, "accent"]];
+    const I = (imm, rs1, f3, rd, op) => [["imm[11:0]", bin(imm, 12), "hl"], ["rs1", bin(rs1, 5), "info"], ["funct3", f3, "fill"], ["rd", bin(rd, 5), "ok"], ["opcode", op, "accent"]];
+    const S = (imm, rs2, rs1, f3, op) => { const b = bin(imm, 12); return [["imm[11:5]", b.slice(0, 7), "hl"], ["rs2", bin(rs2, 5), "violet"], ["rs1", bin(rs1, 5), "info"], ["funct3", f3, "fill"], ["imm[4:0]", b.slice(7), "hl"], ["opcode", op, "accent"]]; };
+    const B = (imm, rs2, rs1, f3, op) => { const b = bin(imm, 13); return [["imm[12|10:5]", b[0] + b.slice(2, 8), "hl"], ["rs2", bin(rs2, 5), "violet"], ["rs1", bin(rs1, 5), "info"], ["funct3", f3, "fill"], ["imm[4:1|11]", b.slice(8, 12) + b[1], "hl"], ["opcode", op, "accent"]]; };
+    const ins = {
+      add: { asm: "add x10, x11, x12", fmt: "R 型", f: R("0000000", 12, 11, "000", 10, "0110011"), desc: "x10 = x11 + x12。三个寄存器字段，funct7 和 funct3 一起区分 add / sub / and / or 等。" },
+      sub: { asm: "sub x10, x11, x12", fmt: "R 型", f: R("0100000", 12, 11, "000", 10, "0110011"), desc: "与 add 只差 funct7 的一位：硬件用这一位控制加法器的“减法”输入（第 2 章）。" },
+      addi: { asm: "addi x5, x0, 42", fmt: "I 型", f: I(42, 0, "000", 5, "0010011"), desc: "x5 = x0 + 42 = 42。12 位立即数直接编码在指令里，范围 −2048 ~ 2047。" },
+      lw: { asm: "lw x6, 8(x2)", fmt: "I 型", f: I(8, 2, "010", 6, "0000011"), desc: "x6 = 内存[x2 + 8]（读 4 字节）。和 addi 同一格式，只是 opcode 不同。" },
+      sw: { asm: "sw x6, 12(x2)", fmt: "S 型", f: S(12, 6, 2, "010", "0100011"), desc: "内存[x2 + 12] = x6。没有 rd，立即数被拆成两段，好让 rs1、rs2 留在与 R 型相同的位置。" },
+      beq: { asm: "beq x5, x6, -8", fmt: "B 型", f: B(-8, 6, 5, "000", "1100011"), desc: "若 x5 == x6，PC = PC − 8（向回跳两条指令，常见于循环）。偏移以 2 字节为单位，位的排列看似古怪，是为了让硬件少用几个 MUX。" }
+    };
+    let cur = "add";
+    V.seg(row, Object.keys(ins).map(k => [k, k]), cur, v => { cur = v; draw(); });
+    function draw() {
+      V.clear(svg);
+      const I0 = ins[cur]; let x = 20, bits = "";
+      const bw = 22.5;
+      V.text(svg, 20, 16, I0.asm + "　（" + I0.fmt + "）", "b mono", "start");
+      I0.f.forEach(([name, b, cls]) => {
+        const w = b.length * bw;
+        V.text(svg, x + w / 2, 44, name, "xs b mute");
+        [...b].forEach((c, k) => { V.rect(svg, x + k * bw, 56, bw - 1, 32, cls, 2); V.text(svg, x + k * bw + bw / 2, 72, c, "sm mono b"); });
+        V.text(svg, x + w / 2, 104, name.startsWith("r") ? "x" + parseInt(b, 2) : name.startsWith("imm") ? "" : "", "xs mono acc b");
+        x += w + 2; bits += b;
+      });
+      V.text(svg, 20, 132, "31", "xs mono mute", "start"); V.text(svg, x - 4, 132, "0", "xs mono mute", "end");
+      V.text(svg, 390, 154, "机器码 0x" + parseInt(bits, 2).toString(16).toUpperCase().padStart(8, "0"), "b mono acc");
+      out.innerHTML = I0.desc;
+    }
+    draw();
+  })();
+
+  /* 3.3 C 与汇编 */
+  (function () {
+    const host = V.$("#viz-c2asm");
+    const [L, Rr] = V.grid2(host, null, null, "0.8fr 1.2fr");
+    const cv = V.codeView(L, `int sum(int *a, int n) {
+    int s = 0;
+    for (int i = 0;
+         i < n;
+         i++)
+        s += a[i];
+    return s;
+}`, "c");
+    const av = V.codeView(Rr, `sum:
+    li   t0, 0          # s = 0
+    li   t1, 0          # i = 0
+loop:
+    bge  t1, a1, done   # i >= n 则跳出
+    slli t2, t1, 2      # t2 = i * 4
+    add  t2, a0, t2     # t2 = &a[i]
+    lw   t3, 0(t2)      # t3 = a[i]
+    add  t0, t0, t3     # s += a[i]
+    addi t1, t1, 1      # i++
+    j    loop           # 回到条件判断
+done:
+    mv   a0, t0         # 返回值放 a0
+    ret`, "asm");
+    const steps = [
+      { c: 2, a: [2], text: "局部变量 s 分配到寄存器 t0，初始化为 0。" },
+      { c: 3, a: [3], text: "循环变量 i 分配到 t1。" },
+      { c: 4, a: [4, 5], text: "条件 i &lt; n 被翻译成<b>相反</b>的条件跳转：i ≥ n 就跳出循环到 done。" },
+      { c: 6, a: [6, 7, 8, 9], text: "a[i] 需要计算地址：i 左移 2 位（×4，int 占 4 字节），加上数组首地址，再 lw 读出。然后累加。" },
+      { c: 5, a: [10, 11], text: "i++，然后<b>无条件跳转</b>回循环开头的条件判断。" },
+      { c: 7, a: [12, 13, 14], text: "按调用约定，返回值放在 a0，ret 跳回调用者（ra 中的地址）。" }
+    ];
+    V.stepper(host, { steps, auto: 1500, render(s) { cv.hl(s.c); av.hl(s.a); } });
+  })();
+
+  /* 3.4 调用栈 */
+  (function () {
+    const host = V.$("#viz-call");
+    const [L, Rr] = V.grid2(host, null, null, "1fr 1fr");
+    const cv = V.codeView(L, `f:  addi sp, sp, -16
+    sw   ra, 12(sp)
+    sw   s0, 8(sp)
+    mv   s0, a0
+    addi a0, a0, 1
+    call g
+    add  a0, a0, s0
+    lw   s0, 8(sp)
+    lw   ra, 12(sp)
+    addi sp, sp, 16
+    ret
+
+g:  slli a0, a0, 1
+    ret`, "asm");
+    const svg = V.svg(Rr, 340, 330);
+    const S0 = { sp: 0x7f00, ra: "main+8", s0: "(main 的值)", a0: 3, mem: {} };
+    const st = [Object.assign({ line: 0, text: "main 执行了 call f，参数 a0 = 3，ra = 返回 main 的地址。sp = 0x7f00。" }, JSON.parse(JSON.stringify(S0)))];
+    const ops = [
+      [1, s => { s.sp -= 16; }, "sp 下移 16 字节，开辟 f 的栈帧。"],
+      [2, s => { s.mem[s.sp + 12] = "ra: " + s.ra; }, "把 ra 存到栈上：f 马上要调用 g，call 会覆盖 ra。"],
+      [3, s => { s.mem[s.sp + 8] = "s0: " + s.s0; }, "s0 是“被调用者保存”寄存器：f 要用它，就得先把调用者的值存起来。"],
+      [4, s => { s.s0 = s.a0; }, "s0 = x = 3：x 在调用 g 之后还要用，放在 s0 中（a0 会被 g 覆盖）。"],
+      [5, s => { s.a0 += 1; }, "准备参数：a0 = x + 1 = 4。"],
+      [6, s => { s.ra = "f+28"; }, "call g：ra = f 中下一条指令的地址，跳到 g。"],
+      [12, s => { s.a0 *= 2; }, "g：a0 = 4 × 2 = 8。g 是叶子函数，不需要栈帧。"],
+      [13, s => { }, "ret：跳回 ra，即 f 中 call 的下一条。"],
+      [7, s => { s.a0 += s.s0; }, "a0 = g 的结果 + x = 8 + 3 = 11。"],
+      [8, s => { s.s0 = "(main 的值)"; }, "从栈上恢复 s0。"],
+      [9, s => { s.ra = "main+8"; }, "从栈上恢复 ra——现在 ra 又指向 main 了。"],
+      [10, s => { s.sp += 16; s.mem = {}; }, "sp 上移，释放栈帧（数据其实还在，只是不再属于任何人）。"],
+      [11, s => { }, "ret：跳回 main，返回值 a0 = 11。"]
+    ];
+    let cur = JSON.parse(JSON.stringify(S0));
+    ops.forEach(([line, fn, text]) => { fn(cur); st.push(Object.assign(JSON.parse(JSON.stringify(cur)), { line, text })); });
+    V.stepper(host, { steps: st, auto: 1300, render(s) {
+      cv.hl(s.line);
+      V.clear(svg);
+      V.text(svg, 90, 14, "栈（高地址在上）", "xs b mute");
+      for (let k = 0; k < 6; k++) {
+        const addr = 0x7f00 + 8 - k * 4 - 4, y = 26 + k * 34;
+        const inFrame = addr >= s.sp && addr < 0x7f00;
+        V.rect(svg, 60, y, 150, 30, inFrame ? "info" : addr >= 0x7f00 ? "fill" : "ghost", 3);
+        V.text(svg, 54, y + 15, "0x" + addr.toString(16), "xs mono mute", "end");
+        if (s.mem[addr]) V.text(svg, 135, y + 15, s.mem[addr], "xs mono b");
+        else if (addr >= 0x7f00) V.text(svg, 135, y + 15, "main 的栈帧", "xs mute");
+        if (addr === s.sp) { V.arrow(svg, 250, y + 15, 214, y + 15, { cls: "hl" }); V.text(svg, 256, y + 15, "sp", "sm b hl", "start"); }
+      }
+      V.text(svg, 10, 240, "寄存器", "xs b mute", "start");
+      [["sp", "0x" + s.sp.toString(16)], ["ra", s.ra], ["s0", s.s0], ["a0", s.a0]].forEach(([n, v], i) => { V.box(svg, 10 + (i % 2) * 165, 250 + Math.floor(i / 2) * 38, 40, 30, { label: n, cls: "fill", labelCls: "mono b sm" }); V.box(svg, 52 + (i % 2) * 165, 250 + Math.floor(i / 2) * 38, 112, 30, { label: v, labelCls: "mono sm" }); });
+    } });
+  })();
+
+  /* 3.5 数据通路 */
+  (function () {
+    const host = V.$("#viz-dp");
+    const row = V.controls(host);
+    const svg = V.svg(host, 800, 360);
+    const sig = V.h("div", { class: "viz-out" }); host.appendChild(sig);
+    let ins = "lw";
+    V.seg(row, [["add", "add（R 型）"], ["lw", "lw"], ["sw", "sw"], ["beq", "beq"]], ins, v => { ins = v; draw(); });
+    const W = {
+      pc_imem: [[74, 190], [110, 190]], pc_add: [[74, 175], [95, 175], [95, 60], [120, 60]], add_mux: [[180, 60], [560, 60], [560, 45], [600, 45]],
+      mux_pc: [[622, 60], [650, 60], [650, 15], [12, 15], [12, 190], [30, 190]],
+      imem_rf: [[210, 190], [240, 190], [240, 150], [280, 150]], imem_rf2: [[240, 175], [280, 175]], imem_rd: [[240, 190], [240, 200], [280, 200]],
+      imem_imm: [[240, 200], [240, 297], [290, 297]],
+      rf1_alu: [[390, 160], [480, 160]], rf2_mux: [[390, 215], [430, 215]], imm_mux: [[380, 297], [410, 297], [410, 245], [430, 245]],
+      mux_alu: [[452, 230], [480, 230]], alu_dmem: [[540, 195], [590, 195]], alu_wb: [[560, 195], [560, 280], [710, 280], [710, 232], [725, 232]],
+      rf2_dmem: [[420, 215], [420, 325], [575, 325], [575, 240], [590, 240]], dmem_wb: [[690, 200], [725, 200]],
+      wb_rf: [[747, 215], [775, 215], [775, 345], [260, 345], [260, 235], [280, 235]],
+      pc_badd: [[95, 98], [480, 98]], imm_badd: [[410, 245], [410, 114], [480, 114]], badd_mux: [[540, 106], [575, 106], [575, 75], [600, 75]],
+      zero: [[540, 150], [611, 150], [611, 90]]
+    };
+    const act = {
+      add: ["pc_imem", "pc_add", "add_mux", "mux_pc", "imem_rf", "imem_rf2", "imem_rd", "rf1_alu", "rf2_mux", "mux_alu", "alu_wb", "wb_rf"],
+      lw: ["pc_imem", "pc_add", "add_mux", "mux_pc", "imem_rf", "imem_rd", "imem_imm", "rf1_alu", "imm_mux", "mux_alu", "alu_dmem", "dmem_wb", "wb_rf"],
+      sw: ["pc_imem", "pc_add", "add_mux", "mux_pc", "imem_rf", "imem_rf2", "imem_imm", "rf1_alu", "imm_mux", "mux_alu", "alu_dmem", "rf2_dmem"],
+      beq: ["pc_imem", "pc_add", "add_mux", "mux_pc", "imem_rf", "imem_rf2", "imem_imm", "rf1_alu", "rf2_mux", "mux_alu", "zero", "pc_badd", "imm_badd", "badd_mux"]
+    };
+    const used = { add: ["pc", "imem", "rf", "alu", "add4", "wbmux", "srcmux", "pcmux"], lw: ["pc", "imem", "rf", "imm", "alu", "dmem", "add4", "wbmux", "srcmux", "pcmux"], sw: ["pc", "imem", "rf", "imm", "alu", "dmem", "add4", "srcmux", "pcmux"], beq: ["pc", "imem", "rf", "imm", "alu", "add4", "badd", "srcmux", "pcmux"] };
+    const ctrl = { add: [1, 0, 0, 0, 0, 0], lw: [1, 1, 1, 0, 1, 0], sw: [0, 1, 0, 1, "–", 0], beq: [0, 0, 0, 0, "–", 1] };
+    function draw() {
+      V.clear(svg);
+      const on = new Set(act[ins]), u = new Set(used[ins]);
+      Object.entries(W).forEach(([k, pts]) => { const p = V.path(svg, pts.map((q, i) => (i ? "L" : "M") + q[0] + "," + q[1]).join(" "), on.has(k) ? "hl" : "dim"); p.style.fill = "none"; p.style.strokeWidth = on.has(k) ? 3 : 1.5; });
+      const blk = (id, x, y, w, h, label, sub) => V.box(svg, x, y, w, h, { label, sub, cls: u.has(id) ? "accent" : "ghost", labelCls: "b sm" });
+      blk("pc", 30, 160, 44, 60, "PC");
+      blk("add4", 120, 40, 60, 40, "+4");
+      blk("imem", 110, 140, 100, 100, "指令", "存储器");
+      blk("rf", 280, 130, 110, 120, "寄存器堆");
+      blk("imm", 290, 280, 90, 34, "立即数");
+      blk("alu", 480, 140, 60, 110, "ALU");
+      blk("dmem", 590, 160, 100, 100, "数据", "存储器");
+      blk("badd", 480, 88, 60, 36, "+偏移");
+      const mux = (id, x, y, sel) => { V.s("path", { d: `M${x},${y} L${x + 22},${y + 10} L${x + 22},${y + 50} L${x},${y + 60} Z`, cls: "v-box " + (u.has(id) ? "accent" : "ghost") }, svg); if (sel != null) V.text(svg, x + 11, y + 70, sel, "xs mono b acc"); };
+      mux("srcmux", 430, 200, ctrl[ins][1]); mux("wbmux", 725, 185, ctrl[ins][4]); mux("pcmux", 600, 30, null);
+      V.text(svg, 628, 104, ins === "beq" ? "相等则选分支" : "选 PC+4", "xs acc b", "start");
+      [["rs1", 150], ["rs2", 175], ["rd", 200], ["写数据", 235]].forEach(([t, y]) => V.text(svg, 284, y, t, "xs mute", "start"));
+      V.text(svg, 470, 162, "A", "xs mute", "end"); V.text(svg, 470, 232, "B", "xs mute", "end");
+      V.text(svg, 560, 144, "Zero", "xs mute", "start");
+      const names = ["RegWrite", "ALUSrc", "MemRead", "MemWrite", "MemToReg", "Branch"];
+      sig.innerHTML = "控制信号：" + names.map((n, i) => `<code>${n}=${ctrl[ins][i]}</code>`).join(" ") + "<br>" + { add: "R 型：不用立即数、不访问数据存储器，ALU 结果直接写回。", lw: "lw 用到了全部五个部件，是最长的路径。", sw: "sw 不写回寄存器：寄存器堆的第二个输出直接送到数据存储器的写端口。", beq: "beq：ALU 做减法，Zero 信号与 Branch 共同决定 PC 选择哪一路。" }[ins];
+    }
+    draw();
+  })();
+
+  /* 3.7 微型 CPU */
+  (function () {
+    const host = V.$("#viz-cpu");
+    const row = V.controls(host);
+    let N = 5;
+    const prog = [["LOADI", 0, 0], ["LOAD", 1, 16], ["LOADI", 2, 1], ["ADD", 0, 0, 1], ["SUB", 1, 1, 2], ["JNZ", 1, 3], ["STORE", 0, 17], ["HALT"]];
+    const txt = i => { const [op, a, b, c] = i; return op === "LOADI" ? `LOADI R${a}, ${b}` : op === "LOAD" ? `LOAD R${a}, [${b}]` : op === "STORE" ? `STORE R${a}, [${b}]` : op === "ADD" || op === "SUB" ? `${op} R${a}, R${b}, R${c}` : op === "JNZ" ? `JNZ R${a}, ${b}` : op; };
+    const OPC = { LOADI: 1, LOAD: 2, STORE: 3, ADD: 4, SUB: 5, JNZ: 6, HALT: 15 };
+    const code = i => (OPC[i[0]] << 12) | ((i[1] || 0) << 8) | (i.length === 4 ? (i[2] << 4) | i[3] : (i[2] || 0) & 255); // 4 位操作码 | 4 位寄存器 | 8 位地址/立即数（或两个寄存器）
+    const svg = V.svg(host, 780, 392);
+    let st;
+    V.slider(row, "n = ", 1, 9, N, 1, v => { N = v; st.setSteps(run()); });
+    function run() {
+      const mem = Array(20).fill(0); prog.forEach((p, i) => mem[i] = p); mem[16] = N; mem[17] = 0;
+      const R = [0, 0, 0, 0]; let pc = 0, ir = null, steps = [], n = 0;
+      const snap = (phase, text, o = {}) => steps.push(Object.assign({ mem: mem.slice(), R: R.slice(), pc, ir, phase, text }, o));
+      snap("开始", `程序已在内存 0–7，数据 n = ${N} 在地址 16。PC = 0。`);
+      while (n++ < 200) {
+        ir = mem[pc]; const at = pc; pc++;
+        snap("取指", `取指：读出 mem[${at}] = ${txt(ir)}，放入指令寄存器 IR；PC ← ${pc}。`, { at });
+        const [op, a, b, c] = ir;
+        snap("译码", `译码：操作码 ${op}` + (op === "HALT" ? "。" : `，操作数 ${[a, b, c].filter(x => x != null).join(", ")}。`), { at });
+        let t = "";
+        if (op === "LOADI") { R[a] = b; t = `R${a} ← ${b}`; }
+        else if (op === "LOAD") { R[a] = mem[b]; t = `R${a} ← mem[${b}] = ${mem[b]}`; }
+        else if (op === "STORE") { mem[b] = R[a]; t = `mem[${b}] ← R${a} = ${R[a]}`; }
+        else if (op === "ADD") { R[a] = R[b] + R[c]; t = `R${a} ← R${b} + R${c} = ${R[a]}`; }
+        else if (op === "SUB") { R[a] = R[b] - R[c]; t = `R${a} ← R${b} − R${c} = ${R[a]}`; }
+        else if (op === "JNZ") { if (R[a] !== 0) { pc = b; t = `R${a} = ${R[a]} ≠ 0，跳转：PC ← ${b}`; } else t = `R${a} = 0，不跳转，顺序执行`; }
+        else { snap("停机", `HALT：停机。mem[17] = <b>${mem[17]}</b> = 1 + 2 + … + ${N}。共执行 ${steps.filter(s => s.phase === "取指").length} 条指令。`, { at }); break; }
+        snap("执行", "执行：" + t + "。", { at, chg: op });
+      }
+      return steps;
+    }
+    st = V.stepper(host, { steps: run(), auto: 500, render(s) {
+      V.clear(svg);
+      V.text(svg, 150, 12, "内存：指令和数据放在一起", "xs b mute");
+      for (let i = 0; i < 18; i++) {
+        if (i >= 8 && i < 16) continue;
+        const y = i < 8 ? 22 + i * 34 : 22 + (i - 8) * 34 + 22;
+        const v = s.mem[i], isIns = Array.isArray(v);
+        V.text(svg, 22, y + 14, i, "xs mono mute", "end");
+        V.rect(svg, 30, y, 240, 30, i === s.at ? "hl" : isIns ? "" : "info", 4);
+        V.text(svg, 40, y + 15, isIns ? txt(v) : String(v), "sm mono b", "start");
+        if (isIns) V.text(svg, 262, y + 15, "0x" + code(v).toString(16).toUpperCase().padStart(4, "0"), "xs mono mute", "end");
+        if (i === s.pc && s.phase !== "停机") V.text(svg, 282, y + 15, "◀ PC", "xs b acc", "start");
+      }
+      V.text(svg, 150, 304, "⋯ 地址 8–15 未使用 ⋯", "xs mute");
+      // CPU
+      V.rect(svg, 360, 20, 400, 360, "region", 12); V.text(svg, 380, 36, "CPU", "sm b mute", "start");
+      V.box(svg, 380, 52, 110, 44, { label: "PC = " + s.pc, cls: s.phase === "取指" ? "hl" : "fill", labelCls: "b mono" });
+      V.box(svg, 510, 52, 230, 44, { label: s.ir ? "IR: " + txt(s.ir) : "IR: —", cls: s.phase === "译码" ? "hl" : "fill", labelCls: "b mono sm" });
+      s.R.forEach((r, i) => V.box(svg, 380 + i * 92, 130, 84, 50, { label: "R" + i, sub: String(r), cls: s.phase === "执行" && s.ir && s.ir[1] === i && s.ir[0] !== "JNZ" && s.ir[0] !== "STORE" ? "hl" : "", labelCls: "b sm", subCls: "sub mono" }));
+      ["取指", "译码", "执行"].forEach((p, i) => V.box(svg, 400 + i * 120, 250, 100, 40, { label: p, cls: s.phase === p ? "accent" : "ghost", labelCls: "b sm" }));
+      V.arrow(svg, 500, 270, 518, 270, { cls: "thin" }); V.arrow(svg, 620, 270, 638, 270, { cls: "thin" });
+      V.arrow(svg, 690, 292, 450, 292, { cls: "thin", curve: -20 });
+      V.text(svg, 560, 350, "R0 = 累加和，R1 = 计数器 i，R2 = 常数 1", "xs mute");
+    } });
+  })();
+});
+</script>
+</body>
+</html>

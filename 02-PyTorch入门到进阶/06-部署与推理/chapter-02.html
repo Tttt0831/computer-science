@@ -1,0 +1,553 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 2 章 量化与模型压缩 · 部署与推理 · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="06" data-chapter="2">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">部署与推理 · 第 2 章</p>
+  <h1>量化与模型压缩</h1>
+  <p class="lead">一个 70 亿参数的模型，用 BF16 存要 14 GB，生成每个词元都要把这 14 GB 从显存里读一遍。让模型变小，放得下的卡更多，跑得也更快。本章从最直接的办法开始：每个数用更少的位来存（量化），先手算 8 个数，再量化阶段 04 小 GPT 的全部权重，看位数、粒度和离群值怎样影响误差；然后是在训练中适应量化误差（QAT）、去掉一部分权重（剪枝）、训练一个小模型来模仿大模型（蒸馏）。每种办法都在真实的模型上测了效果，包括效果不好的情况。</p>
+  <p class="question"><b>核心问题</b>怎样让模型更小、更快，又几乎不掉精度？</p>
+  <div class="chips"><span class="chip">约 100 分钟</span><span class="chip">6 节</span><span class="chip">交互：模型有多大 · 把数放到整数格子上 · 粒度与离群值 · 量化的代价 · PTQ 与 QAT · 剪枝曲线 · 蒸馏的温度</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>为什么要压缩</h2>
+<div class="key">模型的大小决定了三件事：<b>放不放得下</b>（显存或内存的容量）、<b>跑多快</b>（推理时每一步都要把权重从显存读一遍，阶段 05 的屋顶线说过，这种运算受带宽限制）、<b>花多少钱</b>。压缩模型有三类常用的办法：<b>量化</b>让每个数占更少的位，<b>剪枝</b>去掉一部分数，<b>蒸馏</b>训练一个更小的模型来模仿原模型。</div>
+<div class="viz" id="viz-size">
+  <p class="viz-title">一个模型有多大</p>
+  <p class="viz-hint">选一个模型，看它的权重用四种格式存各要多大，虚线是几种显卡的显存。右边是生成每个词元至少要花的时间：把全部权重从显存读一遍，按阶段 05 在本机实测的带宽 151.9 GB/s 计算。</p>
+</div>
+<p>7B 模型用 FP32 存要 28 GB，BF16 要 14 GB，都放不进 24 GB 显存的消费级显卡（BF16 勉强能放下权重，但没有地方放 KV 缓存，第 3 章会讲）；INT4 只要 3.5 GB。速度也一样：生成每个词元都要把权重读一遍，权重小了 4 倍，这一步的时间下限也少了 4 倍。</p>
+<table>
+  <thead><tr><th>办法</th><th>做什么</th><th>要不要再训练</th><th>能变快吗</th></tr></thead>
+  <tbody>
+    <tr><td>量化</td><td>每个权重（和激活值）用 8 位、4 位整数存</td><td>训练后量化不用；量化感知训练要</td><td>能：读的字节少了；整数运算单元也更快</td></tr>
+    <tr><td>剪枝</td><td>把不重要的权重或整个神经元去掉</td><td>通常要，剪完微调一下</td><td>结构化的能；非结构化的要专门的硬件或核函数</td></tr>
+    <tr><td>蒸馏</td><td>训练一个小模型，学大模型的输出</td><td>要，而且是从头训练学生</td><td>能：学生本来就小</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2>量化：用整数表示浮点数</h2>
+<div class="key"><b>量化</b>：用一个缩放系数 s 和一个整数 q 来近似一个浮点数，x ≈ s · q。<b>对称量化</b>取 s = max|x| / q<sub>max</sub>，b 位整数的 q<sub>max</sub> = 2<sup>b−1</sup> − 1（8 位是 127，4 位是 7）；每个数除以 s 再四舍五入，就得到它的整数 q。存的时候只存 q 和 s，用的时候乘回来。误差来自四舍五入：每个数最多偏 s / 2。</div>
+<div class="viz" id="viz-grid">
+  <p class="viz-title">把 8 个权重放到整数格子上</p>
+  <p class="viz-hint">小 GPT 第 0 块 MLP 第一层的前 8 个权重。竖线是 s 的整数倍，每个权重被移到最近的一条线上。拖动位数，看格子的疏密和误差。</p>
+</div>
+<pre data-lang="out" data-title="quant_basics.py 的输出（第 1 部分）">1) 第 0 块 MLP 第一层权重的前 8 个数，量化成 4 位（-7 ~ 7）：
+   缩放系数 s = max|x| / 7 = 0.0924 / 7 = 0.01320
+      x          x / s     q     q × s      误差
+    -0.0924     -7.00    -7   -0.0924    +0.0000
+    -0.0275     -2.08    -2   -0.0264    +0.0011
+     0.0234      1.77     2    0.0264    +0.0030
+     0.0416      3.15     3    0.0396    -0.0020
+     0.0476      3.61     4    0.0528    +0.0052
+    -0.0040     -0.30     0    0.0000    +0.0040
+    -0.0171     -1.29    -1   -0.0132    +0.0039
+    -0.0104     -0.79    -1   -0.0132    -0.0028</pre>
+<p>4 位只有 15 个整数（−7 ~ 7），格子间距 0.0132。绝对值最大的 −0.0924 正好落在 −7 上，没有误差；0.0476 除以 s 是 3.61，取 4，还原成 0.0528，偏了 0.0052。−0.0040 被量化成 0：比格子间距的一半还小的数，都会变成 0。</p>
+<pre data-lang="py" data-title="common.py：对称量化（量化后马上乘回来，方便和原值比较）">def quant_sym(x, bits, dim=None, group=None):
+    """对称量化再还原：q = round(x / s)，s = max|x| / (2^(bits-1) - 1)。
+    dim=None：整个张量一个 s；dim=1：每行一个 s；group=g：每行每 g 个数一个 s。"""
+    qmax = 2 ** (bits - 1) - 1
+    shape = x.shape
+    if group:
+        x = x.reshape(-1, group)
+        amax = x.abs().amax(1, keepdim=True)
+    elif dim is not None:
+        amax = x.abs().amax(dim, keepdim=True)
+    else:
+        amax = x.abs().max()
+    s = amax.clamp_min(1e-12) / qmax
+    return (torch.clamp(torch.round(x / s), -qmax, qmax) * s).reshape(shape)</pre>
+<pre data-lang="out" data-title="quant_basics.py 的输出（第 2 部分）">2) 整个 768×192 的矩阵共用一个缩放系数，不同位数的误差：
+   位数   整数范围        相对误差   信噪比 dB
+     8    -127 ~ 127        0.0118       38.5
+     6     -31 ~ 31         0.0484       26.3
+     4      -7 ~ 7          0.2144       13.4
+     3      -3 ~ 3          0.4994        6.0
+     2      -1 ~ 1          0.9816        0.2</pre>
+<p>整个 768 × 192 的矩阵：8 位时相对误差 0.0118，4 位 0.2144，2 位 0.9816（2 位只有 −1、0、1 三个值，大部分权重都变成了 0，几乎什么都没留下）。每少 1 位，格子间距翻倍，误差大约翻倍，信噪比少 6 dB 左右（20 lg 2 ≈ 6）。这和阶段 05 第 1 章的浮点格式是同一个道理：位数决定精度。不同的是，浮点数的格子是不均匀的（越靠近 0 越密），整数格子是均匀的。</p>
+<div class="note" data-label="为什么整数更快">量化省下的首先是存储和读取的字节：INT8 的权重只有 BF16 的一半。其次，GPU 和 CPU 都有专门的整数乘加单元：两个 INT8 相乘、结果累加到 INT32，比浮点运算便宜。只量化权重时，计算前要先把权重还原成浮点数，省的只是读取；权重和激活值都量化，才能用上整数运算单元。</div>
+</section>
+
+<section class="sec">
+<h2>误差从哪里来</h2>
+<div class="key">缩放系数 s 由最大值决定，所有数共用这套格子。于是有三个影响误差的因素：<b>位数</b>决定格子有多少；<b>粒度</b>决定多少个数共用一个 s，每行一个、每 32 个数一个，格子就能贴合各自的范围；<b>分布</b>决定格子用得好不好：一个特别大的<b>离群值</b>会把 s 撑大，让其余的数都挤在少数几个格子里；几乎全是正数的数据用对称的格子，会浪费一半的整数，改用带零点的<b>非对称量化</b>。</div>
+<div class="viz" id="viz-gran">
+  <p class="viz-title">768 × 192 个权重的分布和量化格子</p>
+  <p class="viz-hint">直方图是第 0 块 MLP 第一层全部权重的分布；竖线是整个矩阵共用一个 s 时的量化格子。切换位数，或者往矩阵里放进一个离群值。</p>
+</div>
+<pre data-lang="out" data-title="quant_basics.py 的输出（第 3 ~ 5 部分）">3) 都是 4 位，缩放系数的粒度不同（每个系数按 FP16 存，摊到每个权重上）：
+   粒度                  系数个数   每个权重多占   相对误差
+   整个矩阵一个               1      0.000 位      0.2144
+   每行一个                 768      0.083 位      0.1229
+   每 64 个一个           2,304      0.250 位      0.1079
+   每 32 个一个           4,608      0.500 位      0.0972
+
+4) 在矩阵里放进一个 10 倍于最大值的数，其余权重的 8 位量化误差：
+   没有离群值：0.0118；有离群值、整个矩阵一个系数：0.1180（16% 的权重被量化成 0）
+   每行一个系数：没有离群值 0.0068，有离群值 0.0080（只有离群值所在的那一行受影响）
+
+5) 第 1 块 MLP 里 GELU 之后的激活值：786,432 个数，范围 -0.170 ~ 4.335，
+   负数占 88%，但最小只到 -0.170
+   8 位：对称量化相对误差 0.0440，非对称 0.0251
+   4 位：对称量化相对误差 0.5869，非对称 0.4954</pre>
+<p>粒度：整个矩阵一个 s 时，4 位的相对误差 0.2144；每行一个 s，0.1229；每 32 个数一个 s，0.0972。代价是要多存这些 s：每 32 个数一个 FP16 的 s，摊到每个权重上多 0.5 位，4 位实际上变成了 4.5 位。大语言模型的 4 位量化一般用每 64 或 128 个数一组。</p>
+<p>离群值：往矩阵里放进一个 10 倍于最大值的数，s 也变成了 10 倍，其余权重的 8 位误差从 0.0118 涨到 0.1180，有 16% 的权重直接变成了 0。每行一个 s 时，离群值只影响它所在的那一行，误差从 0.0068 只涨到 0.0080。真实的大语言模型里确实有这种情况：激活值中少数几个通道的数值远大于其他通道，LLM.int8() 的做法就是把这些通道挑出来，单独用 16 位算。</p>
+<p>非对称：GELU 的输出最小只到 −0.170，最大却有 4.335。对称量化的格子是 [−4.335, 4.335]，负半边几乎全浪费了。非对称量化把 [−0.170, 4.335] 映射到 0 ~ 255，8 位的误差从 0.0440 降到 0.0251。这里还有一个反直觉的地方：GELU 的输出有 88% 是负数，只是都很小。</p>
+</section>
+
+<section class="sec">
+<h2>训练后量化与量化感知训练</h2>
+<div class="key"><b>训练后量化</b>（PTQ）：模型训练好以后直接量化，不需要再训练。只量化权重最简单；激活值也要量化时，需要拿一小批数据跑一遍，统计每一层激活值的范围（<b>校准</b>）。<b>量化感知训练</b>（QAT）：训练时前向就用量化后的权重，让模型在训练中适应量化误差；四舍五入的导数几乎处处是 0，反向时就假装量化不存在，把梯度原样传回去（<b>直通估计</b>）。</div>
+<div class="viz" id="viz-ptq">
+  <p class="viz-title">小 GPT 的训练后量化：省了多少，损失涨了多少</p>
+  <p class="viz-hint">只量化 4 个 Transformer 块里 16 个线性层的权重（176.9 万个，占全部参数的 84%）。左边是这部分权重占的空间（缩放系数按 FP16 计），右边是固定的 20 个验证批次上，验证损失比原模型涨了多少。数据来自 ptq_gpt.py。</p>
+</div>
+<pre data-lang="out" data-title="ptq_gpt.py 的输出（第 1、2 部分）">1) 只量化权重，固定的 20 个验证批次上的损失：
+   做法                      权重 MB   验证损失    变化
+   FP32（原样）               6.75     3.5821  +0.0000
+   BF16                       3.38     3.5821  +0.0000
+   INT8 每行一个系数          1.70     3.5820  -0.0001
+   INT4 整个矩阵一个系数      0.84     3.6083  +0.0262
+   INT4 每行一个系数          0.86     3.5930  +0.0109
+   INT4 每 32 个一个系数      0.95     3.5883  +0.0062
+   INT3 每 32 个一个系数      0.74     3.6118  +0.0297
+   INT2 每 32 个一个系数      0.53     4.0006  +0.4185
+
+2) 从“页表把虚拟地址”开始贪心生成 20 个字符：
+   FP32（原样）            页表把虚拟地址翻译成物理地址，内存中的物理地址空间。⏎
+   INT4 整个矩阵一个系数   页表把虚拟地址翻译成物理地址，内存中不同地址空间。⏎翻
+   INT4 每 32 个一个系数   页表把虚拟地址翻译成物理地址，内存中的物理地址空间。⏎
+   INT2 每 32 个一个系数   页表把虚拟地址空间，就不再出的地址。⏎翻译成物理页表，</pre>
+<p>BF16 和 INT8（每行一个 s）的损失几乎不变（−0.0001 是测量的随机性）；INT4 开始有代价，粒度越细代价越小：整个矩阵一个 s 涨 0.0262，每行一个 s 涨 0.0109，每 32 个数一个 s 只涨 0.0062，而它的权重只有 0.95 MB，是 FP32 的 1/7。到了 INT2，损失涨了 0.4185，生成的文字也开始语无伦次；INT4 整个矩阵一个 s 的版本还算通顺，但很快就开始重复“翻译时”。</p>
+<p>上面是“模拟量化”：量化以后马上乘回浮点数，用来测量误差。真正的 INT8 推理要用专门的核函数。PyTorch 自带的<b>动态量化</b>在 CPU 上把线性层的权重存成 INT8，计算时把激活值临时量化：</p>
+<pre data-lang="out" data-title="ptq_gpt.py 的输出（第 3 部分）">3) torch.ao.quantization.quantize_dynamic：
+   线性层的权重存成 INT8，计算时把激活值临时量化（CPU 上运行；只用 5 个验证批次）
+   模型        文件 MB   前向 ms（8 × 128）   验证损失
+   FP32          8.05              28.6        3.5559
+   动态 INT8      3.28              16.8        3.5574</pre>
+<p>文件从 8.05 MB 变成 3.28 MB（词元嵌入仍是 FP32），CPU 上的前向从 28.6 ms 降到 16.8 ms，验证损失只差 0.0015。现在 PyTorch 的量化功能正在迁移到 torchao 库，大语言模型通常用 GPTQ、AWQ 这类专门的权重量化方法：GPTQ 逐层量化，用剩下还没量化的权重去补偿已经产生的误差；AWQ 根据激活值的大小，保护那些对输出影响最大的权重通道。</p>
+<pre data-lang="py" data-title="qat_demo.py（节选）：量化感知训练的线性层">class QLinear(nn.Linear):
+    """前向用量化后的权重；bits=None 时就是普通的线性层。"""
+    bits = None
+
+    def forward(self, x):
+        w = self.weight
+        if self.bits:
+            wq = quant_sym(w, self.bits, dim=1)
+            w = w + (wq - w).detach()  # 直通估计：前向用 wq，梯度原样传给 w
+        return F.linear(x, w, self.bias)</pre>
+<p><code>w + (wq − w).detach()</code> 的值等于 <code>wq</code>，但对 <code>w</code> 求导时 <code>(wq − w).detach()</code> 是常数，导数是 1：前向看到的是量化后的权重，梯度却更新背后的浮点权重。浮点权重积累了足够多的小更新，跨过格子的中线时，量化后的值才会变。</p>
+<div class="viz" id="viz-qat">
+  <p class="viz-title">PTQ、多训练再 PTQ、QAT</p>
+  <p class="viz-hint">FashionMNIST 上的 MLP，权重按行量化到 8 ~ 2 位后的测试准确率。中间那组是对照：用 FP32 多训练 2 轮再量化，和 QAT 花了同样多的训练。两条虚线是 FP32 模型训练 5 轮和 7 轮的准确率。</p>
+</div>
+<pre data-lang="out" data-title="qat_demo.py 的输出">1) FP32 训练 5 轮：测试准确率 0.8734；再多训练 2 轮：0.8821
+
+2) 权重量化到不同位数（每行一个缩放系数）后的测试准确率：
+   位数     PTQ   多训 2 轮再 PTQ    QAT 2 轮
+     8    0.8732           0.8821      0.8838
+     4    0.8690           0.8822      0.8826
+     3    0.8408           0.8653      0.8824
+     2    0.4402           0.3987      0.8712</pre>
+<p>8 位和 4 位时三种做法差不多，PTQ 就够了。3 位开始拉开差距：PTQ 0.8408，QAT 0.8824，和不量化的 0.8821 一样。2 位时 PTQ 只剩 0.4402，多训练 2 轮再量化反而更差（0.3987），QAT 却有 0.8712：同样是 2 轮训练，区别只在于训练时有没有“看见”量化。权重只有 −1、0、1 三种取值（乘以每行的 s），这个 MLP 仍然能有 87% 的准确率。</p>
+</section>
+
+<section class="sec">
+<h2>剪枝</h2>
+<div class="key"><b>剪枝</b>：去掉对输出影响小的权重。最简单的判断标准是绝对值：绝对值小的权重，置零以后对输出的影响也小。<b>非结构化剪枝</b>逐个权重地剪，矩阵形状不变，只是多了很多 0；<b>结构化剪枝</b>整个神经元、整个通道地剪，矩阵真的变小。剪完通常要再训练一会儿，让剩下的权重补偿被剪掉的部分。</div>
+<div class="viz" id="viz-prune">
+  <p class="viz-title">剪掉多少，准确率还剩多少</p>
+  <p class="viz-hint">和上一节同一个 MLP。切换两种剪枝；横轴是留下的权重（或神经元）的比例，越往右剪得越多。两条虚线：原模型，以及不剪、同样再训练 1 轮的对照。下面是 GPU 上前向 8192 张图的用时。</p>
+</div>
+<pre data-lang="out" data-title="prune_demo.py 的输出">1) 原模型：234,752 个权重，测试准确率 0.8747；不剪、同样再训练 1 轮：0.8875
+   剪掉的比例   剩下的权重   剪完直接测   再训练 1 轮
+        50%       117,376       0.8648       0.8893
+        70%        70,426       0.8345       0.8855
+        80%        46,951       0.8137       0.8849
+        90%        23,476       0.6712       0.8751
+        95%        11,738       0.4044       0.8478
+        98%         4,696       0.2004       0.7667
+   各层留下的比例（剪掉 90% 时）：9.0%，14.9%，34.1%
+
+2) 结构化剪枝：第一个隐藏层只留 L2 范数最大的 k 个神经元
+     k     参数个数   剪完直接测   再训练 1 轮
+    256     235,146       0.8747       0.8747
+    128     118,282       0.8364       0.8840
+     64      59,850       0.7361       0.8756
+     32      30,634       0.5404       0.8628
+
+3) GPU 上前向 8192 张图的用时：
+   原模型 2.260 ms；非结构化剪掉 90%（矩阵形状不变）2.119 ms；
+   结构化只留 64 个神经元 0.762 ms</pre>
+<p>剪掉一半的权重，不做任何处理，准确率只从 0.8747 降到 0.8648；剪掉 90% 后直接测是 0.6712，再训练 1 轮回到 0.8751，和原模型一样，只比“不剪、同样再训练 1 轮”的对照（0.8875）低 1.2 个百分点。剪到 98%，只剩 4,696 个权重，再训练也只有 0.7667。全局排序剪掉 90% 时，三层各留下 9.0%、14.9% 和 34.1%：第一层有 20 万个权重，冗余最多；最后一层只有 1,280 个，每个都更重要。</p>
+<p>但非结构化剪掉 90% 的模型，GPU 上的用时和原模型几乎一样（2.119 ms 对 2.260 ms）：矩阵还是那么大，0 也照样参与乘法。要真的变快，要么用稀疏矩阵的存储格式和专门的核函数（稀疏度要非常高才划算），要么用硬件支持的稀疏模式：NVIDIA 从 Ampere 架构开始支持 <b>2:4 稀疏</b>，每 4 个数里固定有 2 个是 0，矩阵乘法最多能快一倍。结构化剪枝最直接：第一个隐藏层从 256 个神经元剪到 64 个，参数少了 3/4，用时从 2.260 ms 降到 0.762 ms，再训练 1 轮后准确率 0.8756。</p>
+</section>
+
+<section class="sec">
+<h2>知识蒸馏</h2>
+<div class="key"><b>知识蒸馏</b>：先有一个大而准的<b>老师</b>模型，再训练一个小的<b>学生</b>模型去模仿老师的输出。老师的输出是一个概率分布（<b>软标签</b>），除了“最可能是哪一类”，还包含“和哪些类比较像”。用<b>温度</b> T 把分布变平：p<sub>i</sub> = softmax(z<sub>i</sub> / T)，T 越大，次要类别的概率越明显。学生的损失是它和老师在温度 T 下的 KL 散度（乘以 T<sup>2</sup>，让梯度的大小不随 T 变化），可以再加上真标签的交叉熵。</div>
+<div class="viz" id="viz-soft">
+  <p class="viz-title">老师眼里的一件衬衫</p>
+  <p class="viz-hint">第 4 张测试图是一件衬衫。拖动温度，看老师给 10 个类别的概率怎样变化；橙色是真实类别。数据来自 distill_demo.py 保存的老师的打分。</p>
+</div>
+<pre data-lang="out" data-title="distill_demo.py 的输出">1) 老师对第 4 张测试图（真实类别：衬衫）的判断，前 5 名：
+   T = 1：衬衫 0.737  外套 0.182  T恤 0.054  套头衫 0.020  连衣裙 0.004
+   T = 4：衬衫 0.279  外套 0.197  T恤 0.145  套头衫 0.114  连衣裙 0.076
+
+2) 只有 1000 张图有标签时，学生的测试准确率：
+   只用 1000 张有标签的图              0.8004
+   6 万张，老师给的硬标签（取最大）    0.8473
+   6 万张，老师给的软标签 T = 1        0.8525
+   6 万张，老师给的软标签 T = 4        0.8422
+   参考：6 万张全用真标签              0.8627
+
+3) 6 万张图都有标签时：
+   只用真标签                          0.8627
+   真标签 + 软标签（T = 4，各占一半）  0.8562</pre>
+<p>老师（14 万个参数的 CNN，准确率 0.8963）认为这件衬衫有 18.2% 的可能是外套、5.4% 是 T 恤，几乎不可能是裤子或鞋：这就是软标签里多出来的信息。T = 4 时，这些次要的类别更明显了。</p>
+<p>蒸馏最有用的场景是有标签的数据很少、没标签的数据很多。只有 1000 张有标签的图时，学生（2.5 万个参数的 MLP）只有 0.8004；让老师给 6 万张图打软标签，学生学到 0.8525，比老师的硬标签（0.8473）好 0.5 个百分点，因为软标签里有“像什么”的信息。不过在这个实验里，温度高反而更差（T = 4 只有 0.8422），也比不上 6 万张真标签（0.8627）：老师自己在测试集上就错了 10%，学生把这些错误也学了去。</p>
+<p>6 万张图都有真标签时，再加上老师的软标签，学生反而从 0.8627 降到 0.8562。蒸馏不是免费的午餐：老师只比学生准 3 个百分点，学生只有 32 个隐藏单元，模仿不了老师的判断方式。在老师远强于学生的场合，蒸馏的效果才明显，比如 DistilBERT 用 BERT 当老师，模型小了 40%，保留了 97% 的语言理解能力；大语言模型也常用大模型生成的回答来训练小模型。</p>
+<div class="tip">三种办法可以叠加：先蒸馏得到一个小模型，再剪枝，最后量化。每一步都要在验证集上测，确认损失可以接受，再做下一步。</div>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>为什么压缩</b>大小决定放不放得下和跑多快。7B 模型 BF16 要 14 GB，INT4 只要 3.5 GB；解码每一步都要读一遍权重。</div>
+  <div><b>量化</b>x ≈ s · q。每少 1 位误差约翻倍；INT8 几乎无损，INT4 要细粒度的 s，INT2 只靠训练后量化不行。</div>
+  <div><b>误差</b>s 由最大值决定：离群值会撑大格子，每行或每组一个 s 能缓解；几乎全正的数据用非对称量化。</div>
+  <div><b>PTQ 与 QAT</b>训练后量化不需要再训练；量化感知训练用直通估计，2 位的 MLP 从 0.4402 回到 0.8712。</div>
+  <div><b>剪枝</b>剪掉 90% 再训练 1 轮几乎不掉精度，但非结构化的 0 不会让 GPU 变快；结构化剪枝才真的缩小矩阵。</div>
+  <div><b>蒸馏</b>学生学老师的软标签。没标签的数据多时很有用；老师不比学生强多少时，可能还不如直接用真标签。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>一组数的最大绝对值是 0.254，用 8 位对称量化。缩放系数 s 是多少？0.1 和 −0.0013 分别被量化成哪个整数，还原后是多少？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>s = 0.254 / 127 = 0.002。0.1 / 0.002 = 50，q = 50，还原后正好是 0.1。−0.0013 / 0.002 = −0.65，四舍五入 q = −1，还原后是 −0.002，误差 −0.0007，比 s / 2 = 0.001 小。</div></details></li>
+  <li><p>一个 7B 模型用 INT4 量化，每 128 个权重共用一个 FP16 的缩放系数。权重一共要多少 GB？比 BF16 小多少倍？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>每个权重 4 + 16 / 128 = 4.125 位。7 × 10<sup>9</sup> × 4.125 / 8 ≈ 3.61 GB。BF16 是 14 GB，小了约 3.9 倍（不是 4 倍，因为缩放系数也要占地方）。</div></details></li>
+  <li><p>粒度越细误差越小。为什么不干脆每个权重一个缩放系数？每 32 个一组和每 128 个一组，各有什么取舍？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>每个权重一个 FP16 的 s，就等于把每个权重存成了 16 位，量化失去了意义。组越小，s 越贴合局部的范围，误差越小，但 s 占的空间越多：4 位时，每 32 个一组多 0.5 位（多占 12.5%），每 128 个一组只多 0.125 位。另外，组越小，计算时还原权重的开销也越大。quant_basics.py 里，从每行一个（192 个数一组）到每 32 个一组，误差从 0.1229 降到 0.0972，收益在递减。</div></details></li>
+  <li><p>prune_demo.py 剪掉 90% 的权重后，用 GPU 算并没有变快。如果把剩下的 23,476 个权重用稀疏格式存（每个非零值存一个 FP32 的值和一个 INT32 的列号），存储能省多少？为什么计算还是不一定快？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>稠密存储：234,752 × 4 字节 ≈ 939 KB。稀疏存储：23,476 × (4 + 4) 字节 ≈ 188 KB（还要加上每行的起始位置），省了约 80%。但稀疏矩阵乘法的访存是不规则的：要先按列号去取输入的元素，很难像稠密矩阵乘法那样充分利用缓存和张量核心，稀疏度不够高时反而更慢。所以 GPU 上更实用的是 2:4 这种规则的稀疏，或者结构化剪枝。</div></details></li>
+  <li><p>要把一个 13B 参数的模型部署到一张 24 GB 的显卡上，还要留出至少 8 GB 给 KV 缓存。BF16、INT8、INT4（每 128 个一组）各要多少显存？你会选哪一种，上线前要验证什么？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>BF16：26 GB，放不下。INT8：13 GB，加 8 GB KV 缓存是 21 GB，能放下，余量不多。INT4：13 × 10<sup>9</sup> × 4.125 / 8 ≈ 6.7 GB，余量很大，KV 缓存可以更多（能同时服务更多请求）。可以先试 INT8，损失几乎不变；如果需要更大的批次或更长的上下文，再用 GPTQ / AWQ 做 INT4。上线前要验证：验证集上的损失或困惑度、业务相关的评测集、一批真实请求上新旧模型回答的差异，以及延迟和显存的实测值。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/quant_basics.py">quant_basics.py</a> <span class="muted">— 手算 4 位量化；位数、粒度、离群值、非对称量化对误差的影响</span></li>
+  <li><a href="代码示例/ptq_gpt.py">ptq_gpt.py</a> <span class="muted">— 小 GPT 的训练后量化：8 种设置的损失和生成的文字；CPU 上的动态 INT8</span></li>
+  <li><a href="代码示例/qat_demo.py">qat_demo.py</a> <span class="muted">— 直通估计的量化感知训练，和 PTQ、多训练再 PTQ 对比</span></li>
+  <li><a href="代码示例/prune_demo.py">prune_demo.py</a> <span class="muted">— 非结构化和结构化剪枝的准确率；稀疏矩阵的速度</span></li>
+  <li><a href="代码示例/distill_demo.py">distill_demo.py</a> <span class="muted">— 软标签、温度；少量标签和全部标签两种场景下的蒸馏</span></li>
+  <li><a href="https://arxiv.org/abs/1712.05877" target="_blank" rel="noopener">Jacob 等：Quantization and Training of Neural Networks for Efficient Integer-Arithmetic-Only Inference</a> <span class="muted">— 整数推理和量化感知训练</span></li>
+  <li><a href="https://arxiv.org/abs/2208.07339" target="_blank" rel="noopener">Dettmers 等：LLM.int8()</a> <span class="muted">— 大模型激活值里的离群通道</span></li>
+  <li><a href="https://arxiv.org/abs/2210.17323" target="_blank" rel="noopener">Frantar 等：GPTQ</a> <span class="muted">— 逐层补偿误差的权重量化</span></li>
+  <li><a href="https://arxiv.org/abs/2306.00978" target="_blank" rel="noopener">Lin 等：AWQ</a> <span class="muted">— 按激活值保护重要的权重通道</span></li>
+  <li><a href="https://arxiv.org/abs/1506.02626" target="_blank" rel="noopener">Han 等：Learning both Weights and Connections for Efficient Neural Networks</a> <span class="muted">— 按绝对值剪枝再训练</span></li>
+  <li><a href="https://arxiv.org/abs/1803.03635" target="_blank" rel="noopener">Frankle、Carbin：The Lottery Ticket Hypothesis</a> <span class="muted">— 剪枝后的小网络为什么还能训练好</span></li>
+  <li><a href="https://arxiv.org/abs/1503.02531" target="_blank" rel="noopener">Hinton 等：Distilling the Knowledge in a Neural Network</a> <span class="muted">— 软标签和温度</span></li>
+  <li><a href="https://arxiv.org/abs/1910.01108" target="_blank" rel="noopener">Sanh 等：DistilBERT</a> <span class="muted">— 蒸馏一个小 BERT</span></li>
+  <li><a href="https://github.com/pytorch/ao" target="_blank" rel="noopener">torchao</a> <span class="muted">— PyTorch 官方的量化与稀疏库</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script src="../assets/pt.js"></script>
+<script>
+const D = {"distill_demo":{"n_t":140778,"n_s":25450,"k":4,"logits":[-0.158,-6.695,-1.13,-2.743,1.054,-4.02,2.455,-7.921,-4.062,-6.659],"soft":{"1":[0.0541,0.0001,0.0205,0.0041,0.1817,0.0011,0.7373,0.0,0.0011,0.0001],"4":[0.1454,0.0284,0.114,0.0762,0.1969,0.0554,0.2794,0.0209,0.0548,0.0286]},"rows":[["只用 1000 张有标签的图",0.8004],["6 万张，老师给的硬标签（取最大）",0.8473],["6 万张，老师给的软标签 T = 1",0.8525],["6 万张，老师给的软标签 T = 4",0.8422],["参考：6 万张全用真标签",0.8627]],"full":[["只用真标签",0.8627],["真标签 + 软标签（T = 4，各占一半）",0.8562]]},"prune_demo":{"acc0":0.8747,"acc_more":0.8875,"n_w":234752,"un":[[0.5,117376,0.8648,0.8893,[0.48,0.61,0.77]],[0.7,70426,0.8345,0.8855,[0.28,0.412,0.634]],[0.8,46951,0.8137,0.8849,[0.183,0.291,0.52]],[0.9,23476,0.6712,0.8751,[0.09,0.149,0.341]],[0.95,11738,0.4044,0.8478,[0.045,0.076,0.213]],[0.98,4696,0.2004,0.7667,[0.018,0.03,0.113]]],"st":[[256,235146,0.8747,0.8747],[128,118282,0.8364,0.884],[64,59850,0.7361,0.8756],[32,30634,0.5404,0.8628]],"t":[2.26,2.119,0.762]},"ptq_gpt":{"n_all":2104896,"n_w":1769472,"base":3.5821,"rows":[["FP32（原样）",32,6.75,3.5821,0.0],["BF16",16,3.38,3.5821,0.0],["INT8 每行一个系数",8,1.7,3.582,-0.0001],["INT4 整个矩阵一个系数",4,0.84,3.6083,0.0262],["INT4 每行一个系数",4,0.86,3.593,0.0109],["INT4 每 32 个一个系数",4,0.95,3.5883,0.0062],["INT3 每 32 个一个系数",3,0.74,3.6118,0.0297],["INT2 每 32 个一个系数",2,0.53,4.0006,0.4185]],"gens":[["FP32（原样）","页表把虚拟地址翻译成物理地址，内存中的物理地址空间。⏎"],["INT4 整个矩阵一个系数","页表把虚拟地址翻译成物理地址，内存中不同地址空间。⏎翻"],["INT4 每 32 个一个系数","页表把虚拟地址翻译成物理地址，内存中的物理地址空间。⏎"],["INT2 每 32 个一个系数","页表把虚拟地址空间，就不再出的地址。⏎翻译成物理页表，"]],"prompt":"页表把虚拟地址","dyn":[[8.05,28.6,3.5559],[3.28,16.8,3.5574]]},"qat_demo":{"acc0":0.8734,"more":0.8821,"rows":[[8,0.8732,0.8821,0.8838],[4,0.869,0.8822,0.8826],[3,0.8408,0.8653,0.8824],[2,0.4402,0.3987,0.8712]],"hist_base":[206,107,146,209,319,446,614,855,1136,1632,2213,3072,4221,5501,7347,9486,12405,14826,17176,19032,18978,17673,15548,12525,9619,7129,5137,3775,2722,1946,1416,981,685,480,349,244,173,104,89,182],"hist_qat":[222,120,155,243,321,511,664,926,1307,2074,2973,3662,4805,6423,8072,10132,12185,14031,15921,17087,16928,15758,14147,12044,9893,7657,5932,4588,3478,2761,2003,1106,823,555,380,281,178,116,74,168]},"quant_basics":{"hand":{"s":0.0132,"amax":0.0924,"rows":[[-0.0924,-7.0,-7,-0.0924,0.0],[-0.0275,-2.08,-2,-0.0264,0.0011],[0.0234,1.77,2,0.0264,0.003],[0.0416,3.15,3,0.0396,-0.002],[0.0476,3.61,4,0.0528,0.0052],[-0.004,-0.3,0,0.0,0.004],[-0.0171,-1.29,-1,-0.0132,0.0039],[-0.0104,-0.79,-1,-0.0132,-0.0028]]},"bits":[[8,0.0118,38.5],[6,0.0484,26.3],[4,0.2144,13.4],[3,0.4994,6.0],[2,0.9816,0.2]],"gran":[["整个矩阵一个",1,0.0,0.2144],["每行一个",768,0.083,0.1229],["每 64 个一个",2304,0.25,0.1079],["每 32 个一个",4608,0.5,0.0972]],"outlier":[0.0118,0.118,0.0068,0.008,0.164],"asym":{"rows":[[8,0.044,0.0251],[4,0.5869,0.4954]],"lo":-0.17,"hi":4.335},"hist":{"lo":-0.21,"hi":0.21,"counts":[0,0,0,0,1,0,1,8,15,21,43,68,98,179,268,392,611,874,1249,1741,2355,3081,3903,4826,5869,6968,7895,8781,9602,9902,10060,9953,9527,8909,7947,6990,5787,4848,3858,3100,2308,1648,1204,898,577,420,267,153,86,52,48,27,15,9,6,6,0,1,0,0,0],"amax":0.2106}}};
+V.ready(function () {
+  const top0 = row => { row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0"; return row; };
+  const HALO = { style: "paint-order:stroke;stroke:var(--surface);stroke-width:5px" };
+  const TRACK = "fill:var(--surface-3)";
+  const CLS = ["T恤", "裤子", "套头衫", "连衣裙", "外套", "凉鞋", "衬衫", "运动鞋", "包", "短靴"];
+  const fmt = n => Math.round(n).toLocaleString("en-US");
+
+  V.chapterMap("#map", { w: 860, h: 230,
+    groups: [{ x: 8, y: 10, w: 560, h: 210, label: "量化" }, { x: 580, y: 10, w: 272, h: 210, label: "其他压缩办法" }],
+    nodes: [
+      { s: 1, x: 100, y: 120, t: "为什么压缩", w: 130 },
+      { s: 2, x: 270, y: 72, t: "整数表示浮点数", w: 150, cls: "accent" },
+      { s: 3, x: 270, y: 168, t: "误差从哪里来", w: 150 },
+      { s: 4, x: 460, y: 120, t: "PTQ 与 QAT", w: 140, cls: "accent" },
+      { s: 5, x: 716, y: 72, t: "剪枝", w: 130 },
+      { s: 6, x: 716, y: 168, t: "知识蒸馏", w: 130 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 1, b: 5 }, { a: 1, b: 6 }]
+  });
+
+  /* ---------- 1. 模型有多大 ---------- */
+  (function () {
+    const host = V.$("#viz-size"), BW = 151.9;
+    const models = [["7B", 7e9], ["70B", 70e9], ["小 GPT", 2104896]];
+    let sel = "7B";
+    const row = top0(V.controls(host));
+    V.seg(row, models.map(m => [m[0], m[0] === "小 GPT" ? "阶段 04 的小 GPT" : m[0] + " 参数"]), sel, v => { sel = v; draw(); });
+    const svg = V.svg(host, 900, 256), g = V.g(svg);
+    const out = V.stepText(host);
+    const fmts = [["FP32", 32, "v-fill-8"], ["BF16", 16, "v-fill-2"], ["INT8", 8, "v-fill-1"], ["INT4", 4, "v-fill-6"]];
+    const cards = [["本机 4 GB", 4], ["24 GB", 24], ["80 GB", 80]];
+    function draw() {
+      V.clear(g);
+      const n = models.find(m => m[0] === sel)[1], small = sel === "小 GPT";
+      const sizes = fmts.map(f => n * f[1] / 8 / 1e9);
+      const mx = small ? 0.01 : Math.max(sizes[0], 90);
+      const X0 = 90, WD = 480, fx = v => X0 + v / mx * WD;
+      fmts.forEach(([nm, b, c], i) => {
+        const y = 30 + i * 46, v = sizes[i];
+        V.text(g, X0 - 10, y + 14, nm, "sm b", "end");
+        V.s("rect", { x: X0, y, width: WD, height: 28, rx: 3, style: TRACK }, g);
+        V.s("rect", { x: X0, y, width: Math.max(2, Math.min(WD, fx(v) - X0)), height: 28, rx: 3, cls: c }, g).style.opacity = 0.85;
+        const lab = small ? (v * 1000).toFixed(1) + " MB" : (v >= 10 ? v.toFixed(0) : v.toFixed(1)) + " GB";
+        V.text(g, Math.min(fx(v), X0 + WD) + 8, y + 14, lab + (fx(v) > X0 + WD ? " →" : ""), "xs b mono", "start", HALO);
+        const ms = v / BW * 1000;
+        V.text(g, 760, y + 14, small ? ms.toFixed(3) + " ms" : ms >= 1000 ? (ms / 1000).toFixed(2) + " s" : ms.toFixed(1) + " ms", "sm b mono", "middle");
+      });
+      V.text(g, 760, 16, "每个词元至少要", "xs mute", "middle");
+      let lastX = -1e9, lastY = 244;
+      if (!small) cards.forEach(([nm, c]) => {
+        if (c > mx) return;
+        const ly = fx(c) - lastX < 130 && lastY === 230 ? 244 : 230;
+        V.s("line", { x1: fx(c), x2: fx(c), y1: 22, y2: ly - 12, cls: "v-line dash" }, g);
+        V.text(g, fx(c), ly, nm, "xs mute", "middle");
+        lastX = fx(c); lastY = ly;
+      });
+      out.innerHTML = small
+        ? `阶段 04 的小 GPT 只有 ${fmt(n)} 个参数，FP32 也才 ${(sizes[0] * 1000).toFixed(1)} MB，放哪里都没问题。本章拿它做实验，是因为它的结构和大模型一样。`
+        : `${sel} 模型：FP32 ${sizes[0].toFixed(0)} GB，BF16 ${sizes[1].toFixed(0)} GB，INT8 ${sizes[2].toFixed(0)} GB，INT4 ${sizes[3].toFixed(1)} GB。按本机 ${BW} GB/s 的带宽，读一遍 BF16 的权重要 ${(sizes[1] / BW * 1000).toFixed(0)} ms，INT4 要 ${(sizes[3] / BW * 1000).toFixed(0)} ms。`;
+    }
+    draw();
+  })();
+
+  /* ---------- 2. 把数放到整数格子上 ---------- */
+  (function () {
+    const host = V.$("#viz-grid"), H = D.quant_basics.hand;
+    const xs = H.rows.map(r => r[0]);
+    let bits = 4;
+    const row = top0(V.controls(host));
+    V.slider(row, "位数", 2, 8, bits, 1, v => { bits = v; draw(); }, v => v + " 位");
+    const svg = V.svg(host, 900, 250), g = V.g(svg);
+    const out = V.stepText(host);
+    const X0 = 60, WD = 780, R = 0.1, fx = v => X0 + (v + R) / (2 * R) * WD;
+    function draw() {
+      V.clear(g);
+      const qmax = 2 ** (bits - 1) - 1, amax = Math.max(...xs.map(Math.abs)), s = amax / qmax;
+      // 格子
+      for (let q = -qmax; q <= qmax; q++) {
+        const x = fx(q * s);
+        if (x < X0 - 1 || x > X0 + WD + 1) continue;
+        V.s("line", { x1: x, x2: x, y1: 40, y2: 180, style: `stroke:var(--text-3);stroke-width:${q === 0 ? 1.6 : 0.8};opacity:${qmax > 40 ? 0.35 : 0.7}` }, g);
+        if (qmax <= 15) V.text(g, x, 196, q, "xs mono mute", "middle");
+      }
+      V.s("line", { x1: X0, x2: X0 + WD, y1: 110, y2: 110, cls: "v-axis" }, g);
+      [-0.1, -0.05, 0, 0.05, 0.1].forEach(v => V.text(g, fx(v), 230, v.toFixed(2), "xs mono", "middle"));
+      V.text(g, X0 + WD, 196, "q", "xs b mute", "start");
+      let tot = 0;
+      xs.forEach((v, i) => {
+        const q = Math.max(-qmax, Math.min(qmax, Math.round(v / s))), vh = q * s, y = 58 + (i % 4) * 34;
+        tot += (vh - v) ** 2;
+        V.s("circle", { cx: fx(v), cy: y, r: 6, cls: "v-fill-1", stroke: "var(--surface)", "stroke-width": 2 }, g);
+        if (Math.abs(fx(vh) - fx(v)) > 3) V.arrow(g, fx(v), y, fx(vh), y, { cls: "hl" });
+        V.s("circle", { cx: fx(vh), cy: y, r: 3.5, cls: "v-fill-2" }, g);
+      });
+      const nrm = Math.sqrt(xs.reduce((a, v) => a + v * v, 0));
+      out.innerHTML = `${bits} 位：整数 −${qmax} ~ ${qmax}，s = ${amax.toFixed(4)} / ${qmax} = ${s.toFixed(5)}。` +
+        `蓝点是原值，橙点是量化后的值；这 8 个数的相对误差 ${(Math.sqrt(tot) / nrm).toFixed(4)}。` +
+        (bits <= 3 ? "格子太粗，小的权重都变成了 0。" : bits >= 7 ? "格子已经很密，几乎看不出移动。" : "");
+    }
+    draw();
+  })();
+
+  /* ---------- 3. 分布、格子与离群值 ---------- */
+  (function () {
+    const host = V.$("#viz-gran"), Q = D.quant_basics, Hh = Q.hist;
+    let bits = 4, outlier = false;
+    const row = top0(V.controls(host));
+    V.seg(row, [[8, "8 位"], [4, "4 位"], [3, "3 位"], [2, "2 位"]], bits, v => { bits = v; draw(); });
+    V.seg(row, [[false, "原样"], [true, "放进一个离群值"]], outlier, v => { outlier = v; draw(); });
+    const svg = V.svg(host, 900, 290), g = V.g(svg);
+    const out = V.stepText(host);
+    const X0 = 60, WD = 780, fx = v => X0 + (v - Hh.lo) / (Hh.hi - Hh.lo) * WD;
+    const n = Hh.counts.length, bw = (Hh.hi - Hh.lo) / n, mxc = Math.max(...Hh.counts);
+    function draw() {
+      V.clear(g);
+      Hh.counts.forEach((c, i) => {
+        const h = c / mxc * 180, x = fx(Hh.lo + i * bw);
+        V.s("rect", { x: x + 0.5, y: 210 - h, width: WD / n - 1, height: h, rx: 1, cls: "v-fill-1" }, g).style.opacity = 0.75;
+      });
+      const qmax = 2 ** (bits - 1) - 1, amax = Hh.amax * (outlier ? 10 : 1), s = amax / qmax;
+      let nl = 0;
+      for (let q = -qmax; q <= qmax; q++) {
+        const v = q * s;
+        if (v < Hh.lo || v > Hh.hi) continue;
+        nl++;
+        V.s("line", { x1: fx(v), x2: fx(v), y1: 20, y2: 214, style: `stroke:var(--orange);stroke-width:${qmax > 40 ? 0.6 : 1.4};opacity:${qmax > 40 ? 0.5 : 0.9}` }, g);
+      }
+      V.s("line", { x1: X0, x2: X0 + WD, y1: 210, y2: 210, cls: "v-axis" }, g);
+      [-0.2, -0.1, 0, 0.1, 0.2].forEach(v => V.text(g, fx(v), 228, v.toFixed(1), "xs mono", "middle"));
+      V.text(g, X0 + WD / 2, 252, "权重的值（直方图的高度是个数）", "xs mute", "middle");
+      if (outlier) V.text(g, X0 + WD - 4, 30, `离群值 ${(Hh.amax * 10).toFixed(2)} 在右边很远处 →`, "xs b bad", "end", HALO);
+      const bitsRow = Q.bits.find(r => r[0] === bits);
+      out.innerHTML = outlier
+        ? `离群值把 s 撑大到原来的 10 倍：画面里只剩 ${nl} 条格线。8 位时，其余权重的误差从 ${Q.outlier[0]} 涨到 ${Q.outlier[1]}，${(Q.outlier[4] * 100).toFixed(0)}% 的权重变成了 0；每行一个 s 时只从 ${Q.outlier[2]} 涨到 ${Q.outlier[3]}。`
+        : `${bits} 位、整个矩阵一个 s：${nl} 条格线覆盖了全部权重，相对误差 ${bitsRow[1]}（信噪比 ${bitsRow[2]} dB）。` +
+          (bits === 4 ? ` 换成每行一个 s 是 ${Q.gran[1][3]}，每 32 个一个 s 是 ${Q.gran[3][3]}。` : "") +
+          (bits === 2 ? " 只有 −1、0、1 三条线，中间那一大堆权重全变成了 0。" : "");
+    }
+    draw();
+  })();
+
+  /* ---------- 4. 小 GPT 的 PTQ ---------- */
+  (function () {
+    const host = V.$("#viz-ptq"), P = D.ptq_gpt.rows;
+    const svg = V.svg(host, 900, 40 + P.length * 34), g = V.g(svg);
+    const XA = 230, WA = 250, XB = 560, WB = 300, mxA = 6.75, mxB = 0.45;
+    V.text(g, XA, 14, "权重占的空间 MB", "xs b mute", "start");
+    V.text(g, XB, 14, "验证损失涨了多少", "xs b mute", "start");
+    P.forEach(([nm, b, mb, loss, d], i) => {
+      const y = 26 + i * 34, c = b >= 16 ? "v-fill-8" : b === 8 ? "v-fill-1" : b === 4 ? "v-fill-6" : b === 3 ? "v-fill-4" : "v-fill-2";
+      V.text(g, XA - 12, y + 12, nm, "xs b", "end");
+      V.s("rect", { x: XA, y, width: WA, height: 24, rx: 3, style: TRACK }, g);
+      V.s("rect", { x: XA, y, width: WA * mb / mxA, height: 24, rx: 3, cls: c }, g).style.opacity = 0.85;
+      V.text(g, XA + WA * mb / mxA + 6, y + 12, mb.toFixed(2), "xs mono b", "start", HALO);
+      V.s("rect", { x: XB, y, width: WB, height: 24, rx: 3, style: TRACK }, g);
+      const w = Math.max(0, d) / mxB * WB;
+      V.s("rect", { x: XB, y, width: Math.max(w, 1.5), height: 24, rx: 3, cls: d > 0.1 ? "v-fill-8" : c }, g).style.opacity = 0.85;
+      V.text(g, XB + w + 6, y + 12, (d >= 0 ? "+" : "−") + Math.abs(d).toFixed(4), "xs mono b", "start", HALO);
+    });
+  })();
+
+  /* ---------- 5. PTQ / 对照 / QAT ---------- */
+  (function () {
+    const host = V.$("#viz-qat"), Qd = D.qat_demo;
+    const svg = V.svg(host, 900, 300), g = V.g(svg);
+    const X0 = 90, WD = 760, Y0 = 250, HT = 210, lo = 0.3, hi = 0.9, fy = v => Y0 - (v - lo) / (hi - lo) * HT;
+    [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9].forEach(v => {
+      V.s("line", { x1: X0, x2: X0 + WD, y1: fy(v), y2: fy(v), cls: "v-grid" }, g);
+      V.text(g, X0 - 8, fy(v), v.toFixed(1), "xs mono mute", "end");
+    });
+    const names = [["PTQ", "v-fill-2"], ["多训 2 轮再 PTQ", "v-fill-8"], ["QAT 2 轮", "v-fill-1"]];
+    Qd.rows.forEach((r, i) => {
+      const gx = X0 + 20 + i * 165;
+      names.forEach(([nm, c], j) => {
+        const v = r[1 + j], x = gx + j * 50;
+        V.s("rect", { x, y: fy(v), width: 42, height: Y0 - fy(v), rx: 3, cls: c }, g).style.opacity = 0.85;
+        const tall = v > 0.6;   // 高的柱子把数写在柱子里，避开顶上的两条虚线
+        V.text(g, x + 21, tall ? fy(v) + 14 : fy(v) - 8, v.toFixed(3), "xs mono b", "middle", tall ? { style: "fill:#fff" } : HALO);
+      });
+      V.text(g, gx + 70, Y0 + 18, r[0] + " 位", "sm b", "middle");
+    });
+    [[Qd.acc0, "FP32 5 轮 " + Qd.acc0], [Qd.more, "FP32 7 轮 " + Qd.more]].forEach(([v, lab], k) => {
+      V.s("line", { x1: X0, x2: X0 + WD, y1: fy(v), y2: fy(v), cls: "v-line dash" }, g);
+      V.text(g, X0 + WD, fy(v) + (k ? -6 : 12), lab, "xs mute", "end", HALO);
+    });
+    names.forEach(([nm, c], j) => {
+      V.s("rect", { x: X0 + 130 + j * 160, y: 280, width: 12, height: 12, rx: 2, cls: c }, g);
+      V.text(g, X0 + 148 + j * 160, 286, nm, "xs", "start");
+    });
+  })();
+
+  /* ---------- 6. 剪枝曲线 ---------- */
+  (function () {
+    const host = V.$("#viz-prune"), Pd = D.prune_demo;
+    let kind = "un";
+    const row = top0(V.controls(host));
+    V.seg(row, [["un", "非结构化：逐个权重"], ["st", "结构化：整个神经元"]], kind, v => { kind = v; draw(); });
+    const box = host.appendChild(V.h("div", {}));
+    const svg = V.svg(host, 900, 120), g2 = V.g(svg);
+    const out = V.stepText(host);
+    function draw() {
+      box.innerHTML = "";
+      const un = kind === "un";
+      const C = V.chart(box, { w: 820, h: 300, margin: { r: 130 }, endLabels: false, hover: false, legend: false,
+        x: un ? { min: 0, max: 0.5, ticks: [0, 0.1, 0.2, 0.3, 0.4, 0.5], fmt: v => Math.round(v * 100) + "%", label: "留下的权重比例（越往左剪得越多）" }
+              : { min: 0, max: 256, ticks: [0, 32, 64, 128, 256], label: "第一个隐藏层留下的神经元数" },
+        y: { min: 0.1, max: 0.95, ticks: [0.2, 0.4, 0.6, 0.8], label: "测试准确率" } });
+      const pts = un ? Pd.un.map(r => [1 - r[0], r[2], r[3]]) : Pd.st.map(r => [r[0], r[2], r[3]]);
+      const ser = [{ name: "剪完直接测", slot: 2, width: 2.4, pts: pts.map(p => [p[0], p[1]]) },
+                   { name: "再训练 1 轮", slot: 1, width: 2.4, pts: pts.map(p => [p[0], p[2]]) }];
+      C.update(ser);
+      const gd = C.gData;
+      ser.forEach(s => {
+        s.pts.forEach(([x, y]) => V.s("circle", { cx: C.fx(x), cy: C.fy(y), r: 4.5, cls: "v-fill-" + s.slot, stroke: "var(--surface)", "stroke-width": 2 }, gd));
+        const [x, y] = s.pts[0];
+        V.text(gd, C.fx(x) + 10, C.fy(y) + (s.slot === 2 ? 8 : -8), s.name, "xs b", "start", HALO);
+      });
+      [Pd.acc0, Pd.acc_more].forEach(v => {
+        V.s("line", { x1: C.fx(0), x2: C.fx(un ? 0.5 : 256), y1: C.fy(v), y2: C.fy(v), cls: "v-line dash" }, gd);
+      });
+      V.text(gd, C.fx(un ? 0.02 : 8), C.fy(Pd.acc_more) - 9,
+        `上虚线：不剪、再训练 1 轮 ${Pd.acc_more}；下虚线：原模型 ${Pd.acc0}`, "xs mute", "start", HALO);
+      // 用时
+      V.clear(g2);
+      const T = Pd.t, labs = ["原模型", "非结构化剪掉 90%", "结构化留 64 个"], mx = 2.5;
+      V.text(g2, 20, 14, "GPU 上前向 8192 张图", "xs b", "start");
+      T.forEach((v, i) => {
+        const y = 26 + i * 30, on = (un && i === 1) || (!un && i === 2) || i === 0;
+        V.text(g2, 200, y + 11, labs[i], "xs" + (on ? " b" : " mute"), "end");
+        V.s("rect", { x: 210, y, width: 600, height: 22, rx: 3, style: TRACK }, g2);
+        V.s("rect", { x: 210, y, width: 600 * v / mx, height: 22, rx: 3, cls: i === 2 ? "v-fill-6" : "v-fill-1" }, g2).style.opacity = on ? 0.85 : 0.3;
+        V.text(g2, 216 + 600 * v / mx, y + 11, v.toFixed(3) + " ms", "xs mono b", "start", HALO);
+      });
+      out.innerHTML = un
+        ? `非结构化：剪到只留 10%，再训练 1 轮仍有 ${Pd.un[3][3]}；留 2% 时降到 ${Pd.un[5][3]}。但矩阵形状没变，用时几乎一样。`
+        : `结构化：第一个隐藏层从 256 剪到 64 个神经元，直接测 ${Pd.st[2][2]}，再训练 1 轮 ${Pd.st[2][3]}；矩阵真的变小了，用时从 ${T[0].toFixed(3)} ms 降到 ${T[2].toFixed(3)} ms。`;
+    }
+    draw();
+  })();
+
+  /* ---------- 7. 蒸馏的温度 ---------- */
+  (function () {
+    const host = V.$("#viz-soft"), Dd = D.distill_demo, Z = Dd.logits;
+    let T = 1;
+    const row = top0(V.controls(host));
+    V.slider(row, "温度 T", 1, 10, T, 0.5, v => { T = v; draw(); }, v => "T = " + v);
+    const svg = V.svg(host, 900, 260), g = V.g(svg);
+    const out = V.stepText(host);
+    function draw() {
+      V.clear(g);
+      const m = Math.max(...Z), e = Z.map(z => Math.exp((z - m) / T)), sum = e.reduce((a, b) => a + b, 0), p = e.map(v => v / sum);
+      const X0 = 60, cw = 80, Y0 = 200, HT = 170;
+      [0, 0.25, 0.5, 0.75, 1].forEach(v => {
+        V.s("line", { x1: X0, x2: X0 + 10 * cw, y1: Y0 - v * HT, y2: Y0 - v * HT, cls: "v-grid" }, g);
+        V.text(g, X0 - 8, Y0 - v * HT, v.toFixed(2), "xs mono mute", "end");
+      });
+      p.forEach((v, i) => {
+        const x = X0 + i * cw + 10, h = v * HT;
+        V.s("rect", { x, y: Y0 - h, width: cw - 20, height: Math.max(h, 1), rx: 3, cls: i === 6 ? "v-fill-2" : "v-fill-1" }, g).style.opacity = 0.85;
+        V.text(g, x + (cw - 20) / 2, Y0 - h - 9, v >= 0.001 ? v.toFixed(3) : "<0.001", "xs mono b", "middle", HALO);
+        V.text(g, x + (cw - 20) / 2, Y0 + 16, CLS[i], "xs" + (i === 6 ? " b" : ""), "middle");
+      });
+      const H = -p.reduce((a, v) => a + (v > 0 ? v * Math.log2(v) : 0), 0);
+      out.innerHTML = `T = ${T}：衬衫 ${p[6].toFixed(3)}，外套 ${p[4].toFixed(3)}，T恤 ${p[0].toFixed(3)}；熵 ${H.toFixed(2)} 比特（10 类均匀分布是 3.32）。` +
+        (T === 1 ? "T = 1 就是老师原本的判断：除了衬衫，还有些像外套和 T 恤。" : T >= 6 ? "温度太高，分布接近均匀，连“像什么”的信息也被抹平了。" : "温度升高，次要类别的差别显露出来。");
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

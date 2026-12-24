@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 2 章 数据库设计与范式 · 数据库系统 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="06" data-chapter="2">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">数据库系统 · 第 2 章</p>
+  <h1>数据库设计与范式</h1>
+  <p class="lead">同样的数据，可以放进一张大表，也可以拆成五张小表。表结构一旦上线就很难再改，设计不当的后果会伴随系统多年：同一个事实存了很多份、改了一处忘了另一处、想记录一条信息却无处可放。这一章先用 ER 模型从需求中找出实体和联系，把它们翻译成表；再用<b>函数依赖</b>精确地刻画“冗余”，用<b>范式</b>判断一个设计好不好，并学会怎样把坏的设计分解成好的。</p>
+  <p class="question"><b>核心问题</b>表应该怎样拆分，才能既不重复又不丢信息？</p>
+  <div class="chips"><span class="chip">约 120 分钟</span><span class="chip">6 节</span><span class="chip">交互：ER 图 · ER 转表 · 三种异常 · 函数依赖检验 · 属性闭包 · 逐级规范化 · 无损分解 · 反规范化代价</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>从需求到 ER 模型</h2>
+<div class="key">设计数据库的第一步是从需求描述中找出<b>实体</b>（需要记录的“东西”，如学生、课程）、实体的<b>属性</b>，以及实体之间的<b>联系</b>（如“学生选修课程”）。联系有<b>基数</b>：一对一（1:1）、一对多（1:N）、多对多（M:N）。把这些画成图，就是<b>实体—联系模型</b>（ER 模型）。它不涉及表和列，便于和不懂数据库的人讨论需求。</div>
+<div class="viz" id="viz-er">
+  <p class="viz-title">选课系统的 ER 图</p>
+  <p class="viz-hint">需求：“学生选修课程并获得成绩；每门课由一位教师讲授，一位教师可以讲多门课；要记录教师的办公室。”点击图中的元素查看说明。</p>
+</div>
+<p>基数来自业务规则，而不是数据：今天每门课恰好只有一位老师，不代表明年不会出现两位老师合上一门课。设计时要问清楚规则本身，因为基数直接决定了表的结构（下一节）。实体和属性的区分有时也取决于需求：如果只需要记录教师的名字，它可以是课程的一个属性；如果还要记录办公室、职称、联系方式，它就应当是一个独立的实体。</p>
+</section>
+
+<section class="sec">
+<h2>ER 模型转换成表</h2>
+<div class="key">转换规则很机械：每个<b>实体</b>变成一张表，实体的标识属性成为主键；<b>1:N 联系</b>不需要新表，在“多”的一侧加一个外键指向“一”的一侧；<b>M:N 联系</b>必须新建一张<b>联系表</b>，包含两边的主键作为外键（合起来作为主键），以及联系自身的属性。</div>
+<div class="viz" id="viz-er2t">
+  <p class="viz-title">把选课 ER 图翻译成表</p>
+  <p class="viz-hint">单步执行。可以切换授课联系的基数，比较 1:N 和 M:N 的不同结果。</p>
+</div>
+<p>为什么 1:N 联系的外键必须放在“多”的一侧？因为每门课只对应一位教师，在 courses 中放一个 teacher_id 列刚好；反过来在 teachers 中放 course_id，一位教师讲多门课就需要一个格子里放多个值，违反了第一范式。M:N 联系两侧都是“多”，放在哪边都不行，只好单独建表。</p>
+<p>约束也是设计的一部分。<code>experiment_registry.py</code> 中登记机器学习实验的表，用 CHECK 约束把“运行中的实验没有指标、成功的实验必须有 0–1 之间的指标”这条业务规则写进了模式：</p>
+<pre data-lang="sql" data-title="experiment_registry.py：把状态规则写进表结构">
+CREATE TABLE runs(
+  id           TEXT PRIMARY KEY NOT NULL,
+  dataset_id   TEXT NOT NULL REFERENCES datasets(id),
+  code_version TEXT NOT NULL,
+  seed         INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('running', 'succeeded')),
+  metric REAL,
+  CHECK((status = 'running'   AND metric IS NULL)
+     OR (status = 'succeeded' AND metric IS NOT NULL AND metric BETWEEN 0 AND 1)));
+</pre>
+</section>
+
+<section class="sec">
+<h2>冗余带来的异常</h2>
+<div class="key">如果把所有信息塞进一张宽表，同一个事实（例如“王老师的办公室在 A301”）会随着每个选课记录重复出现。冗余不只是浪费空间，更麻烦的是三种<b>异常</b>：<b>更新异常</b>——改一个事实要改很多行，漏改一行数据就自相矛盾；<b>插入异常</b>——想记录一个事实，却因为缺少其他信息而无法插入；<b>删除异常</b>——删除一条记录时，意外丢掉了另一个事实。</div>
+<div class="viz" id="viz-anom">
+  <p class="viz-title">一张“万能”宽表</p>
+  <p class="viz-hint">主键是（学号，课程号）。切换四种情况观察问题。</p>
+</div>
+<p>这些异常的根源在于：一张表里混了几个<b>互相独立的事实</b>——学生是谁、课程是什么、谁讲这门课、老师在哪办公、学生考了多少分。每个事实应当只存一次，存在以它的“决定者”为键的表里。下一节用函数依赖把“决定”这个概念说精确。</p>
+</section>
+
+<section class="sec">
+<h2>函数依赖</h2>
+<div class="key">如果表中任意两行只要在属性集 X 上取值相同，在属性集 Y 上取值就一定相同，就说 X <b>函数决定</b> Y，记作 <b>X → Y</b>。例如“学号 → 姓名”：学号相同，姓名必然相同。函数依赖是对<b>业务规则</b>的陈述，适用于表的所有合法实例；某个具体的实例只能<b>否定</b>一个函数依赖，不能证明它。</div>
+<div class="viz" id="viz-fd">
+  <p class="viz-title">在实例上检验函数依赖</p>
+  <p class="viz-hint">选择一个候选的函数依赖 X → Y。红色的两行在 X 上相同、在 Y 上不同，构成反例。</p>
+</div>
+<p>由已知的函数依赖可以推出新的依赖：如果 学号 → 姓名，那么（学号，课程号）→ 姓名；如果 课程号 → 教师、教师 → 办公室，那么 课程号 → 办公室（传递）。一组属性 X 能决定的所有属性，叫 X 的<b>闭包</b> X⁺。如果 X⁺ 包含了表的全部属性，X 就是<b>超键</b>；不含多余属性的超键就是<b>候选键</b>。</p>
+<div class="viz" id="viz-closure">
+  <p class="viz-title">计算属性闭包</p>
+  <p class="viz-hint">已知的函数依赖列在下面。点击属性名选择 X，观察闭包的计算过程。</p>
+</div>
+</section>
+
+<section class="sec">
+<h2>范式：1NF 到 BCNF</h2>
+<div class="key"><b>范式</b>是一组逐级加严的设计标准。<b>1NF</b>：每个格子只放一个不可再分的值。<b>2NF</b>：非主属性不能只依赖候选键的一部分。<b>3NF</b>：非主属性不能传递地依赖于候选键。<b>BCNF</b>：每个非平凡的函数依赖 X → Y，X 都必须是超键——一句话概括就是“每个决定者都是键”。不满足范式时，就沿着违规的函数依赖把表一分为二。</div>
+<div class="viz" id="viz-nf">
+  <p class="viz-title">一步步规范化</p>
+  <p class="viz-hint">单步执行。每一步指出违反范式的函数依赖（橙色），并据此拆表。</p>
+</div>
+<p>拆表必须是<b>无损</b>的：把拆开的表重新自然连接，应当恰好得到原来的表，不多也不少。判断方法：两部分的公共属性必须是其中至少一部分的键。沿着函数依赖 X → Y 拆分（一部分是 X ∪ Y，另一部分是去掉 Y 的其余属性）总是无损的，因为公共属性 X 是第一部分的键。</p>
+<div class="viz" id="viz-lossless">
+  <p class="viz-title">无损分解与有损分解</p>
+  <p class="viz-hint">把同一张表按两种方式拆开再连接回去，比较结果。红色是连接后凭空多出来的行。</p>
+</div>
+<p>BCNF 消除了所有基于函数依赖的冗余，但代价是有时无法<b>保持依赖</b>：上面例子里拆分之后，“（学生，课程）→ 助教”这条规则不再能在任何一张表上用一个约束检查，只能连接之后才能验证。3NF 总能做到无损且保持依赖，所以实践中常以 3NF 为目标。</p>
+</section>
+
+<section class="sec">
+<h2>反规范化与权衡</h2>
+<div class="key">规范化让每个事实只存一次，写入简单、一致性有保障，代价是读取时要把多张表连接起来。在读多写少、连接代价高的场景，可以有意识地<b>反规范化</b>：保存冗余副本（例如在订单表里直接存客户名）、预先算好的汇总表、物化视图。代价是每次写入要同步更新所有副本，而且更新逻辑一旦出错，就会出现第 3 节的异常。</div>
+<div class="viz" id="viz-denorm">
+  <p class="viz-title">什么时候值得反规范化</p>
+  <p class="viz-hint">一个极简的代价模型：规范化的设计读取时要做一次连接，反规范化的设计写入时要同步更新冗余副本。调节参数，看看两条线在哪里交叉。</p>
+</div>
+<p>反规范化应当是测量之后的决定，而不是设计之初的默认选择：先按 3NF 设计，发现具体的查询确实成为瓶颈，再针对它冗余，并用事务、触发器或定期校验保证副本一致。另一个现实是表结构会<b>演化</b>：需求变了要加列、拆表、改约束。上线后的模式变更（迁移）必须同时处理已有数据，并且最好放在一个事务里，失败时整体回滚：</p>
+<pre data-lang="python" data-title="schema_migration.py：加列、回填旧数据、记录版本，一起提交">
+db.execute('BEGIN')
+try:
+    db.execute('ALTER TABLE runs ADD COLUMN code_version TEXT')
+    db.execute('UPDATE runs SET code_version=? WHERE code_version IS NULL', ('unknown',))
+    db.execute('PRAGMA user_version=2')          # 记录模式版本，便于判断迁移是否已做
+    db.execute('COMMIT')
+except Exception:
+    db.execute('ROLLBACK')
+    raise
+</pre>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>ER 模型</b>实体、属性、联系；基数 1:1、1:N、M:N 来自业务规则。</div>
+  <div><b>ER 转表</b>实体 → 表；1:N 在“多”侧加外键；M:N 新建联系表。</div>
+  <div><b>冗余的代价</b>更新异常、插入异常、删除异常：一张表混了多个独立事实。</div>
+  <div><b>函数依赖</b>X → Y：X 相同则 Y 相同；是业务规则，实例只能否定它。</div>
+  <div><b>闭包与键</b>X⁺ 包含全部属性则 X 是超键；最小的超键是候选键。</div>
+  <div><b>范式</b>1NF 原子值；2NF 无部分依赖；3NF 无传递依赖；BCNF 每个决定者都是键。</div>
+  <div><b>无损分解</b>公共属性是某一部分的键；沿函数依赖拆分总是无损的。</div>
+  <div><b>反规范化</b>用写入代价和一致性风险换读取速度；先规范化，测量后再冗余。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>图书馆系统：读者可以借多本书，一本书（具体的一册）在不同时间被不同读者借阅，每次借阅记录借出和归还日期；每本书属于一家出版社。画出 ER 模型的要点并转换成表。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>实体：读者（读者号, 姓名）、图书（书号, 书名）、出版社（社号, 社名）。联系：借阅是读者与图书的 M:N 联系，带属性借出日期、归还日期；属于是图书与出版社的 N:1 联系。表：readers(<u>reader_id</u>, name)；publishers(<u>pub_id</u>, name)；books(<u>book_id</u>, title, pub_id → publishers)；loans(reader_id → readers, book_id → books, out_date, return_date)。注意同一读者可能多次借同一本书，所以 loans 的主键不能只是 (reader_id, book_id)，可以是 (book_id, out_date)，或者加一个独立的 loan_id。</div></details></li>
+  <li><p>表 <code>orders(订单号, 商品号, 商品名, 单价, 数量, 客户号, 客户地址)</code>，主键是（订单号，商品号）。分别举出它的更新异常、插入异常和删除异常。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>更新异常：客户搬家，要修改他所有订单的所有行的客户地址，漏改就出现矛盾；商品调价同理。插入异常：新商品还没有人买过，无法插入（主键中的订单号为空）；新客户还没下单，地址无处记录。删除异常：删除某个商品唯一的一条订单行，这个商品的名称和单价也就丢失了；删除客户唯一的订单，客户的地址也丢失了。</div></details></li>
+  <li><p>关系 R(A, B, C, D, E)，函数依赖 F = {A → B, B → C, CD → E}。计算 {A, D}⁺ 和 {A}⁺，并找出 R 的全部候选键。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>{A, D}⁺：从 {A, D} 开始，A → B 加入 B，B → C 加入 C，CD → E 加入 E，得到 {A, B, C, D, E}，所以 AD 是超键。{A}⁺ = {A, B, C}。A 和 D 没有出现在任何函数依赖的右边，任何键都必须包含它们；而 AD 已经是超键，且去掉任何一个都不是，所以 AD 是唯一的候选键。</div></details></li>
+  <li><p>把第 2 题的 orders 表分解到 3NF，写出各表及其主键。分解结果满足 BCNF 吗？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>函数依赖：商品号 → 商品名, 单价；订单号 → 客户号；客户号 → 客户地址；（订单号, 商品号）→ 数量。分解为：products(<u>商品号</u>, 商品名, 单价)、customers(<u>客户号</u>, 客户地址)、orders(<u>订单号</u>, 客户号)、order_items(<u>订单号</u>, <u>商品号</u>, 数量)。每张表中所有函数依赖的左边都是该表的键，所以也满足 BCNF。注意：如果业务要求记录“下单时的价格”（商品以后可能调价），order_items 应当另存一个成交单价——它和 products.单价 是两个不同的事实，不算冗余。</div></details></li>
+  <li><p>关系 R(A, B, C)，F = {A → B}。分解 {AB, AC} 是无损的吗？{AB, BC} 呢？对有损的分解，构造一个反例实例。<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>{AB, AC}：公共属性 A 是 AB 的键（A → B），所以无损。{AB, BC}：公共属性 B 既不是 AB 的键也不是 BC 的键，有损。反例：R = {(1, x, p), (2, x, q)}。投影得 AB = {(1, x), (2, x)}，BC = {(x, p), (x, q)}，按 B 自然连接得到 {(1,x,p), (1,x,q), (2,x,p), (2,x,q)}，多出了 (1,x,q) 和 (2,x,p) 两行原本不存在的数据。“有损”指的是信息的损失：我们再也分不清哪些组合是真的。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/experiment_registry.py">experiment_registry.py</a> <span class="muted">— 一个完整的小设计：外键、CHECK 约束表达状态规则、事务中的合法状态转移</span></li>
+  <li><a href="代码示例/schema_migration.py">schema_migration.py</a> <span class="muted">— 在事务中加列、回填旧数据并记录模式版本</span></li>
+  <li><a href="代码示例/database_constraints.py">database_constraints.py</a> <span class="muted">— 外键与 CHECK 约束拒绝非法数据（第 1 章）</span></li>
+  <li><b>延伸</b> <span class="muted">— 《数据库系统概念》第 6、7 章（ER 模型与关系数据库设计）；Codd 1971 年关于第二、三范式的论文；William Kent, <i>A Simple Guide to Five Normal Forms in Relational Database Theory</i>（简短清晰，还介绍了 4NF 和 5NF）。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 206,
+    groups: [{ x: 8, y: 10, w: 404, h: 186, label: "从需求到表" }, { x: 422, y: 10, w: 430, h: 186, label: "评价与改进设计" }],
+    nodes: [
+      { s: 1, x: 110, y: 62, t: "从需求到 ER 模型", w: 170 },
+      { s: 2, x: 310, y: 62, t: "ER 模型转换成表", w: 170, cls: "accent" },
+      { s: 3, x: 310, y: 150, t: "冗余带来的异常", w: 170 },
+      { s: 4, x: 530, y: 150, t: "函数依赖", w: 170, cls: "accent" },
+      { s: 5, x: 740, y: 150, t: "范式：1NF 到 BCNF", w: 170, cls: "accent" },
+      { s: 6, x: 740, y: 62, t: "反规范化与权衡", w: 170 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 4, b: 5 }, { a: 5, b: 6 }]
+  });
+
+  /* 2.1 ER 图 */
+  (function () {
+    const host = V.$("#viz-er");
+    const svg = V.svg(host, 790, 248);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const INFO = {
+      stu: "<b>实体：学生</b>。属性有学号、姓名、专业，其中学号能唯一标识一个学生，是<b>标识属性</b>（下划线）。",
+      crs: "<b>实体：课程</b>。课程号是标识属性。注意“讲课的教师”没有写成课程的属性——教师有自己的属性（办公室），所以是独立的实体。",
+      tea: "<b>实体：教师</b>。工号是标识属性，办公室是只属于教师的信息。",
+      enr: "<b>联系：选课</b>（M:N）。一个学生选多门课，一门课有多个学生。成绩既不属于学生也不属于课程，而是属于“某个学生选某门课”这件事，所以是<b>联系的属性</b>。",
+      tch: "<b>联系：授课</b>（1:N）。一位教师可以讲多门课（N），每门课只由一位教师讲（1）。这条规则写在需求里；如果改成“可以多位教师合讲”，就变成 M:N。",
+      score: "<b>成绩</b>是选课联系的属性，挂在菱形上而不是实体上。"
+    };
+    let sel = "enr";
+    function draw() {
+      V.clear(svg);
+      const ent = (id, x, title, attrs) => {
+        const g = V.s("g", { cls: "v-click" }, svg);
+        V.rect(g, x, 70, 150, 32, sel === id ? "hl" : "info", 6);
+        V.text(g, x + 75, 86, title, "sm b");
+        V.rect(g, x, 102, 150, attrs.length * 24 + 10, sel === id ? "hl" : "fill", 0);
+        attrs.forEach((a, i) => { const t = V.text(g, x + 14, 118 + i * 24, a[0], "sm", "start"); if (a[1]) t.setAttribute("text-decoration", "underline"); });
+        g.addEventListener("click", () => { sel = id; draw(); });
+      };
+      const rel = (id, cx, label) => {
+        const g = V.s("g", { cls: "v-click" }, svg);
+        V.s("path", { d: `M${cx - 46},120 L${cx},90 L${cx + 46},120 L${cx},150 Z`, cls: "v-box " + (sel === id ? "hl" : "violet") }, g);
+        V.text(g, cx, 120, label, "sm b");
+        g.addEventListener("click", () => { sel = id; draw(); });
+      };
+      V.line(svg, 170, 120, 199, 120); V.line(svg, 291, 120, 320, 120);
+      V.line(svg, 470, 120, 499, 120); V.line(svg, 591, 120, 620, 120);
+      V.line(svg, 245, 150, 245, 196);
+      ent("stu", 20, "学生", [["学号", 1], ["姓名"], ["专业"]]);
+      ent("crs", 320, "课程", [["课程号", 1], ["课程名"], ["学分"]]);
+      ent("tea", 620, "教师", [["工号", 1], ["姓名"], ["办公室"]]);
+      rel("enr", 245, "选课"); rel("tch", 545, "授课");
+      const g = V.s("g", { cls: "v-click" }, svg);
+      V.s("ellipse", { cx: 245, cy: 216, rx: 40, ry: 18, cls: "v-box " + (sel === "score" ? "hl" : "yellow") }, g);
+      V.text(g, 245, 216, "成绩", "sm b");
+      g.addEventListener("click", () => { sel = "score"; draw(); });
+      [[184, "M"], [306, "N"], [484, "N"], [606, "1"]].forEach(([x, t]) => V.text(svg, x, 108, t, "sm b acc"));
+      V.text(svg, 395, 30, "矩形 = 实体　菱形 = 联系　椭圆 = 联系的属性　M / N / 1 = 基数", "xs mute");
+      V.text(svg, 545, 172, "一位教师讲多门课", "xs mute"); V.text(svg, 545, 188, "一门课只有一位教师", "xs mute");
+      out.innerHTML = INFO[sel];
+    }
+    draw();
+  })();
+
+  /* 2.2 ER → 表 */
+  (function () {
+    const host = V.$("#viz-er2t");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 290);
+    let mn = false;
+    const card = (x, y, w, name, cols, hl) => {
+      V.rect(svg, x, y, w, 28, hl ? "hl" : "info", 6);
+      V.text(svg, x + w / 2, y + 14, name, "sm b mono");
+      V.rect(svg, x, y + 28, w, cols.length * 22 + 6, hl ? "hl" : "fill", 0);
+      cols.forEach((c, i) => {
+        const y0 = y + 28 + 14 + i * 22;
+        const t = V.text(svg, x + 12, y0, c[0], "sm mono" + (c[1] && c[1].includes("PK") ? " b" : ""), "start");
+        if (c[1] && c[1].includes("PK")) t.setAttribute("text-decoration", "underline");
+        if (c[1]) V.text(svg, x + w - 10, y0, c[1], "xs b " + (c[1].includes("FK") ? "acc" : "mute"), "end");
+        if (c[2]) V.rect(svg, x + 2, y0 - 10, w - 4, 20, "hl", 3).setAttribute("fill-opacity", ".35");
+      });
+      return y + 28 + cols.length * 22 + 6;
+    };
+    function steps() {
+      const T = [
+        { text: "第 1 步：实体“学生”变成表 students，标识属性学号成为主键（PK）。" },
+        { text: "第 2 步：实体“课程”变成表 courses。" },
+        { text: "第 3 步：实体“教师”变成表 teachers。" },
+        mn ? { text: "第 4 步：授课是 <b>M:N</b> 联系，两侧都是“多”，新建联系表 teaching(teacher_id, course_id)，两列都是外键，合起来作为主键。" }
+           : { text: "第 4 步：授课是 <b>1:N</b> 联系，在“多”的一侧（courses）加外键 teacher_id，指向 teachers。不需要新表。" },
+        { text: "第 5 步：选课是 M:N 联系，新建联系表 enrollments：student_id 和 course_id 两个外键合起来作为主键，联系的属性 score 也放在这里。完成：" + (mn ? "5" : "4") + " 张表。" }
+      ];
+      return T;
+    }
+    const st = V.stepper(host, { steps: steps(), auto: 1700, render(S, i) {
+      V.clear(svg);
+      const sb = card(20, 10, 200, "students", [["id", "PK"], ["name"], ["major"]], i === 0);
+      let cb = 0;
+      if (i >= 1) cb = card(295, 10, 200, "courses", [["id", "PK"], ["title"], ["credits"]].concat(!mn && i >= 3 ? [["teacher_id", "FK", i === 3]] : []), i === 1);
+      if (i >= 2) card(570, 10, 200, "teachers", [["id", "PK"], ["name"], ["office"]], i === 2);
+      if (i >= 3) {
+        if (!mn) V.arrow(svg, 495, 125, 568, 59, { cls: "acc", elbow: "h" });
+        else {
+          card(470, 180, 220, "teaching", [["teacher_id", "PK FK"], ["course_id", "PK FK"]], i === 3);
+          V.line(svg, 690, 222, 720, 222, "acc"); V.arrow(svg, 720, 222, 720, 112, { cls: "acc" });
+          V.line(svg, 470, 244, 440, 244, "acc"); V.arrow(svg, 440, 244, 440, cb + 2, { cls: "acc" });
+        }
+      }
+      if (i >= 4) {
+        card(120, 180, 240, "enrollments", [["student_id", "PK FK"], ["course_id", "PK FK"], ["score"]], i === 4);
+        V.line(svg, 120, 222, 90, 222, "acc"); V.arrow(svg, 90, 222, 90, sb + 2, { cls: "acc" });
+        V.line(svg, 360, 244, 380, 244, "acc"); V.arrow(svg, 380, 244, 380, cb + 2, { cls: "acc" });
+      }
+    } });
+    V.seg(row, [["1n", "授课 1:N"], ["mn", "授课 M:N"]], "1n", v => { mn = v === "mn"; st.setSteps(steps(), 3); });
+  })();
+
+  /* 2.3 异常 */
+  (function () {
+    const host = V.$("#viz-anom");
+    const row = V.controls(host);
+    const sqlBox = V.h("div", { style: "margin:6px 0" }); host.appendChild(sqlBox);
+    const box = V.h("div", {}); host.appendChild(box);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const COLS = ["学号", "姓名", "课程号", "课程名", "教师", "办公室", "成绩"];
+    const W = [[1, "Lin", "CS101", "Python 编程", "王老师", "A301", 80], [1, "Lin", "CS205", "数据库", "李老师", "B204", 90], [2, "Mei", "CS101", "Python 编程", "王老师", "A301", 95], [3, "Bo", "CS101", "Python 编程", "王老师", "A301", 60], [2, "Mei", "MA110", "线性代数", "张老师", "C110", 70]];
+    let k = "red";
+    V.seg(row, [["red", "冗余"], ["upd", "更新异常"], ["ins", "插入异常"], ["del", "删除异常"]], k, v => { k = v; draw(); });
+    function draw() {
+      V.clear(sqlBox); V.clear(box);
+      const r = V.tableRow(box);
+      let rows = W.map(x => x.slice()), rc = () => "", cc = () => "", sql = null, txt = "";
+      if (k === "red") { cc = (i, j) => (j >= 3 && j <= 5 && rows[i][2] === "CS101") || (j === 1 && rows[i][0] <= 2 && W.filter(x => x[0] === rows[i][0]).length > 1) ? "hl" : ""; txt = "“CS101 是 Python 编程，由王老师讲，王老师在 A301”这个事实存了 3 遍；Lin 和 Mei 的名字也各存了 2 遍。选课的学生越多，重复越多。"; }
+      if (k === "upd") { sql = "UPDATE wide SET 办公室 = 'A405'\nWHERE 学号 = 1 AND 课程号 = 'CS101';   -- 只改了一行"; rows[0][5] = "A405"; cc = (i, j) => j === 5 && rows[i][4] === "王老师" ? (i === 0 ? "ok" : "bad") : ""; txt = "王老师搬到了 A405。正确的做法是修改所有王老师所在的行，但只要有一处遗漏（比如程序只按主键改了一行），表里就同时出现了 A405 和 A301 两个办公室：<code>SELECT DISTINCT 办公室 FROM wide WHERE 教师 = '王老师'</code> 返回两个值，到底哪个是对的？"; }
+      if (k === "ins") { sql = "INSERT INTO wide VALUES (NULL, NULL, 'CS300', '编译原理', '赵老师', 'D101', NULL);\n-- ✗ 主键（学号，课程号）中的学号不能为 NULL"; rows.push([null, null, "CS300", "编译原理", "赵老师", "D101", null]); rc = i => i === 5 ? "bad" : ""; txt = "新开了一门课 CS300，由赵老师讲，但还没有学生选。想把课程信息录入系统却做不到：主键包含学号，没有学生就没有学号。课程这个事实被迫依附在“选课”这个事实上。"; }
+      if (k === "del") { sql = "DELETE FROM wide WHERE 学号 = 2 AND 课程号 = 'MA110';   -- Mei 退选线性代数"; rc = i => i === 4 ? "dim" : ""; txt = "Mei 退选了线性代数，删除这一行之后，表中再也没有任何关于 MA110 的信息：这门课叫什么、谁讲、张老师的办公室在哪——全部随之消失。"; }
+      if (sql) V.codeView(sqlBox, sql, "sql");
+      V.table(r, COLS, rows, { caption: "wide（主键：学号 + 课程号）", rowCls: rc, cellCls: cc });
+      out.innerHTML = txt;
+    }
+    draw();
+  })();
+
+  /* 2.4 函数依赖检验 */
+  (function () {
+    const host = V.$("#viz-fd");
+    const row = V.controls(host);
+    const box = V.h("div", {}); host.appendChild(box);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const COLS = ["学号", "姓名", "课程号", "课程名", "教师", "办公室", "成绩"];
+    const W = [[1, "Lin", "CS101", "Python 编程", "王老师", "A301", 80], [1, "Lin", "CS205", "数据库", "李老师", "B204", 90], [2, "Mei", "CS101", "Python 编程", "王老师", "A301", 95], [3, "Bo", "CS101", "Python 编程", "王老师", "A301", 60], [2, "Mei", "MA110", "线性代数", "张老师", "C110", 70]];
+    const FD = {
+      a: [[0], [1], "学号 → 姓名", "成立：学号相同的行，姓名都相同。这也是业务规则：一个学号只对应一个学生。"],
+      b: [[2], [4], "课程号 → 教师", "成立：业务规则“每门课只由一位教师讲”。"],
+      c: [[4], [5], "教师 → 办公室", "成立：每位教师有一个办公室。"],
+      d: [[3], [6], "课程名 → 成绩", "不成立：前两个红色行课程名都是 Python 编程，成绩却不同。一个反例就足以否定函数依赖。"],
+      e: [[0, 2], [6], "学号, 课程号 → 成绩", "成立：一个学生一门课只有一个成绩。（学号, 课程号）是这张表的主键，主键决定所有属性。"],
+      f: [[1], [0], "姓名 → 学号", "在这个实例上恰好成立（没有重名），但这<b>不是</b>业务规则：完全可能有两个叫 Lin 的学生。实例只能否定函数依赖，不能证明它——设计时要问业务，而不是看数据。"],
+      g: [[0], [2], "学号 → 课程号", "不成立：学号 1 的两行课程号不同（Lin 选了两门课）。"]
+    };
+    let k = "a";
+    V.seg(row, Object.keys(FD).map(x => [x, FD[x][2]]), k, v => { k = v; draw(); });
+    function draw() {
+      const [X, Y, , txt] = FD[k];
+      let bad = [];
+      W.forEach((r1, i) => W.forEach((r2, j) => { if (i < j && X.every(c => r1[c] === r2[c]) && Y.some(c => r1[c] !== r2[c]) && !bad.length) bad = [i, j]; }));
+      V.clear(box);
+      V.table(V.tableRow(box), COLS, W, { caption: "X 列为蓝色，Y 列为橙色", headCls: j => X.includes(j) ? "new" : Y.includes(j) ? "hl" : "", rowCls: i => bad.includes(i) ? "bad" : "", cellCls: (i, j) => bad.includes(i) ? "" : X.includes(j) ? "new" : Y.includes(j) ? "hl" : "" });
+      out.innerHTML = (bad.length ? "<b>✗ 反例</b>：第 " + (bad[0] + 1) + " 行和第 " + (bad[1] + 1) + " 行。" : "<b>✓ 在这个实例上没有反例</b>。") + txt;
+    }
+    draw();
+  })();
+
+  /* 2.4b 属性闭包 */
+  (function () {
+    const host = V.$("#viz-closure");
+    const ATTR = ["学号", "姓名", "课程号", "课程名", "教师", "办公室", "成绩"];
+    const F = [[["学号"], ["姓名"]], [["课程号"], ["课程名", "教师"]], [["教师"], ["办公室"]], [["学号", "课程号"], ["成绩"]]];
+    const fdTxt = f => f[0].join(", ") + " → " + f[1].join(", ");
+    const fds = V.h("p", { class: "muted", style: "margin:4px 0 8px;font-size:14px" }, "F = { " + F.map(fdTxt).join("；") + " }"); host.appendChild(fds);
+    const row = V.controls(host);
+    const box = V.h("div", {}); host.appendChild(box);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let X = new Set(["课程号"]);
+    const btns = {};
+    ATTR.forEach(a => { btns[a] = V.button(row, a, () => { X.has(a) ? X.delete(a) : X.add(a); draw(); }); });
+    const closure = S => { const C = new Set(S); let ch = true; while (ch) { ch = false; F.forEach(([l, r]) => { if (l.every(a => C.has(a)) && r.some(a => !C.has(a))) { r.forEach(a => C.add(a)); ch = true; } }); } return C; };
+    function draw() {
+      ATTR.forEach(a => btns[a].classList.toggle("primary", X.has(a)));
+      V.clear(box);
+      const C = new Set(X), lines = [["初始", "X = { " + [...X].join(", ") + " }", ""]];
+      let ch = true;
+      while (ch) { ch = false; F.forEach(f => { const [l, r] = f; if (l.every(a => C.has(a)) && r.some(a => !C.has(a))) { const add = r.filter(a => !C.has(a)); add.forEach(a => C.add(a)); lines.push(["用 " + fdTxt(f), "加入 " + add.join(", "), "ok"]); ch = true; } }); }
+      if (lines.length === 1) lines.push(["—", "没有左边被 X 包含的函数依赖，闭包就是 X 本身", ""]);
+      V.table(V.tableRow(box), ["步骤", "结果"], lines.map(l => [l[0], l[1]]), { caption: "计算过程：反复寻找左边已在闭包中的函数依赖", rowCls: i => lines[i][2] });
+      const all = C.size === ATTR.length;
+      const minimal = all && [...X].every(a => { const Y = new Set(X); Y.delete(a); return closure(Y).size < ATTR.length; });
+      out.innerHTML = "X⁺ = { " + ATTR.filter(a => C.has(a)).join(", ") + " }。" + (all ? (minimal ? "<b>X 是候选键</b>：闭包包含全部 7 个属性，而且去掉任何一个属性都不行。" : "<b>X 是超键</b>，但不是候选键：去掉其中某些属性后仍然能决定全部属性。") : "缺少 " + ATTR.filter(a => !C.has(a)).join("、") + "，X 不是超键。") + (X.size === 1 && X.has("课程号") ? " 试试选择“学号 + 课程号”。" : "");
+    }
+    draw();
+  })();
+
+  /* 2.5 逐级规范化 */
+  (function () {
+    const host = V.$("#viz-nf");
+    const box = V.h("div", {}); host.appendChild(box);
+    const steps = [
+      { text: "<b>不满足 1NF</b>：“课程”一格里放了多个值。这样的表无法用 WHERE 课程 = 'CS205' 精确查找，也无法给单门课记成绩。修正：每门课单独一行。", T: [["学号, 姓名, 课程（多值）", ["学号", "姓名", "课程"], [[1, "Lin", "CS101, CS205"], [2, "Mei", "CS101, MA110"], [3, "Bo", "CS101"]], { cc: (i, j) => j === 2 && i < 2 ? "hl" : "" }]] },
+      { text: "<b>1NF，但不满足 2NF</b>：候选键是（学号, 课程号），而 <b>学号 → 姓名</b> 只依赖键的一部分（部分依赖），课程名、教师、办公室也只依赖课程号。修正：把部分依赖拆出去。", T: [["enroll_wide", ["学号", "姓名", "课程号", "课程名", "教师", "办公室", "成绩"], [[1, "Lin", "CS101", "Python 编程", "王老师", "A301", 80], [1, "Lin", "CS205", "数据库", "李老师", "B204", 90], [2, "Mei", "CS101", "Python 编程", "王老师", "A301", 95], [2, "Mei", "MA110", "线性代数", "张老师", "C110", 70], [3, "Bo", "CS101", "Python 编程", "王老师", "A301", 60]], { hc: j => j === 1 || (j >= 3 && j <= 5) ? "hl" : "" }]] },
+      { text: "<b>2NF，但不满足 3NF</b>：courses 中 <b>课程号 → 教师 → 办公室</b>，办公室传递地依赖于键（传递依赖）。王老师的办公室仍然存了两遍。修正：把 教师 → 办公室 拆出去。", T: [["students", ["学号", "姓名"], [[1, "Lin"], [2, "Mei"], [3, "Bo"]], {}], ["enrollments", ["学号", "课程号", "成绩"], [[1, "CS101", 80], [1, "CS205", 90], [2, "CS101", 95], [2, "MA110", 70], [3, "CS101", 60]], {}], ["courses", ["课程号", "课程名", "教师", "办公室"], [["CS101", "Python 编程", "王老师", "A301"], ["CS205", "数据库", "李老师", "B204"], ["MA110", "线性代数", "张老师", "C110"], ["CS102", "数据结构", "王老师", "A301"]], { hc: j => j === 3 ? "hl" : "" }]] },
+      { text: "<b>3NF</b>（这里同时也是 BCNF）：每张表中，每个函数依赖的左边都是这张表的键。每个事实只存一次：王老师的办公室只出现在 teachers 中。第 3 节的三种异常全部消失。", T: [["students", ["学号", "姓名"], [[1, "Lin"], [2, "Mei"], [3, "Bo"]], {}], ["enrollments", ["学号", "课程号", "成绩"], [[1, "CS101", 80], [1, "CS205", 90], [2, "CS101", 95], [2, "MA110", 70], [3, "CS101", 60]], {}], ["courses", ["课程号", "课程名", "教师"], [["CS101", "Python 编程", "王老师"], ["CS205", "数据库", "李老师"], ["MA110", "线性代数", "张老师"], ["CS102", "数据结构", "王老师"]], {}], ["teachers", ["教师", "办公室"], [["王老师", "A301"], ["李老师", "B204"], ["张老师", "C110"]], { rc: () => "ok" }]] },
+      { text: "<b>3NF 但不是 BCNF 的例子</b>：辅导安排表，规则是“每个学生每门课有一位助教”（学生, 课程 → 助教），“每位助教只辅导一门课”（<b>助教 → 课程</b>）。助教不是键，所以违反 BCNF：“小周辅导 Python”存了两遍。但课程是主属性（属于候选键），所以满足 3NF。", T: [["tutoring（候选键：学生 + 课程）", ["学生", "课程", "助教"], [["Lin", "Python", "小周"], ["Mei", "Python", "小周"], ["Lin", "数据库", "小吴"], ["Bo", "Python", "小郑"]], { hc: j => j >= 1 ? "hl" : "", cc: (i, j) => j >= 1 && i < 2 ? "hl" : "" }]] },
+      { text: "<b>BCNF</b>：沿 助教 → 课程 拆分。两张表都满足 BCNF，而且分解是无损的（公共属性助教是 ta_course 的键）。代价：“每个学生每门课只有一位助教”这条规则无法再在单张表上用约束保证了——这就是 BCNF 有时无法<b>保持依赖</b>。", T: [["ta_course", ["助教", "课程"], [["小周", "Python"], ["小吴", "数据库"], ["小郑", "Python"]], { rc: () => "ok" }], ["student_ta", ["学生", "助教"], [["Lin", "小周"], ["Mei", "小周"], ["Lin", "小吴"], ["Bo", "小郑"]], { rc: () => "ok" }]] }
+    ];
+    V.stepper(host, { steps, auto: 2600, render(S) {
+      V.clear(box);
+      const r = V.tableRow(box);
+      S.T.forEach(([cap, cols, rows, o]) => V.table(r, cols, rows, { caption: cap, headCls: o.hc, cellCls: o.cc, rowCls: o.rc }));
+    } });
+  })();
+
+  /* 2.5b 无损分解 */
+  (function () {
+    const host = V.$("#viz-lossless");
+    const row = V.controls(host);
+    const box = V.h("div", {}); host.appendChild(box);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const R = [["Lin", "CS101", 80, "王老师"], ["Mei", "CS101", 95, "王老师"], ["Lin", "CS205", 90, "李老师"], ["Mei", "MA110", 70, "王老师"]];
+    const COLS = ["学生", "课程号", "成绩", "教师"];
+    let k = "good";
+    V.seg(row, [["good", "按 课程号 → 教师 拆分"], ["bad", "按 教师 拆分（错误）"]], k, v => { k = v; draw(); });
+    const uniq = rows => { const s = new Set(); return rows.filter(r => { const key = JSON.stringify(r); if (s.has(key)) return false; s.add(key); return true; }); };
+    function draw() {
+      V.clear(box);
+      const r = V.tableRow(box);
+      V.table(r, COLS, R, { caption: "原表（王老师在这里讲两门课）" });
+      let A, B, AC, BC, joined;
+      if (k === "good") {
+        AC = ["学生", "课程号", "成绩"]; BC = ["课程号", "教师"];
+        A = uniq(R.map(x => [x[0], x[1], x[2]])); B = uniq(R.map(x => [x[1], x[3]]));
+        joined = []; A.forEach(a => B.forEach(b => { if (a[1] === b[0]) joined.push([a[0], a[1], a[2], b[1]]); }));
+      } else {
+        AC = ["学生", "成绩", "教师"]; BC = ["教师", "课程号"];
+        A = uniq(R.map(x => [x[0], x[2], x[3]])); B = uniq(R.map(x => [x[3], x[1]]));
+        joined = []; A.forEach(a => B.forEach(b => { if (a[2] === b[0]) joined.push([a[0], b[1], a[1], a[2]]); }));
+      }
+      V.table(r, AC, A, { caption: "R1" }); V.table(r, BC, B, { caption: "R2" });
+      const isOrig = j => R.some(x => JSON.stringify(x) === JSON.stringify(j));
+      V.table(r, COLS, joined, { caption: "R1 ⋈ R2（" + joined.length + " 行）", rowCls: (i, j) => isOrig(j) ? "ok" : "bad" });
+      const extra = joined.filter(j => !isOrig(j)).length;
+      out.innerHTML = k === "good" ? "公共属性是<b>课程号</b>，它是 R2 的键（课程号 → 教师），所以每一行 R1 恰好匹配 R2 中的一行，连接结果与原表完全相同：<b>无损</b>。"
+        : `公共属性是<b>教师</b>，它既不是 R1 的键也不是 R2 的键。王老师在 R2 中对应两门课，R1 中王老师的每一行都会和两门课各配一次，凭空多出 <b>${extra}</b> 行（红色）。我们再也分不清 Lin 的 80 分是哪门课的：<b>有损</b>——多出来的行恰恰意味着信息丢失了。`;
+    }
+    draw();
+  })();
+
+  /* 2.6 反规范化代价 */
+  (function () {
+    const host = V.$("#viz-denorm");
+    const row = V.controls(host);
+    let J = 4, K = 20;
+    V.slider(row, "连接使读取慢几倍", 1, 10, J, 0.5, v => { J = v; draw(); }, v => v + " 倍");
+    V.slider(row, "每次写入要同步的冗余副本数", 1, 100, K, 1, v => { K = v; draw(); });
+    const ch = V.chart(host, { w: 790, h: 280, margin: { r: 20 }, endLabels: false, x: { min: 0, max: 100, label: "读操作所占比例（%）", name: "读比例", ticks: [0, 20, 40, 60, 80, 100], tipFmt: v => v.toFixed(0) + "%" }, y: { min: 0, max: 20, label: "平均每次操作的代价（单位：一次简单读）", tipFmt: v => v.toFixed(2) } });
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function draw() {
+      const W = 2, cu = 0.1;
+      const norm = p => (p / 100) * J + (1 - p / 100) * W, den = p => (p / 100) * 1 + (1 - p / 100) * (W + K * cu);
+      const xs = V.range(101);
+      const st = Math.max(J, W + K * cu) > 10 ? 4 : 2, ym = Math.ceil(Math.max(J, W + K * cu) * 1.1 / st) * st;
+      ch.rescale(null, { max: ym, ticks: V.range(ym / st + 1).map(i => i * st) });
+      ch.update([{ name: "规范化（读要连接）", slot: 1, pts: xs.map(p => [p, norm(p)]) }, { name: "反规范化（写要同步副本）", slot: 2, pts: xs.map(p => [p, den(p)]) }]);
+      const num = K * cu, den2 = (J - 1) + K * cu;
+      const pStar = num / den2 * 100;
+      out.innerHTML = `交叉点：读操作占 <b>${pStar.toFixed(0)}%</b>。读比例高于它时反规范化更划算，低于它时规范化更划算。模型假设：一次写入代价为 2，每个冗余副本额外增加 0.1。这个模型没有计入的成本——副本不一致的风险、更复杂的写入代码——往往才是决定性的。`;
+      V.line(ch.gData, ch.fx(pStar), ch.fy(0), ch.fx(pStar), ch.fy(ym), "thin dash");
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

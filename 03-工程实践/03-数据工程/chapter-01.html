@@ -1,0 +1,834 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 章 数据格式与存储 · 数据工程 · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+<style>
+.hbar { display: grid; grid-template-columns: 150px 1fr 90px; gap: 6px 10px; align-items: center; font-size: 13.5px; }
+.hbar .bar { height: 18px; border-radius: 0 4px 4px 0; background: var(--blue); min-width: 2px; }
+.hbar .v { font-family: var(--mono); font-size: 12.5px; color: var(--text-2); }
+.hbar-title { font-size: 13px; font-weight: 700; margin: 4px 0 8px; color: var(--text-2); }
+.bytes { display: flex; flex-wrap: wrap; gap: 3px; }
+.bytes span { font: 12.5px/1 var(--mono); padding: 5px 5px 4px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); text-align: center; min-width: 22px; }
+.bytes span small { display: block; font-size: 10.5px; color: var(--text-3); margin-top: 3px; }
+.bytes span.s { background: var(--hl-soft); border-color: var(--hl); } .bytes span.e { background: var(--info-soft); border-color: var(--blue); }
+.bytes span.bad { background: var(--bad-soft); border-color: var(--bad); color: var(--bad); }
+.bytes span.dim { opacity: .45; }
+.btbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+.btbl td { padding: 7px 8px; border-top: 1px solid var(--border); vertical-align: top; }
+.btbl td:first-child { width: 120px; color: var(--text-2); white-space: nowrap; }
+.btbl td.n { width: 76px; white-space: nowrap; text-align: right; font-family: var(--mono); color: var(--text-2); }
+.bits { font: 12.5px var(--mono); letter-spacing: .5px; margin-top: 6px; }
+.bits .s { color: var(--hl); font-weight: 700; } .bits .e { color: var(--blue); font-weight: 700; } .bits .m { color: var(--text-2); }
+.filev { font: 12.5px/1.55 var(--mono); white-space: pre-wrap; word-break: break-all; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; background: var(--surface); min-height: 60px; }
+.filev .cut { opacity: .28; text-decoration: line-through; }
+.recs { list-style: none; margin: 6px 0 0; padding: 0; font-size: 13px; }
+.recs li { padding: 2px 0; } .recs .ok::before { content: "✓ "; color: var(--ok); font-weight: 700; }
+.recs .warn2::before { content: "⚠ "; color: var(--hl); font-weight: 700; } .recs .warn2 { color: var(--hl); }
+.recs .lost::before { content: "✗ "; color: var(--text-3); } .recs .lost { color: var(--text-3); }
+.fmt3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.fmt3 h5 { margin: 0 0 6px; font-size: 13px; }
+.enc-in { width: 100%; box-sizing: border-box; font: 15px var(--mono); padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); }
+@media (max-width: 760px) { .fmt3 { grid-template-columns: 1fr; } .hbar { grid-template-columns: 110px 1fr 80px; } }
+</style>
+</head>
+<body data-page="chapter" data-course="03" data-chapter="1">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">数据工程 · 第 1 章</p>
+  <h1>数据格式与存储</h1>
+  <p class="lead">训练一个模型，同一份数据要被读几十遍。同样 10000 张小图，存成 CSV 是 22 MB、读一遍要一秒多；存成二进制是 7.8 MB、读一遍只要 3 毫秒。这一章从字节讲起：文本和二进制差在哪里，CSV、JSON、JSONL 各有什么坑，分析用的格式为什么按列存，压缩算法怎样选，几十 GB 的数据集怎样切成分片、边读边打乱，最后是处理中文数据绕不开的字符编码。用到两份数据：FashionMNIST 的图片，和从本站课件里抽出来的 4872 个段落，后者也是这门课三章共用的数据集。</p>
+  <p class="question"><b>核心问题</b>同样的数据换一种存法，大小和读取速度为什么能差几十倍？</p>
+  <div class="chips"><span class="chip">约 90 分钟</span><span class="chip">6 节</span><span class="chip">交互：四种存法 · 一个数的字节 · 三种格式与断电 · 按行与按列 · 压缩率与速度 · 打乱的读法 · 编码与乱码</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>文本与二进制</h2>
+<div class="key">文件里只有字节。<b>文本格式</b>把数字写成一个个字符：255 是 <code>32 35 35</code> 三个字节，读的时候要逐个字符解析回数字。<b>二进制格式</b>直接存数字在内存里的样子：255 就是一个字节 <code>ff</code>，读的时候几乎原样搬进内存。文本的好处是人能直接看、什么工具都能打开；代价是更大、更慢，浮点数还可能读不回原来的值。</div>
+<p>text_vs_binary.py 把 FashionMNIST 测试集的 10000 张图（每张 28×28 个像素，每个像素一个字节）存成四种格式，再分别读回来。先看原始文件：它本身就是一种很简单的二进制格式，叫 IDX。</p>
+<pre data-lang="out" data-title="text_vs_binary.py 的输出（第 1、2 部分）">1) 原始文件的开头 16 个字节（IDX 格式）
+   00 00 08 03 00 00 27 10 00 00 00 1c 00 00 00 1c
+   魔数 00 00 08 03：类型 08 = 无符号字节，03 = 三维；然后三个大端整数 10000、28、28
+
+2) 同样 10000 张图，四种存法
+   存法                 大小   读入时间   读回来和原图一样吗
+   CSV 文本         22.21 MB    1152 ms   一样
+   PNG 图片（zip）   6.10 MB     931 ms   一样
+   .npy 二进制       7.84 MB       3 ms   一样
+   .npy + gzip       4.38 MB      28 ms   一样
+   原始像素一共 7.84 MB（7840000 个字节）</pre>
+<pre data-lang="py" data-title="text_vs_binary.py：读 IDX 文件">def read_idx(path):
+    """IDX 格式：4 字节魔数（第 3 字节是类型，第 4 字节是维数），
+    每一维的长度是一个 4 字节大端整数，然后就是数据本身。"""
+    with open(path, "rb") as f:
+        data = f.read()
+    zero, dtype, ndim = struct.unpack("&gt;HBB", data[:4])
+    dims = struct.unpack("&gt;" + "I" * ndim, data[4:4 + 4 * ndim])
+    body = np.frombuffer(data, np.uint8, offset=4 + 4 * ndim)
+    return data[:4 + 4 * ndim], body.reshape(dims)</pre>
+<p>开头 16 个字节就是全部的“说明书”：<code>00 00 27 10</code> 是十六进制的 10000，<code>00 00 00 1c</code> 是 28。之后的 7840000 个字节就是像素，一个不多一个不少，所以 <code>np.frombuffer</code> 不用解析，直接把这段内存当成数组用。.npy 也是同样的思路，只在前面多了 128 字节的头，所以文件是 7.84 MB，读一遍 3 毫秒。</p>
+<div class="viz" id="viz-store">
+  <p class="viz-title">四种存法</p>
+  <p class="viz-hint">同样 10000 张图。上面是文件大小，下面是读回内存的时间，都来自上面这次运行。灰色竖线是原始像素的大小 7.84 MB。</p>
+</div>
+<p>CSV 大了将近 3 倍、慢了几百倍：每个像素平均要写 2.83 个字符，读的时候 Python 要切分 785 万个字符串、再逐个转成整数。PNG 是压缩过的图片格式，总大小比原始像素还小，可是每张图都要单独解码一次，一万次解码加起来将近 1 秒；每个 PNG 文件还有几十字节的文件头，图越小，这部分越不划算，所以它反而比 .npy 再整体压缩一次（.npy + gzip）大。</p>
+<pre data-lang="out" data-title="text_vs_binary.py 的输出（第 3、4 部分）">3) 一个像素在 CSV 里占几个字节
+   CSV 一共 22206071 字节，存了 7850000 个数，平均每个数 2.83 字节
+   （每个数写成 1 到 3 位数字，再加一个逗号或换行）
+   其中值为 0 的像素占 50%，在 CSV 里只要“0,”两个字节；255 要“255,”四个字节
+
+4) 浮点数：文本要写多少位才能原样读回来
+   %.4f     70.0 KB  读回来完全一样的有     7 / 10000
+   %.6f     90.0 KB  读回来完全一样的有  1072 / 10000
+   %.9g    113.3 KB  读回来完全一样的有 10000 / 10000
+   float32 二进制 40.0 KB，总是完全一样
+   例如第一个数：二进制 e7 d3 cb 3f，%.4f 写成 1.5924，%.9g 写成 1.59240425</pre>
+<div class="viz" id="viz-bytes">
+  <p class="viz-title">一个数的字节</p>
+  <p class="viz-hint">输入一个数，看它写成文本和存成二进制各是哪几个字节。float32 下面的三种颜色分别是符号位、指数、尾数；“实际存下的值”是这 4 个字节精确表示的十进制数。</p>
+</div>
+<p>浮点数更麻烦。float32 只有 24 位有效的二进制位，0.1 这样的数本来就存不准，实际存下的是 0.100000001490116…。写成文本时，<code>%.4f</code> 只保留 4 位小数，10000 个数里只有 7 个能原样读回来；要保证每个 float32 都能读回原值，需要 9 位有效数字（float64 要 17 位）。这时文本比二进制大了将近 3 倍。日志里用 <code>%.4f</code> 打印损失没问题，但如果拿这些文本去恢复模型权重或者对比两次实验的结果，就会出现莫名其妙的差别。</p>
+<div class="tip">文本格式适合给人看的东西：配置、日志、小表格、实验结果汇总。成批的数值（图片、特征、嵌入向量、模型权重）用二进制：NumPy 的 .npy、PyTorch 的 .pt、专门存张量的 safetensors。二进制格式一定要有头部说明数据类型、形状和字节序，否则读的人只能猜。</div>
+</section>
+
+<section class="sec">
+<h2>CSV、JSON 与 JSONL</h2>
+<div class="key"><b>CSV</b> 用逗号分隔字段、换行分隔记录；字段里有逗号、引号或换行时，要用双引号括起来，引号本身写两遍；所有值都是字符串。<b>JSON</b> 能表示数字、字符串、列表和嵌套的对象，但整个文件是一个整体，必须完整读完才能解析。<b>JSONL</b>（每行一个 JSON）兼顾两者：每一行独立，可以逐行读、往后追加，坏了一行不影响别的行。机器学习里的文本数据集，大多是 JSONL。</div>
+<p>这一节开始用这门课自己的数据集。make_dataset.py 从本站“计算机科学基础”和“PyTorch”两个大类的 53 个章节页里，抽出所有的段落、列表项、表格单元格和提示框，每一条记下这些字段：</p>
+<table>
+  <thead><tr><th>字段</th><th>含义</th><th>例子</th></tr></thead>
+  <tbody>
+    <tr><td>id</td><td>编号，从 0 开始</td><td>280</td></tr>
+    <tr><td>category、course、chapter</td><td>大类、课程、第几章</td><td>计算机科学基础、程序设计-Python与C++、3</td></tr>
+    <tr><td>section</td><td>所在小节的标题</td><td>不可变序列：tuple 与 str</td></tr>
+    <tr><td>kind</td><td>段落类型：p 正文、li 列表项、td 表格、key 要点框……</td><td>td</td></tr>
+    <tr><td>text</td><td>原样抽出来的文字</td><td><code>s.split(",")、",".join(xs)</code></td></tr>
+  </tbody>
+</table>
+<p>抽取时没有做任何清洗，多余的空白、只有几个字的碎片、重复的段落都原样留着，第 2 章再来处理。formats_demo.py 把这 4872 条存成三种格式：</p>
+<pre data-lang="out" data-title="formats_demo.py 的输出（第 1 到 4 部分）">1) 4872 段文字，三种格式的大小
+   p.csv   1.01 MB
+   p.json  1.42 MB
+   p.jsonl 1.41 MB
+   正文本身 0.66 MB；JSON 和 JSONL 每一行都重复写一遍 7 个字段名
+
+2) 第 280 段：正文里有逗号和双引号
+   CSV   │280,3,"s.split("","")、"","".join(xs)"
+   JSONL │{"id": 280, "chapter": 3, "text": "s.split(\",\")、\",\".join(xs)"}
+   第 1435 段：从网页抽出来时带着换行和缩进
+   CSV   │1435,1,"
+   CSV   │  这正是下一章加法器电路做的事：异或门算本位、与门算进位。"
+   JSON  │"\n  这正是下一章加法器电路做的事：异或门算本位、与门算进位。"
+
+3) 用 line.split(',') 自己切 CSV
+   文件有 5134 行（数据只有 4872 条），切出来字段数不等于 7 的有 420 行
+
+4) 类型：CSV 里一切都是字符串
+   原来：chapter = 1，读回来：chapter = '1'
+   邮编、学号这类以 0 开头的编号，交给 int() 或者表格软件，'007' 就变成了 7
+   JSON 区分数字和字符串：{"chapter": 1, "code": "007"}
+   但 Python 会写出不合规的 JSON：{"loss": NaN}（标准里没有 NaN，别的语言会拒绝读）
+   加 allow_nan=False 就会当场报错：
+     ValueError: Out of range float values are not JSON compliant: nan</pre>
+<p>CSV 最小，因为字段名只在第一行写一次；JSON 和 JSONL 每条记录都重复写一遍字段名，整个文件是正文本身的两倍多。CSV 的规则看起来简单，真写起来全是例外：第 280 段的引号要写成两个，第 1435 段带着换行，一条记录跨了两行。4872 条记录占了 5134 行，用 <code>line.split(',')</code> 自己切，420 行切错。</p>
+<div class="viz" id="viz-csv">
+  <p class="viz-title">三种格式与断电</p>
+  <p class="viz-hint">上面：改一改正文，看同一条记录在 CSV 和 JSONL 里怎样写，试试加上逗号、引号和换行（用 \n 表示）。下面：六条真实的记录分别存成三种文件，拖动滑块模拟“写到一半断电”，看每种文件还能读回几条。</p>
+</div>
+<pre data-lang="out" data-title="formats_demo.py 的输出（第 5、6 部分）">5) 文件写到一半断电：只留下前 60% 的字节
+   p.json  一条也读不出来：JSONDecodeError
+   p.jsonl 读出 3012 条
+   p.csv   读出 3074 条；最后一条的正文 15 字，原来有 225 字，没有任何报错
+
+6) 读入整份文件的时间（取三次里最快的）
+   p.csv    10.8 ms
+   p.json    6.6 ms
+   p.jsonl  14.6 ms</pre>
+<p>只剩前 60% 的字节时，三种格式的表现完全不同。JSON 少了结尾的 <code>]</code>，整个文件一条也读不出来。JSONL 丢掉最后半行，前面 3012 条完好无损。最危险的是 CSV：它读出了 3074 条，没有任何报错，可是最后一条的正文只剩 15 个字，原来有 225 个字。数据悄悄地坏了，而程序照常往下跑。</p>
+<pre data-lang="py" data-title="formats_demo.py：逐行读 JSONL，坏掉的行跳过">def read_jsonl(text):
+    out = []
+    for line in text.split("\n"):
+        if line:
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass                     # 坏掉的一行跳过，别的行不受影响
+    return out</pre>
+<div class="warn">CSV 一定要用 <code>csv</code> 模块读写，不要自己切逗号。另外，“CSV”其实没有统一的标准：分隔符可能是逗号、分号或制表符，引号和换行的处理各家不同，Excel 打开时还会把 007 变成 7、把长数字变成科学计数法、按系统的编码去猜中文。交换数据时，最好约定好方言，或者干脆用 JSONL。</div>
+<div class="tip">怎么选：字段简单、要给人和表格软件看的，用 CSV；带长文本、嵌套结构、要逐条追加的，用 JSONL；一次读完的配置，用 JSON（或者 YAML、TOML）。JSON 还有一个坑：Python 会把 NaN 写成不合规的 <code>NaN</code>，存实验结果时加上 <code>allow_nan=False</code>，让问题当场暴露。</div>
+</section>
+
+<section class="sec">
+<h2>按行存还是按列存</h2>
+<div class="key"><b>按行存</b>把一条记录的所有字段放在一起，适合“一次读写一整条记录”；<b>按列存</b>把同一列的值放在一起，适合“只看几列、扫很多行”的分析。按列存还有两个好处：同一列的值彼此相似，压缩得更好；每一块可以记下最小值和最大值，查询时整块跳过。Parquet、ORC，以及 Arrow 的内存格式，都是按列存的。</div>
+<p>mcol.py 从零写了一个极简的列式格式，一百来行。每 500 行分成一个<b>行组</b>；行组里每一列单独编码、单独压缩：整数直接存 4 字节，不同取值不超过 255 个的字符串列用<b>字典编码</b>（先存一张取值表，每个值只存 1 个字节的编号），其余字符串先存长度、再存字节。文件末尾是一段 JSON，记着每一块在文件里的位置、大小，以及最小值和最大值。</p>
+<pre data-lang="py" data-title="mcol.py：编码一列、写文件">def encode(values, typ):
+    """把一列值变成字节。返回（编码方式, 字节）。"""
+    if typ == "int":
+        return "plain", np.asarray(values, np.int32).tobytes()
+    distinct = sorted(set(values))
+    if len(distinct) &lt;= 255:        # 字典编码：先存字典，每个值只存 1 个字节的编号
+        index = {v: i for i, v in enumerate(distinct)}
+        head = json.dumps(distinct, ensure_ascii=False).encode("utf-8")
+        codes = np.array([index[v] for v in values], np.uint8).tobytes()
+        return "dict", struct.pack("&lt;I", len(head)) + head + codes
+    data = [v.encode("utf-8") for v in values]    # 普通字符串：先存长度，再存字节
+    lengths = np.array([len(b) for b in data], np.int32).tobytes()
+    return "plain", lengths + b"".join(data)
+
+def write(path, rows, schema, group_rows=500, level=6):
+    """schema 是 [(列名, "int" 或 "str"), ...]。"""
+    meta = {"schema": schema, "groups": []}
+    with open(path, "wb") as f:
+        f.write(MAGIC)
+        for g0 in range(0, len(rows), group_rows):
+            chunk = rows[g0:g0 + group_rows]
+            group = {"rows": len(chunk), "cols": {}}
+            for name, typ in schema:
+                vals = [r[name] for r in chunk]
+                enc, raw = encode(vals, typ)
+                data = zlib.compress(raw, level)
+                col = {"offset": f.tell(), "size": len(data), "enc": enc}
+                if typ == "int" or enc == "dict":   # 长文本的最小、最大值没用，不记
+                    col["min"], col["max"] = min(vals), max(vals)
+                group["cols"][name] = col
+                f.write(data)
+            meta["groups"].append(group)
+        footer = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+        f.write(footer + struct.pack("&lt;I", len(footer)) + MAGIC)</pre>
+<p>读的时候先跳到文件末尾读出这段 JSON，之后只读需要的列；如果查询条件是“某一列等于某个值”，先拿这个值和每个行组的最小值、最大值比一比，不可能有的行组整组跳过：</p>
+<pre data-lang="py" data-title="mcol.py：Reader.scan">    def scan(self, columns, where=None):
+        """读出 columns 这几列。where = (列名, 值)：只要这一列等于这个值的行。"""
+        for group in self.meta["groups"]:
+            if where:
+                st = group["cols"][where[0]]
+                if "min" in st and not st["min"] &lt;= where[1] &lt;= st["max"]:
+                    self.skipped += 1    # 最小值和最大值说明这一组里不可能有，跳过
+                    continue
+            need = list(dict.fromkeys(columns + ([where[0]] if where else [])))
+            data = {name: self._column(group, name) for name in need}
+            for i in range(group["rows"]):
+                if where and data[where[0]][i] != where[1]:
+                    continue
+                yield {name: data[name][i] for name in columns}</pre>
+<pre data-lang="out" data-title="columnar_demo.py 的输出">1) 4872 行，每 500 行一个行组，共 10 组
+   JSONL 1411 KB，mcol 326 KB（其中文件尾 6.8 KB）
+   mcol 里每一列占多少（压缩以后）：
+     id           7.2 KB   整数
+     category     0.4 KB   字典编码
+     course       0.7 KB   字典编码
+     chapter      0.4 KB   整数
+     section      8.5 KB   字典编码
+     kind         2.2 KB   字典编码
+     text       299.8 KB   普通字符串
+
+2) 问题一：每门课各有多少段？（只需要 course 这一列）
+   JSONL 读 1411 KB，20.1 ms；mcol 读 7.5 KB，1.1 ms；结果一样：True
+
+3) 问题二：操作系统课里所有“要点”框的正文（要 course、kind、text 三列）
+   原来的顺序     跳过  5 / 10 个行组，读 168.8 KB / 326 KB，找到 39 段
+   按 course 排序 跳过  8 / 10 个行组，读  79.8 KB / 328 KB，找到 39 段
+   打乱顺序       跳过  0 / 10 个行组，读 356.5 KB / 409 KB，找到 39 段
+   （JSONL 不管怎样都要读完 1411 KB）
+
+4) 同样用 zlib 压缩（级别 6）：整个 JSONL 文件压一次，和按列分块压缩比
+   JSONL 整个压缩 347 KB，mcol 326 KB</pre>
+<div class="viz" id="viz-col">
+  <p class="viz-title">按行与按列</p>
+  <p class="viz-hint">12 条真实的记录，每 3 条一个行组（示意，方块宽度不按比例）。选一个查询，橙色是要读的部分，灰色斜线是整组跳过的部分；换一种存放顺序，看每个行组 course 列的最小值、最大值怎样变。</p>
+</div>
+<p>问题一只要 course 一列：JSONL 必须把 1411 KB 全部读完、解析完，mcol 读 7.5 KB 就够了，其中 6.8 KB 还是文件尾。问题二要三列，按列存省下的主要是不用读 section、id 这些用不到的列。最小值、最大值能不能帮上忙，取决于数据的顺序：按课程名排好序时，“操作系统”只落在两个行组里，跳过 8 组，只读 79.8 KB；原来的顺序里同一门课的段落挨在一起，但课程名不是按字母顺序排的，好几个行组的范围恰好把“操作系统”包了进去，只跳过 5 组；完全打乱以后，每个行组里什么课都有，一组也跳不过。</p>
+<p>顺序还影响压缩。打乱以后的文件从 326 KB 涨到 409 KB：同一节里相邻的段落用词相近，挨在一起时压缩算法能找到更多重复；section 列打乱后每组的取值多了好几倍，字典也变大了。所以生成 Parquet 这类文件时，常常先按最常用的查询条件排序再写。</p>
+<div class="note" data-label="按列存不是万能的">如果要的是“第 2000 条记录的全部字段”，按行存反而快：知道它从第几个字节开始，读一行就够了；按列存要从 7 个列块里各解压一块，再拼起来。所以在线服务用的数据库大多按行存（<a href="../../01-计算机科学基础/06-数据库系统/index.html">数据库系统</a>课讲过的页和行布局），分析和训练用的数据大多按列存。</div>
+</section>
+
+<section class="sec">
+<h2>压缩</h2>
+<div class="key">压缩是用 CPU 时间换空间：找出数据里重复的模式，换成更短的写法。<b>压缩率</b>主要取决于数据本身：文本重复多，压得动；图片的像素有一定规律，能压掉一半；浮点数的尾数几乎是随机的，基本压不动。<b>算法和级别</b>决定速度：级别越高越慢，压缩率的提高却越来越少。训练数据通常写一次、读很多遍，所以更看重解压速度。</div>
+<p>compress_bench.py 用 Python 标准库里的三种算法（zlib 就是 gzip 和 zip 用的 DEFLATE，bz2，lzma 就是 xz 和 7z 用的算法），各取几个级别，压缩三份数据：段落 JSONL、FashionMNIST 测试集的像素、200 万个 float32 随机数（分布和刚初始化的模型权重差不多）。</p>
+<pre data-lang="out" data-title="compress_bench.py 的输出">1) 文本：1.41 MB
+   算法      压缩后    压缩率   压缩速度    解压速度
+   zlib-1    0.39 MB    3.66 倍  105.7 MB/s   438.7 MB/s
+   zlib-6    0.35 MB    4.06 倍   40.2 MB/s   448.9 MB/s
+   zlib-9    0.34 MB    4.16 倍   26.1 MB/s   453.2 MB/s
+   bz2-9     0.24 MB    5.91 倍   14.4 MB/s    55.8 MB/s
+   lzma-1    0.30 MB    4.68 倍   23.0 MB/s   101.6 MB/s
+   lzma-6    0.27 MB    5.20 倍    6.0 MB/s   121.2 MB/s
+
+2) 图片：7.84 MB
+   算法      压缩后    压缩率   压缩速度    解压速度
+   zlib-1    4.57 MB    1.72 倍   51.1 MB/s   299.0 MB/s
+   zlib-6    4.42 MB    1.77 倍   28.4 MB/s   327.7 MB/s
+   zlib-9    4.38 MB    1.79 倍    3.4 MB/s   343.5 MB/s
+   bz2-9     4.04 MB    1.94 倍   22.2 MB/s    37.6 MB/s
+   lzma-1    4.07 MB    1.92 倍   12.0 MB/s    41.7 MB/s
+   lzma-6    3.79 MB    2.07 倍    3.1 MB/s    41.9 MB/s
+
+3) 权重：8.00 MB
+   算法      压缩后    压缩率   压缩速度    解压速度
+   zlib-1    7.44 MB    1.07 倍   28.3 MB/s   300.3 MB/s
+   zlib-6    7.42 MB    1.08 倍   25.6 MB/s   293.3 MB/s
+   zlib-9    7.42 MB    1.08 倍   25.1 MB/s   288.9 MB/s
+   bz2-9     7.59 MB    1.05 倍   11.8 MB/s    23.4 MB/s
+   lzma-1    7.43 MB    1.08 倍    6.6 MB/s    25.1 MB/s
+   lzma-6    7.38 MB    1.08 倍    3.8 MB/s    24.9 MB/s</pre>
+<div class="viz" id="viz-comp">
+  <p class="viz-title">压缩率与速度</p>
+  <p class="viz-hint">每个点是一种算法加一个级别，同一份数据、同一种算法的点用线连起来，旁边的数字是级别。三份数据各自聚成一团：越靠右压得越小，越靠上越快，纵轴是对数刻度。鼠标移到点上看具体数字。</p>
+</div>
+<p>几条规律很清楚。同一份数据，算法之间的压缩率差别有限：文本从 3.7 倍到 5.9 倍，图片从 1.7 倍到 2.1 倍，浮点数无论用什么都只有 1.05 到 1.08 倍。速度却差了几十倍：zlib 解压文本每秒 450 MB 左右，bz2 只有 56 MB，lzma 一百出头。级别的收益递减得很快：图片用 zlib-9 比 zlib-6 只小了 1%，压缩却慢了 8 倍多。</p>
+<p>浮点数压不动，是因为 float32 的 23 位尾数在低位上几乎是随机的，只有符号位和指数还有点规律。想让模型权重变小，靠的不是通用压缩，而是换一种表示：用 16 位甚至 8 位、4 位存（<a href="../../02-PyTorch入门到进阶/06-部署与推理/index.html">部署与推理</a>课讲的量化）。</p>
+<div class="tip">实际项目里最常用的是两个不在标准库里的算法：<b>zstd</b>，压缩率接近 lzma、解压比 zlib 还快，Parquet 和很多数据集都用它；<b>lz4</b>，压缩率低一些，但快到几乎感觉不到。图片、音频、视频则用专门的格式（JPEG、PNG、FLAC、H.264），它们利用了“相邻像素很像”“人耳听不出某些频率”这样的领域知识，比通用压缩有效得多。</div>
+</section>
+
+<section class="sec">
+<h2>大数据集：分片与内存映射</h2>
+<div class="key">数据集比内存大时有两种办法。<b>内存映射</b>（mmap）把文件“映射”成一个数组，程序访问到哪一页，操作系统才从磁盘读哪一页，可以随机访问。<b>分片</b>把数据切成很多个几百 MB 的文件，顺序读、便于分发到多台机器，但只能近似地打乱：先打乱分片的顺序，再用一个缓冲区把读出来的样本混一混。如果数据原本是按类别、来源或时间排好的，打乱得不够，模型就学不好。</div>
+<p>shard_shuffle.py 把 FashionMNIST 的 60000 张训练图先按类别排好序，这模拟了很常见的情况：数据是一批一批收集来的，同一个来源、同一天的数据挨在一起。然后切成 60 个分片，每片 1000 张，第 0 片全是 T 恤（类别 0），第 59 片全是短靴（类别 9）。打乱缓冲区的做法是这样的：</p>
+<pre data-lang="py" data-title="shard_shuffle.py：打乱缓冲区">def buffer_shuffle(stream, size, rng):
+    """打乱缓冲区：先攒满 size 个；之后每来一个新的，就从缓冲区里随机换出一个。"""
+    buf = []
+    for item in stream:
+        if len(buf) &lt; size:
+            buf.append(item)
+            continue
+        i = rng.integers(size)
+        yield buf[i]
+        buf[i] = item
+    rng.shuffle(buf)
+    yield from buf</pre>
+<p>用六种读法各训练一轮，网络、初始化、学习率都一样：</p>
+<pre data-lang="out" data-title="shard_shuffle.py 的输出（第 1、2 部分）">1) 60000 张图按类别排好序，切成 60 个分片，每片 1000 张
+   第 0 片的类别：[0]，第 59 片的类别：[9]
+
+2) 每种读法训练一轮（同一个 784-128-10 的网络，同样的初始化，批大小 64）
+   读法                    每批几种类别  测试准确率
+   顺序读                          1.01       10.0%
+   打乱分片顺序                    1.05       28.4%
+   分片打乱 + 缓冲 1000            4.59       41.4%
+   分片打乱 + 缓冲 5000            8.56       76.2%
+   分片打乱 + 缓冲 20000           9.84       78.2%
+   全局打乱                        9.99       83.1%</pre>
+<div class="viz" id="viz-shuf">
+  <p class="viz-title">打乱的读法</p>
+  <p class="viz-hint">横轴是读出来的第几个样本（一整轮 60000 个），纵轴是它的类别，每个点是一个样本（每 15 个画一个）。理想情况下，点均匀地铺满整个矩形。下面的表格是上面那次真实训练的结果。</p>
+</div>
+<p>顺序读时每个批次只有一种类别，网络每段时间只见到一类，学到最后只记得最后一类，准确率 10%，等于瞎猜。只打乱分片的顺序没有用：每个分片内部还是同一类，批次里仍然只有一种类别。加上 1000 的缓冲区，刚好是一个分片的大小，缓冲区里最多也就是相邻两三个分片的样本，每批平均 4.6 种类别，准确率 41%。缓冲区要比分片大得多，跨越很多个分片，才接近全局打乱的效果：5000 时 76%，20000 时 78%，全局打乱 83%。</p>
+<div class="warn">实践中的办法是：<b>写分片之前先全局打乱一次</b>。这一步只做一次，代价是一次完整的读写；之后每个分片里都已经是各种类别混在一起，读的时候打乱分片顺序、加一个不大的缓冲区就够了。另一个办法是同时打开多个分片，轮流从每个分片里取样本。</div>
+<pre data-lang="out" data-title="shard_shuffle.py 的输出（第 3 部分）">3) 内存映射：不把整个文件读进内存，用到哪一块才读哪一块
+   np.load 整个读入 47.0 MB：17.8 ms
+   mmap_mode='r' 打开：1.36 ms；随机取 1000 张：4.7 ms，内容一样：True
+   mm 的类型是 memmap，形状 (60000, 28, 28)，但只读了取到的那些页</pre>
+<p>内存映射打开一个 47 MB 的文件只要 1 毫秒多，因为它什么也没读，只是建立了文件和虚拟地址之间的对应关系；随机取 1000 张图时，操作系统才把用到的那些页从磁盘（这里多半是从文件缓存）读进来。这就是<a href="../../01-计算机科学基础/04-操作系统/index.html">操作系统</a>课里虚拟内存的缺页机制。一个几百 GB 的数据集，可以用同样的方式当成一个巨大的数组来随机访问，实际占用的内存只有访问过的那部分。</p>
+<div class="tip">PyTorch 里对应两种数据集：map 风格的 <code>Dataset</code>（实现 <code>__getitem__</code>，可以按下标随机取，适合内存映射或者很多小文件）和 <code>IterableDataset</code>（只能顺序地一个个吐出来，适合分片流式读取）。WebDataset 把样本打包成一个个 tar 分片；Hugging Face 的 datasets 库底下是 Arrow 格式加内存映射。</div>
+</section>
+
+<section class="sec">
+<h2>字符编码</h2>
+<div class="key">字符要先编成字节才能存。<b>UTF-8</b> 用 1 到 4 个字节表示一个字符，英文字母 1 个，常用汉字 3 个，能表示所有 Unicode 字符。<b>GBK</b> 是中文 Windows 沿用下来的老编码，汉字 2 个字节，但很多符号表示不了。写和读用的编码不一致，就是乱码。规矩只有一条：存储和交换一律用 UTF-8，读写文件时把 <code>encoding</code> 写明。</div>
+<pre data-lang="out" data-title="encoding_demo.py 的输出（第 1、2 部分）">1) “数据 ok”：5 个字符
+   utf-8       9 字节  e6 95 b0 e6 8d ae 20 6f 6b
+   gbk         7 字节  ca fd be dd 20 6f 6b
+   utf-16-le  10 字节  70 65 6e 63 20 00 6f 00 6b 00
+   “O(n²)”用 GBK 编码：UnicodeEncodeError，GBK 里没有上标 ²（位置 3）
+
+2) 乱码：用错的编码去解码
+   UTF-8 字节当成 GBK 读：'鏁版嵁'
+   GBK 字节当成 UTF-8 读：'����'（读不懂的字节都换成了 U+FFFD）
+   把它存成 UTF-8：ef bf bd ef bf bd ef bf bd ef bf bd
+   再当成 GBK 读：'锟斤拷锟斤拷'  ← 著名的“锟斤拷”</pre>
+<div class="viz" id="viz-enc">
+  <p class="viz-title">编码与乱码</p>
+  <p class="viz-hint">输入一段文字，看它在三种编码下的字节；下面三行是用错编码去读的结果。红色的格子是这种编码表示不了的字符。GBK 的编码表是用浏览器自带的 GBK 解码器现场反推出来的。</p>
+</div>
+<p>“锟斤拷”是这样来的：GBK 的字节被当成 UTF-8 读，读不懂的地方都换成了替换字符 U+FFFD；这个字符存成 UTF-8 是 <code>ef bf bd</code>，两个连在一起是 <code>ef bf bd ef bf bd</code>，再被当成 GBK 读，每两个字节一个汉字，正好是“锟斤拷”。看到它，就知道这段文字至少经历过两次错误的转换，原来的内容已经找不回来了。</p>
+<pre data-lang="out" data-title="encoding_demo.py 的输出（第 3 到 6 部分）">3) 这台机器的默认编码
+   系统的区域编码 locale.getencoding() = 'cp936'（cp936 就是 GBK）
+   open() 不写 encoding 时用 'utf-8'（UTF-8 模式 = 1，为 0 时用上面那个）
+   UTF-8 写的文件用 GBK 读：UnicodeDecodeError
+   所以 open() 一律写上 encoding='utf-8'
+
+4) BOM：Excel 存的 UTF-8 CSV 开头多 3 个字节
+   文件开头：ef bb bf 69 64 2c
+   用 utf-8 读，第一列的名字是 '\ufeffid'，不等于 'id'：True
+   用 utf-8-sig 读：'id'
+
+5) 看起来一样，其实不一样
+   'é' 和 'é'：长度 1 和 2，相等吗 False；NFC 规范化以后 True
+   'ＡＩ１２３' 和 'AI123'：长度 5 和 5，相等吗 False；NFKC 规范化以后 True
+   'a\xa0b' 和 'a b'：长度 3 和 3，相等吗 False；NFKC 规范化以后 True
+   小心：NFKC 也会把中文的全角标点换掉：'你好，世界！' → '你好,世界!'
+   零宽空格：'数据\u200b' 显示出来就是“数据​”，长度却是 3
+
+6) 本课程的段落数据集里有多少这样的字符
+   全角字母和数字：0 段
+   不换行空格 U+00A0：0 段
+   零宽字符：0 段
+   GBK 里没有的字符：290 段，例如 ² ³ ¹ ŷ ʰ ˣ ̂ ᵀ ᵏ ᵗ ᵢ ⁄ …
+   NFC 规范化以后会变的：0 段
+   全部正文 283032 个字符，UTF-8 编码后 660419 字节</pre>
+<p>这台中文 Windows 的区域编码是 cp936，也就是 GBK。Python 3.12 的 <code>open()</code> 不写 encoding 时就用它，除非打开了 UTF-8 模式（<code>python -X utf8</code>，或者设置环境变量 <code>PYTHONUTF8=1</code>）。写这一章的脚本时就踩了一次：程序要打印一段含有“O(n²)”的文字，输出被管道接走时用的是 GBK，GBK 里没有上标 ²，程序直接崩溃在 UnicodeEncodeError 上；另一次是把结果存成 JSON 时 <code>open(path, "w")</code> 忘了写 encoding，文件被存成了 GBK，下一步用 UTF-8 读它时报了 UnicodeDecodeError。本课程的段落数据里有 290 段含有 GBK 表示不了的字符，用 GBK 存一定会出错。</p>
+<p>第 5 部分是另一类问题：字符串看起来一样，码位却不同。带重音的 é 可以是一个字符，也可以是 e 加一个组合用的重音符号；全角的 Ａ 和半角的 A 在屏幕上几乎分不出来；不换行空格和普通空格也是。Unicode 规范化（NFC、NFKC）能把它们统一起来，但 NFKC 会顺手把中文的全角逗号、感叹号换成英文的半角标点，用在中文数据上要小心。第 2 章做数据清洗时，会决定用哪一种。</p>
+<div class="warn">在中文 Windows 上，凡是读写文本文件的地方都写上 <code>encoding="utf-8"</code>；输出中文的脚本用 <code>python -X utf8</code> 运行，或者设置 <code>PYTHONIOENCODING=utf-8</code>。Excel 存的“CSV UTF-8”开头带 BOM（<code>ef bb bf</code>），用 <code>encoding="utf-8-sig"</code> 读，第一列的名字才不会多出一个看不见的 <code>\ufeff</code>。</div>
+</section>
+
+<section class="end" id="summary">
+<h2>本章小结</h2>
+<div class="summary-grid">
+  <div><b>文本与二进制</b>同样 10000 张图，CSV 22 MB、读 1 秒多，.npy 7.8 MB、读 3 毫秒。float32 写成文本要 9 位有效数字才能原样读回。成批的数值用带头部的二进制格式。</div>
+  <div><b>CSV、JSON、JSONL</b>CSV 的引号、换行处理容易出错，一切都是字符串，截断时悄悄出错；JSON 截断就全读不出；JSONL 逐行独立，最适合文本数据集。</div>
+  <div><b>按行与按列</b>只要一列时，列式格式读 7.5 KB，JSONL 读 1411 KB。最小值、最大值能跳过行组，但要先按查询条件排序；排序也让压缩更好。</div>
+  <div><b>压缩</b>压缩率看数据：文本 4 到 6 倍，图片 2 倍，浮点数几乎不变。速度看算法和级别，相差几十倍；读得多就看解压速度。</div>
+  <div><b>分片与打乱</b>按类别排好序的数据，只打乱分片顺序时准确率 28%，全局打乱 83%。缓冲区要远大于分片；最好在写分片前全局打乱一次。内存映射用到哪页读哪页。</div>
+  <div><b>字符编码</b>一律用 UTF-8，打开文件写明 encoding。锟斤拷是两次错误转换的结果。看起来一样的字符串可能码位不同，NFKC 会改掉中文标点。</div>
+</div>
+</section>
+
+<section class="end" id="exercises">
+<h2>练习</h2>
+<ol class="exercises">
+  <li>一个 float32 数组有 100 万个数，取值在 0 到 2.5 之间。存成 .npy 大约多大？用 <code>"%.6f"</code> 一行一个写进文本文件大约多大？读回来能和原来完全一样吗？ <span class="lvl e">基础</span>
+    <details><summary>查看解答</summary><p>.npy 是 4 字节一个数，约 4 MB（加 128 字节的头）。<code>%.6f</code> 写出来像 <code>1.592404</code>，8 个字符加一个换行，约 9 MB。本章第 4 部分的实测里，同样分布的数用 %.6f 只有约 11%（1072 / 10000）能原样读回；要全部读回，得用 <code>%.9g</code>，文本会更大。</p></details></li>
+  <li>同事发来一个 CSV：用 Excel 打开中文全是乱码；用 Python 的 <code>csv.DictReader</code> 读，<code>row["id"]</code> 报 KeyError，打印出来列名是 <code>'\ufeffid'</code>。这两件事分别是怎么回事？怎样读才对？ <span class="lvl e">基础</span>
+    <details><summary>查看解答</summary><p>文件本身大概是 UTF-8 编码、开头带 BOM（<code>ef bb bf</code>）。Excel 乱码通常是因为文件没有 BOM、Excel 按系统的 GBK 去解码；而 KeyError 说明这个文件有 BOM，用 <code>encoding="utf-8"</code> 读时 BOM 被当成了第一列名字的一部分。用 <code>open(path, encoding="utf-8-sig", newline="")</code> 读：有 BOM 就去掉，没有也不影响。</p></details></li>
+  <li>mcol 按 course 排序时，查询 <code>course == "操作系统"</code> 能跳过 8 个行组。如果最常用的查询条件变成 <code>kind == "key"</code>，应该怎样排序？能不能让 course 和 kind 两种查询都跳过很多行组？ <span class="lvl m">进阶</span>
+    <details><summary>查看解答</summary><p>按 kind 排序，key 框集中在少数几个行组里。想两种查询都受益，可以按 (course, kind) 排序：course 的查询照样跳得多；kind 的查询只在每门课内部集中，每门课各要读一小块，效果介于两者之间。更常见的做法是按 course 分目录存（每门课一个文件，叫“分区”），文件内部再按 kind 排序；或者用 Z 序这类把多列交错排列的办法。没有一种顺序能让所有查询都最好，要按最常用的查询来定。</p></details></li>
+  <li>“分片打乱 + 缓冲 1000”时缓冲区和一个分片一样大，可每批平均只有 4.6 种类别，准确率 41%。为什么缓冲区等于分片大小还远远不够？不增加缓冲区的内存，有什么办法做得更好？ <span class="lvl m">进阶</span>
+    <details><summary>查看解答</summary><p>分片是一个接一个顺序读进来的，缓冲区里任何时候都只有最近读进来的 1000 个样本，也就是当前这一两个分片的内容，而一个分片里只有一种类别，所以批次里只能混进相邻一两个分片的类别。办法一：写分片前先全局打乱一次，每个分片内部就已经混好了，这是最常用的做法。办法二：同时打开 k 个分片，轮流从每个分片取样本再进缓冲区，相当于每次混合 k 个随机分片，内存不变，混合程度大大提高。</p></details></li>
+  <li>给 mcol 加一种编码：<b>游程编码</b>（RLE），把连续相同的值存成（值，重复次数）。对“按 course 排序”的文件，course 列编码后大约多大？对打乱的文件呢？为什么 zlib 本来就已经把排好序的 course 列压到不到 1 KB 了，RLE 还有意义？ <span class="lvl h">挑战</span>
+    <details><summary>查看解答</summary><p>排好序时，12 门课在 4872 行里只有 12 段连续的值，每个行组里最多一两段，RLE 后每组只要几个（编号，次数）对，十几个字节。打乱后几乎每一行都和上一行不同，游程长度都是 1，RLE 反而比原来大一倍。zlib 也能压缩长串重复，但读的时候得先完整解压、再逐个比较；RLE 的好处在于不用解压就能计算：比如统计每门课多少段，直接把每段的次数加起来，也可以直接跳过不符合条件的整段。Parquet 就是先做字典编码、再对编号做 RLE，最后才是通用压缩。</p></details></li>
+</ol>
+</section>
+
+<section class="end" id="more">
+<h2>配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/make_dataset.py">make_dataset.py</a>、<a href="代码示例/data/paragraphs.jsonl">data/paragraphs.jsonl</a> <span class="muted">— 从本站课件抽出 4872 个段落，这门课三章共用的数据集</span></li>
+  <li><a href="代码示例/text_vs_binary.py">text_vs_binary.py</a> <span class="muted">— 10000 张图存成 CSV、PNG、.npy、.npy + gzip，比大小和读取时间；浮点数写成文本的精度</span></li>
+  <li><a href="代码示例/formats_demo.py">formats_demo.py</a> <span class="muted">— CSV、JSON、JSONL 的引号、类型、截断和读取速度</span></li>
+  <li><a href="代码示例/mcol.py">mcol.py</a>、<a href="代码示例/columnar_demo.py">columnar_demo.py</a> <span class="muted">— 从零写的列式格式，以及按行、按列回答两个查询各读多少字节</span></li>
+  <li><a href="代码示例/compress_bench.py">compress_bench.py</a> <span class="muted">— zlib、bz2、lzma 在文本、图片、浮点数上的压缩率和速度</span></li>
+  <li><a href="代码示例/shard_shuffle.py">shard_shuffle.py</a> <span class="muted">— 分片、打乱缓冲区、六种读法各训练一轮；内存映射</span></li>
+  <li><a href="代码示例/encoding_demo.py">encoding_demo.py</a> <span class="muted">— UTF-8、GBK、UTF-16 的字节，乱码与锟斤拷，BOM，Unicode 规范化</span></li>
+  <li><a href="https://parquet.apache.org/docs/file-format/" target="_blank" rel="noopener">Parquet 文件格式</a> <span class="muted">— 行组、列块、页、字典编码和统计信息，mcol 的“完整版”</span></li>
+  <li><a href="https://arrow.apache.org/docs/format/Columnar.html" target="_blank" rel="noopener">Apache Arrow 列式内存格式</a> <span class="muted">— 按列存在内存里的标准布局，pandas、Polars、Hugging Face datasets 都在用</span></li>
+  <li><a href="https://docs.python.org/zh-cn/3/howto/unicode.html" target="_blank" rel="noopener">Python Unicode 指南</a> <span class="muted">— 码位、编码、规范化，以及 Python 里怎样正确处理</span></li>
+  <li><a href="https://utf8everywhere.org/zh-cn" target="_blank" rel="noopener">UTF-8 Everywhere</a> <span class="muted">— 为什么应该在所有地方都用 UTF-8，有中文版</span></li>
+  <li><a href="https://github.com/webdataset/webdataset" target="_blank" rel="noopener">WebDataset</a> <span class="muted">— 把样本打包成 tar 分片、流式读取的数据集格式</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+const D = {"col":{"jsonl":1410734,"mcol":325964,"cols":{"id":7189,"category":405,"course":684,"chapter":391,"section":8511,"kind":2154,"text":299819},"groups":10,"q":{"count":{"jsonl":1410734,"mcol":7487},"原来的顺序":{"read":168800,"size":325964,"skipped":5,"found":39},"按 course 排序":{"read":79806,"size":327541,"skipped":8,"found":39},"打乱顺序":{"read":356464,"size":409417,"skipped":0,"found":39}},"jsonl_zlib":347364},"comp":[{"data":"文本","algo":"zlib-1","ratio":3.661,"comp":105.7,"decomp":438.7,"size":385298},{"data":"文本","algo":"zlib-6","ratio":4.061,"comp":40.2,"decomp":448.9,"size":347364},{"data":"文本","algo":"zlib-9","ratio":4.157,"comp":26.1,"decomp":453.2,"size":339327},{"data":"文本","algo":"bz2-9","ratio":5.906,"comp":14.4,"decomp":55.8,"size":238877},{"data":"文本","algo":"lzma-1","ratio":4.679,"comp":23.0,"decomp":101.6,"size":301516},{"data":"文本","algo":"lzma-6","ratio":5.203,"comp":6.0,"decomp":121.2,"size":271156},{"data":"图片","algo":"zlib-1","ratio":1.716,"comp":51.1,"decomp":299.0,"size":4569205},{"data":"图片","algo":"zlib-6","ratio":1.774,"comp":28.4,"decomp":327.7,"size":4419814},{"data":"图片","algo":"zlib-9","ratio":1.788,"comp":3.4,"decomp":343.5,"size":4383598},{"data":"图片","algo":"bz2-9","ratio":1.942,"comp":22.2,"decomp":37.6,"size":4037423},{"data":"图片","algo":"lzma-1","ratio":1.924,"comp":12.0,"decomp":41.7,"size":4074428},{"data":"图片","algo":"lzma-6","ratio":2.066,"comp":3.1,"decomp":41.9,"size":3794432},{"data":"权重","algo":"zlib-1","ratio":1.075,"comp":28.3,"decomp":300.3,"size":7441233},{"data":"权重","algo":"zlib-6","ratio":1.078,"comp":25.6,"decomp":293.3,"size":7420521},{"data":"权重","algo":"zlib-9","ratio":1.078,"comp":25.1,"decomp":288.9,"size":7420521},{"data":"权重","algo":"bz2-9","ratio":1.054,"comp":11.8,"decomp":23.4,"size":7588489},{"data":"权重","algo":"lzma-1","ratio":1.077,"comp":6.6,"decomp":25.1,"size":7426964},{"data":"权重","algo":"lzma-6","ratio":1.084,"comp":3.8,"decomp":24.9,"size":7381204}],"fmt":{"sizes":{"csv":1007023,"json":1415606,"jsonl":1410734},"cut":{"json":0,"jsonl":3012,"csv":3074},"total":4872},"rows12":[{"id":987,"course":"数据结构与算法","kind":"td","text":"O(n log n)"},{"id":988,"course":"数据结构与算法","kind":"td","text":"O(n log n)"},{"id":2075,"course":"操作系统","kind":"td","text":"若当前值等于期望值，就写入新值；返回是否成功"},{"id":2076,"course":"操作系统","kind":"td","text":"无锁数据结构、乐观更新"},{"id":2523,"course":"计算机网络","kind":"td","text":"127.0.0.0/8"},{"id":2525,"course":"计算机网络","kind":"td","text":"169.254.0.0/16"},{"id":3280,"course":"张量与自动微分","kind":"td","text":"True / False"},{"id":3307,"course":"张量与自动微分","kind":"td","text":"view / reshape"},{"id":4202,"course":"CNN与Transformer","kind":"td","text":"AdamW，权重衰减 0.1"},{"id":4203,"course":"CNN与Transformer","kind":"td","text":"宽度 E / 头数 H"},{"id":4813,"course":"部署与推理","kind":"td","text":"逻辑块 / 物理块"},{"id":4814,"course":"部署与推理","kind":"td","text":"页表：虚拟页号 → 页框号"}],"samp":[{"id":280,"course":"程序设计-Python与C++","text":"s.split(\",\")、\",\".join(xs)"},{"id":1044,"course":"数据结构与算法","text":"高度：从该节点到最远叶子的边数。整棵树的高度 = 根的高度。"},{"id":4871,"course":"部署与推理","text":"llama.cpp — 在 CPU 和个人电脑上跑量化模型"},{"id":1435,"course":"计算机组成原理","text":"\n  这正是下一章加法器电路做的事：异或门算本位、与门算进位。"},{"id":4746,"course":"部署与推理","text":"Lin 等：AWQ — 按激活值保护重要的权重通道"},{"id":673,"course":"程序设计-Python与C++","text":"测量要用真实规模的数据；小数据上的结论常常不成立。"}],"shuf":[{"name":"顺序读","kinds":1.01,"acc":0.1},{"name":"打乱分片顺序","kinds":1.05,"acc":0.2842},{"name":"分片打乱 + 缓冲 1000","kinds":4.59,"acc":0.4143},{"name":"分片打乱 + 缓冲 5000","kinds":8.56,"acc":0.7622},{"name":"分片打乱 + 缓冲 20000","kinds":9.84,"acc":0.7822},{"name":"全局打乱","kinds":9.99,"acc":0.8309}],"tvb":{"cases":[{"name":"CSV 文本","bytes":22206071,"ms":1151.9},{"name":"PNG 图片（zip）","bytes":6098629,"ms":930.8},{"name":".npy 二进制","bytes":7840128,"ms":2.7},{"name":".npy + gzip","bytes":4383745,"ms":28.2}],"raw":7840000}};
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const hex2 = b => b.toString(16).padStart(2, "0");
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 200,
+    groups: [{ x: 8, y: 10, w: 560, h: 180, label: "一份数据怎样变成字节" }, { x: 580, y: 10, w: 272, h: 180, label: "数据大了以后" }],
+    nodes: [
+      { s: 1, x: 100, y: 72, t: "文本与二进制", w: 140, cls: "accent" },
+      { s: 2, x: 290, y: 72, t: "CSV / JSON / JSONL", w: 170 },
+      { s: 6, x: 100, y: 145, t: "字符编码", w: 140 },
+      { s: 3, x: 470, y: 72, t: "按行还是按列", w: 140, cls: "accent" },
+      { s: 4, x: 470, y: 145, t: "压缩", w: 140 },
+      { s: 5, x: 716, y: 100, t: "分片与内存映射", w: 160, cls: "accent" }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 1, b: 6 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 3, b: 5 }, { a: 4, b: 5 }]
+  });
+
+  /* ---------- 四种存法 ---------- */
+  (function () {
+    const host = V.$("#viz-store"), cases = D.tvb.cases;
+    const wrap = V.h("div", { class: "grid2" }); host.appendChild(wrap);
+    function panel(title, key, fmt, maxv, refLine) {
+      const p = V.h("div", {}); wrap.appendChild(p);
+      p.appendChild(V.h("div", { class: "hbar-title" }, title));
+      const g = V.h("div", { class: "hbar", style: "position:relative" }); p.appendChild(g);
+      cases.forEach(c => {
+        const pct = 100 * c[key] / maxv;
+        g.appendChild(V.h("div", {}, c.name));
+        const cell = V.h("div", { style: "position:relative" });
+        cell.appendChild(V.h("div", { class: "bar", style: `width:${pct.toFixed(1)}%`, title: c.name + "：" + fmt(c[key]) }));
+        if (refLine) cell.appendChild(V.h("div", { style: `position:absolute;top:-3px;bottom:-3px;left:${(100 * refLine / maxv).toFixed(1)}%;border-left:1.5px dashed var(--text-3)` }));
+        g.appendChild(cell);
+        g.appendChild(V.h("div", { class: "v" }, fmt(c[key])));
+      });
+    }
+    const maxB = Math.max(...cases.map(c => c.bytes)), maxT = Math.max(...cases.map(c => c.ms));
+    panel("文件大小", "bytes", v => (v / 1e6).toFixed(2) + " MB", maxB, D.tvb.raw);
+    panel("读入时间", "ms", v => (v < 10 ? v.toFixed(1) : Math.round(v)) + " ms", maxT);
+  })();
+
+  /* ---------- 一个数的字节 ---------- */
+  (function () {
+    const host = V.$("#viz-bytes");
+    const row = V.controls(host);
+    let val = "1.5924";
+    const inp = V.input(row, "数字 ", val, v => { val = v; draw(); }, { style: "width:150px;font-family:var(--mono)" });
+    [["0.1", "0.1"], ["255", "255"], ["1.5924", "1.5924"], ["16777217", "16777217"], ["-2.5", "-2.5"]].forEach(([v, l]) =>
+      V.button(row, l, () => { val = v; inp.value = v; draw(); }));
+    const out = V.h("div", {}); host.appendChild(out);
+    const note = V.stepText(host);
+    function exact32(f) {             // float32 的精确十进制值（BigInt 计算）
+      const dv = new DataView(new ArrayBuffer(4)); dv.setFloat32(0, f);
+      const bits = dv.getUint32(0), sign = bits >>> 31, ex = (bits >>> 23) & 255, fr = bits & 0x7fffff;
+      if (ex === 255) return fr ? "NaN" : (sign ? "-" : "") + "Infinity";
+      let m = BigInt(ex ? fr | 0x800000 : fr), e = (ex ? ex : 1) - 127 - 23;
+      let s;
+      if (e >= 0) s = (m << BigInt(e)).toString();
+      else {
+        const digits = (m * 5n ** BigInt(-e)).toString().padStart(-e + 1, "0");
+        s = digits.slice(0, digits.length + e) + "." + digits.slice(digits.length + e);
+        s = s.replace(/0+$/, "").replace(/\.$/, "");
+      }
+      return (sign ? "-" : "") + s;
+    }
+    const cells = (arr, cls) => '<div class="bytes">' + arr.map((b, i) => `<span class="${cls ? cls(i) : ""}">${b}</span>`).join("") + "</div>";
+    function draw() {
+      const x = Number(val.trim());
+      const txt = new TextEncoder().encode(val);
+      let html = '<table class="btbl"><tbody>';
+      html += `<tr><td>文本 "${esc(val)}"</td><td>${'<div class="bytes">' + [...txt].map(b => `<span>${hex2(b)}<small>${esc(String.fromCharCode(b))}</small></span>`).join("") + "</div>"}</td><td class="n">${txt.length} 字节</td></tr>`;
+      if (val.trim() === "" || !isFinite(x)) {
+        out.innerHTML = html + "</tbody></table>";
+        note.innerHTML = "这不是一个有限的数，只能存成文本。";
+        return;
+      }
+      const dv = new DataView(new ArrayBuffer(8));
+      dv.setFloat32(0, x, true);
+      const f32 = [0, 1, 2, 3].map(i => hex2(dv.getUint8(i)));
+      const be = new DataView(new ArrayBuffer(4)); be.setFloat32(0, x);
+      const bits = be.getUint32(0).toString(2).padStart(32, "0");
+      html += `<tr><td>float32</td><td>${cells(f32)}<div class="bits"><span class="s">${bits[0]}</span> <span class="e">${bits.slice(1, 9)}</span> <span class="m">${bits.slice(9)}</span></div></td><td class="n">4 字节</td></tr>`;
+      dv.setFloat64(0, x, true);
+      const f64 = [...Array(8).keys()].map(i => hex2(dv.getUint8(i)));
+      html += `<tr><td>float64</td><td>${cells(f64)}</td><td class="n">8 字节</td></tr>`;
+      if (Number.isInteger(x) && x >= 0 && x <= 255) html += `<tr><td>uint8（无符号字节）</td><td>${cells([hex2(x)])}</td><td class="n">1 字节</td></tr>`;
+      else if (Number.isInteger(x) && Math.abs(x) < 2 ** 31) { dv.setInt32(0, x, true); html += `<tr><td>int32</td><td>${cells([0, 1, 2, 3].map(i => hex2(dv.getUint8(i))))}</td><td class="n">4 字节</td></tr>`; }
+      out.innerHTML = html + "</tbody></table>";
+      const f = Math.fround(x), p4 = f.toFixed(4), p9 = f.toPrecision(9);
+      const back4 = Math.fround(parseFloat(p4)) === f, back9 = Math.fround(parseFloat(p9)) === f;
+      const ex = exact32(f);
+      note.innerHTML = `float32 实际存下的值：<code>${ex}</code>${ex === String(x) ? "（正好等于输入）" : "（和输入不完全相等）"}<br>` +
+        `写成文本再读回 float32：<code>%.4f</code> → ${p4}，${back4 ? "一样" : "<b style='color:var(--bad)'>不一样</b>"}；` +
+        `<code>%.9g</code> → ${+p9}，${back9 ? "一样" : "不一样"}`;
+    }
+    draw();
+  })();
+
+  /* ---------- 三种格式与断电 ---------- */
+  (function () {
+    const host = V.$("#viz-csv");
+    const csvField = v => /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+    const csvLine = r => [r.id, r.course, r.text].map(v => csvField(String(v))).join(",");
+    const jsonl = r => JSON.stringify({ id: r.id, course: r.course, text: r.text });
+    // 上半部分：编辑一条记录
+    const row = V.controls(host);
+    let text = D.samp[0].text;
+    const inp = V.input(row, "正文 ", text, v => { text = v.replace(/\\n/g, "\n"); top(); }, { style: "width:420px;font-family:var(--mono)" });
+    const topOut = V.h("div", { class: "fmt3", style: "grid-template-columns:1fr 1fr;margin-bottom:14px" }); host.appendChild(topOut);
+    function top() {
+      const r = { id: D.samp[0].id, course: D.samp[0].course, text };
+      topOut.innerHTML = `<div><h5>CSV（id, course, text）</h5><div class="filev">${esc(csvLine(r))}</div></div>` +
+        `<div><h5>JSONL</h5><div class="filev">${esc(jsonl(r))}</div></div>`;
+    }
+    top();
+    // 下半部分：截断
+    const recs = D.samp;
+    const files = {
+      CSV: "id,course,text\n" + recs.map(csvLine).join("\n") + "\n",
+      JSON: "[" + recs.map(jsonl).join(", ") + "]",
+      JSONL: recs.map(jsonl).join("\n") + "\n"
+    };
+    function parseCSV(t) {            // 和 Python 的 csv 模块一样：文件在引号里结束时，照样返回这个不完整的字段
+      const rows = []; let rowA = [], field = "", inQ = false, started = false;
+      for (let i = 0; i < t.length; i++) {
+        const c = t[i];
+        if (inQ) { if (c === '"') { if (t[i + 1] === '"') { field += '"'; i++; } else inQ = false; } else field += c; continue; }
+        if (c === '"' && field === "") { inQ = true; started = true; continue; }
+        if (c === ",") { rowA.push(field); field = ""; started = true; continue; }
+        if (c === "\n") { rowA.push(field); rows.push(rowA); rowA = []; field = ""; started = false; continue; }
+        field += c; started = true;
+      }
+      if (started || field !== "" || rowA.length) { rowA.push(field); rows.push(rowA); }
+      return rows;
+    }
+    const row2 = V.controls(host);
+    let pct = 60;
+    V.slider(row2, "断电时写到了 ", 0, 100, pct, 1, v => { pct = v; bottom(); }, v => v + "%");
+    const grid = V.h("div", { class: "fmt3" }); host.appendChild(grid);
+    function bottom() {
+      grid.innerHTML = "";
+      ["CSV", "JSON", "JSONL"].forEach(k => {
+        const full = files[k], n = Math.floor(full.length * pct / 100), cut = full.slice(0, n);
+        const status = recs.map(() => "lost");
+        if (k === "JSON") { try { JSON.parse(cut); status.fill("ok"); } catch (e) { } }
+        else if (k === "JSONL") cut.split("\n").forEach(line => { try { const o = JSON.parse(line); const i = recs.findIndex(r => r.id === o.id); if (i >= 0) status[i] = "ok"; } catch (e) { } });
+        else parseCSV(cut).slice(1).forEach(f => { const i = recs.findIndex(r => String(r.id) === f[0]); if (i >= 0) status[i] = (f[1] === recs[i].course && f[2] === recs[i].text) ? "ok" : "warn2"; });
+        const box = V.h("div", {});
+        box.innerHTML = `<h5>${k}：读回 ${status.filter(s => s !== "lost").length} 条` + (status.includes("warn2") ? "，其中 1 条是坏的" : "") +
+          (k === "JSON" && n < full.length ? "，JSONDecodeError" : "") + `</h5><div class="filev" style="height:150px;overflow:auto">${esc(cut)}<span class="cut">${esc(full.slice(n))}</span></div>` +
+          '<ul class="recs">' + recs.map((r, i) => `<li class="${status[i]}">第 ${r.id} 段${status[i] === "warn2" ? "：读出来了，但内容不完整，没有报错" : status[i] === "lost" ? "：丢了" : ""}</li>`).join("") + "</ul>";
+        grid.appendChild(box);
+      });
+    }
+    bottom();
+  })();
+
+  /* ---------- 按行与按列 ---------- */
+  (function () {
+    const host = V.$("#viz-col"), base = D.rows12;
+    const PERM = [7, 2, 10, 4, 0, 9, 5, 11, 1, 8, 3, 6];
+    let order = "orig", query = "count";
+    const row = V.controls(host);
+    V.seg(row, [["orig", "原来的顺序"], ["sorted", "按 course 排序"], ["shuf", "打乱顺序"]], order, v => { order = v; draw(); });
+    V.seg(row, [["count", "每门课几段"], ["os", "操作系统课的正文"], ["one", "第 5 条的全部字段"]], query, v => { query = v; draw(); });
+    const svg = V.svg(host, 860, 430);
+    const note = V.stepText(host);
+    const COLS = ["id", "course", "kind", "text"], CW = { id: 1, course: 2.2, kind: 1, text: 3.8 };
+    const short = c => c.replace("与算法", "").replace("与自动微分", "").replace("与Transformer", "").replace("与推理", "");
+    function rows() {
+      if (order === "sorted") return [...base].sort((a, b) => a.course < b.course ? -1 : a.course > b.course ? 1 : a.id - b.id);
+      if (order === "shuf") return PERM.map(i => base[i]);
+      return base;
+    }
+    function draw() {
+      V.clear(svg);
+      const R = rows(), G = [0, 1, 2, 3].map(g => R.slice(g * 3, g * 3 + 3));
+      const stats = G.map(g => { const cs = g.map(r => r.course); return [cs.reduce((a, b) => a < b ? a : b), cs.reduce((a, b) => a > b ? a : b)]; });
+      const want = "操作系统";
+      const skip = G.map((g, i) => query === "os" && !(stats[i][0] <= want && want <= stats[i][1]));
+      const need = query === "count" ? ["course"] : query === "os" ? ["course", "text"] : COLS;
+      // 左：表格
+      const x0 = 10, colX = { id: 0, course: 54, kind: 200, text: 240 };
+      V.text(svg, x0, 16, "12 条记录（每 3 条一个行组）", "sm b", "start");
+      COLS.forEach(c => V.text(svg, x0 + colX[c], 38, c, "xs mute mono", "start"));
+      R.forEach((r, i) => {
+        const y = 56 + i * 22 + Math.floor(i / 3) * 6;
+        const hit = query === "one" ? i === 4 : query === "os" ? r.course === want : true;
+        if (query !== "count" && hit) V.rect(svg, x0 - 4, y - 14, 420, 20, "hl", 4);
+        V.text(svg, x0 + colX.id, y, r.id, "xs mono", "start");
+        V.text(svg, x0 + colX.course, y, short(r.course), "xs", "start");
+        V.text(svg, x0 + colX.kind, y, r.kind, "xs mono", "start");
+        V.text(svg, x0 + colX.text, y, r.text.length > 13 ? r.text.slice(0, 13) + "…" : r.text, "xs", "start");
+        if (i % 3 === 0) V.text(svg, 432, y + 18, "组 " + (i / 3 + 1), "xs mute", "start");
+      });
+      // 右上：按行存
+      const X = 480, W = 370;
+      V.text(svg, X, 16, "按行存（JSONL）：一行接一行", "sm b", "start");
+      const unitR = W / 12 / 8;
+      let readR = 0, totR = 0;
+      R.forEach((r, i) => {
+        let x = X + i * (W / 12);
+        COLS.forEach(c => {
+          const w = CW[c] * unitR;
+          const rd = query === "one" ? i === 4 : true;
+          V.rect(svg, x + 0.5, 30, w - 1, 34, rd ? "hl" : "dim", 2);
+          if (rd) readR += w; totR += w;
+          x += w;
+        });
+        if (i % 3 === 0 && i) V.line(svg, X + i * (W / 12), 26, X + i * (W / 12), 68, "thin");
+      });
+      V.text(svg, X, 82, query === "one" ? "只读第 5 行（假设知道它从第几个字节开始）" : "不管要哪几列，每一行都得完整读出来", "xs mute", "start");
+      // 右下：按列存
+      V.text(svg, X, 118, "按列存（mcol）：每个行组里一列一块", "sm b", "start");
+      let readC = 0, totC = 0;
+      const gw = W / 4, gy0 = 132;
+      G.forEach((g, gi) => {
+        let x = X + gi * gw;
+        const gy = 132;
+        COLS.forEach(c => {
+          const w = CW[c] * gw / 8;
+          const rd = !skip[gi] && need.includes(c) && (query !== "one" || gi === 1);
+          V.rect(svg, x + 0.5, gy, w - 1, 34, skip[gi] ? "dim" : rd ? "hl" : "", 2);
+          if (rd) readC += w; totC += w;
+          x += w;
+        });
+        if (skip[gi]) {
+          for (let k = 0; k < 8; k++) V.line(svg, X + gi * gw + k * gw / 8 + 4, gy + 32, X + gi * gw + k * gw / 8 + 16, gy + 2, "thin");
+        }
+        V.text(svg, X + gi * gw + gw / 2, gy + 50, "组 " + (gi + 1) + (skip[gi] ? "（跳过）" : ""), skip[gi] ? "xs b" : "xs mute");
+      });
+      V.text(svg, X, gy0 + 68, "每组里依次是 id、course、kind、text 四个列块", "xs mute", "start");
+      // 文件尾：每组 course 的最小值、最大值
+      const fy = 222;
+      V.rect(svg, X, fy, W, 26 + 4 * 22, "info", 6);
+      V.text(svg, X + 10, fy + 18, "文件尾：每个行组 course 列的最小值 ~ 最大值", "xs b", "start");
+      stats.forEach((st, i) => {
+        const y = fy + 40 + i * 22;
+        const inR = st[0] <= want && want <= st[1];
+        V.text(svg, X + 10, y, `组 ${i + 1}：${short(st[0])} ~ ${short(st[1])}`, "xs mono", "start");
+        if (query === "os") V.text(svg, X + W - 10, y, inR ? "可能有“操作系统”，要读" : "不可能有，跳过", inR ? "xs" : "xs mute", "end");
+      });
+      V.text(svg, X, 370, `按行存读了 ${Math.round(100 * readR / totR)}%，按列存读了 ${Math.round(100 * readC / totC)}%（示意图里的比例）`, "sm b", "start");
+      V.text(svg, X, 392, "字符串按 Unicode 码位比大小：英文字母排在汉字前面，汉字按码位而不是拼音", "xs mute", "start");
+      const real = D.col.q, kb = v => (v / 1e3).toFixed(1) + " KB";
+      note.innerHTML = query === "count" ? `真实数据（4872 条，10 个行组）：JSONL 要读 ${kb(real.count.jsonl)}，mcol 只读 ${kb(real.count.mcol)}。`
+        : query === "os" ? `真实数据里同样的查询（加上 kind == key）：原来的顺序读 ${kb(real["原来的顺序"].read)}，按 course 排序读 ${kb(real["按 course 排序"].read)}，打乱后读 ${kb(real["打乱顺序"].read)}；JSONL 都是 ${kb(real.count.jsonl)}。`
+        : "取一整条记录时，按行存只读一行；按列存要把这一行所在行组的每一列都解压出来。";
+    }
+    draw();
+  })();
+
+  /* ---------- 压缩率与速度 ---------- */
+  (function () {
+    const host = V.$("#viz-comp"), res = D.comp;
+    let metric = "decomp";
+    const row = V.controls(host);
+    V.seg(row, [["decomp", "解压速度"], ["comp", "压缩速度"]], metric, v => { metric = v; draw(); });
+    const lg = V.h("div", { class: "legend", style: "margin:4px 0 2px" });
+    [["zlib", 1], ["bz2", 2], ["lzma", 3]].forEach(([n, k]) => lg.appendChild(V.h("span", {}, V.h("i", { style: `background:var(--${["", "blue", "orange", "aqua"][k]});border:0` }), n)));
+    host.appendChild(lg);
+    const stage = V.h("div", { class: "viz-stage" }); host.appendChild(stage);
+    const svg = V.svg(stage, 860, 330);
+    const tip = V.h("div", { class: "v-tip" }); stage.appendChild(tip);
+    const kinds = ["文本", "图片", "权重"], fam = a => a.split("-")[0], slot = { zlib: 1, bz2: 2, lzma: 3 };
+    function draw() {
+      V.clear(svg);
+      const L = 70, PW = 760, top = 30, PH = 240, X0 = 1, X1 = 6.5, Y0 = 1, Y1 = 1000;
+      const fx = v => L + (v - X0) / (X1 - X0) * PW;
+      const fy = v => top + PH - (Math.log10(v) - Math.log10(Y0)) / (Math.log10(Y1) - Math.log10(Y0)) * PH;
+      [1, 10, 100, 1000].forEach(v => { V.line(svg, L, fy(v), L + PW, fy(v), "v-grid"); V.text(svg, L - 8, fy(v) + 4, v, "xs mute mono", "end"); });
+      [1, 2, 3, 4, 5, 6].forEach(v => { V.line(svg, fx(v), top + PH, fx(v), top + PH + 4, "v-axis"); V.text(svg, fx(v), top + PH + 17, v + "×", "xs mute mono"); });
+      V.line(svg, L, top + PH, L + PW, top + PH, "v-axis");
+      V.text(svg, L + PW / 2, top + PH + 38, "压缩率（原大小 ÷ 压缩后大小）", "xs mute");
+      V.text(svg, 16, top + PH / 2, (metric === "decomp" ? "解压" : "压缩") + "速度（MB/s，对数）", "xs mute", "middle", { transform: `rotate(-90 16 ${top + PH / 2})` });
+      const pos = { "zlib-1": [-8, 4, "end"], "zlib-6": [0, -9, "middle"], "zlib-9": [8, 4, "start"], "bz2-9": [8, 4, "start"], "lzma-1": [-8, 4, "end"], "lzma-6": [8, 4, "start"] };
+      kinds.forEach(k => {
+        const pts = res.filter(r => r.data === k);
+        const cx = fx(pts.reduce((a, p) => a + p.ratio, 0) / pts.length);
+        if (k === "权重") V.text(svg, L + 4, top - 10, "权重（float32）", "sm b", "start");
+        else V.text(svg, cx, top - 10, k, "sm b");
+        ["zlib", "bz2", "lzma"].forEach(f => {
+          const ps = pts.filter(p => fam(p.algo) === f).sort((a, b) => a.ratio - b.ratio);
+          if (ps.length > 1) V.s("path", { d: ps.map((p, i) => (i ? "L" : "M") + fx(p.ratio).toFixed(1) + "," + fy(p[metric]).toFixed(1)).join(" "), cls: "v-line v-stroke-" + slot[f], "stroke-width": 1.5, fill: "none" }, svg);
+        });
+        pts.forEach(p => {
+          const x = fx(p.ratio), y = fy(p[metric]), [dx, dy, an] = pos[p.algo];
+          V.s("circle", { cx: x, cy: y, r: 5, cls: "v-fill-" + slot[fam(p.algo)], stroke: "var(--surface)", "stroke-width": 2 }, svg);
+          if (k !== "权重") V.text(svg, x + dx, y + dy, p.algo.split("-")[1], "xs mute mono", an);
+          const hitc = V.s("circle", { cx: x, cy: y, r: 11, fill: "transparent" }, svg);
+          hitc.addEventListener("mouseenter", () => {
+            const box = svg.getBoundingClientRect(), kk = 860 / box.width;
+            tip.innerHTML = `<b>${k} · ${p.algo}</b><br>压缩后 ${(p.size / 1e6).toFixed(2)} MB，${p.ratio.toFixed(2)} 倍<br>压缩 ${p.comp} MB/s，解压 ${p.decomp} MB/s`;
+            tip.style.left = (x / kk) + "px"; tip.style.top = (y / kk + 10) + "px"; tip.classList.add("show");
+          });
+          hitc.addEventListener("mouseleave", () => tip.classList.remove("show"));
+        });
+      });
+    }
+    draw();
+  })();
+
+  /* ---------- 打乱的读法 ---------- */
+  (function () {
+    const host = V.$("#viz-shuf"), real = D.shuf;
+    const N = 60000, SH = 1000, B = 64;
+    function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+    function perm(n, r) { const a = [...Array(n).keys()]; for (let i = n - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+    function stream(kind) {
+      const r = rng(7);
+      if (kind === 5) return perm(N, r);
+      const shards = kind === 0 ? [...Array(60).keys()] : perm(60, r);
+      const seq = [];
+      shards.forEach(s => { for (let i = 0; i < SH; i++) seq.push(s * SH + i); });
+      const size = [0, 0, 1000, 5000, 20000][kind];
+      if (!size) return seq;
+      const buf = [], out = [];
+      for (const it of seq) { if (buf.length < size) { buf.push(it); continue; } const j = Math.floor(r() * size); out.push(buf[j]); buf[j] = it; }
+      perm(buf.length, r).forEach(j => out.push(buf[j]));
+      return out;
+    }
+    let kind = 0;
+    const row = V.controls(host);
+    V.seg(row, real.map((x, i) => [i, x.name]), kind, v => { kind = +v; draw(); });
+    const svg = V.svg(host, 860, 260);
+    const tbl = V.h("div", { style: "margin-top:8px" }); host.appendChild(tbl);
+    const NAMES = ["T 恤", "裤子", "套衫", "连衣裙", "外套", "凉鞋", "衬衫", "运动鞋", "包", "短靴"];
+    function draw() {
+      V.clear(svg);
+      const L = 76, W = 760, T = 10, Hh = 200;
+      const seq = stream(kind);
+      for (let c = 0; c < 10; c++) {
+        const y = T + (c + 0.5) * Hh / 10;
+        V.line(svg, L, y, L + W, y, "v-grid");
+        V.text(svg, L - 8, y + 4, c + " " + NAMES[c], "xs mute", "end");
+      }
+      let d = "";
+      for (let i = 0; i < N; i += 15) {
+        const c = Math.floor(seq[i] / 6000);
+        const x = L + i / N * W, y = T + (c + 0.5) * Hh / 10 + (((Math.imul(seq[i], 2654435761) >>> 0) % 13) - 6) * 0.9;
+        d += `M${x.toFixed(1)},${y.toFixed(1)}h1.6v1.6h-1.6z`;
+      }
+      V.s("path", { d, fill: "var(--blue)", opacity: 0.75 }, svg);
+      V.line(svg, L, T + Hh, L + W, T + Hh, "v-axis");
+      [0, 15000, 30000, 45000, 60000].forEach(v => V.text(svg, L + v / N * W, T + Hh + 16, v, "xs mute mono"));
+      V.text(svg, L + W / 2, T + Hh + 36, "读出来的第几个样本", "xs mute");
+      let kinds = 0, nb = 0;
+      for (let i = 0; i + B <= N; i += B) { const s = new Set(); for (let j = i; j < i + B; j++) s.add(Math.floor(seq[j] / 6000)); kinds += s.size; nb++; }
+      tbl.innerHTML = "";
+      V.kv(tbl, real.map((x, i) => [x.name, x.kinds.toFixed(2), (100 * x.acc).toFixed(1) + "%", i === kind ? "hl" : ""]), { cols: 3, head: ["读法", "每批几种类别（真实运行）", "训练一轮后的测试准确率"] });
+      tbl.appendChild(V.h("p", { class: "muted", style: "font-size:13px;margin:6px 0 0" }, `这张图是浏览器里的模拟（随机数和 Python 不同）：每批平均 ${(kinds / nb).toFixed(2)} 种类别。`));
+    }
+    draw();
+  })();
+
+  /* ---------- 编码与乱码 ---------- */
+  (function () {
+    const host = V.$("#viz-enc");
+    let gbkMap = null;
+    function buildGBK() {           // 用浏览器的 GBK 解码器反推编码表：每个双字节组合解码一次
+      gbkMap = new Map();
+      const dec = new TextDecoder("gbk");
+      for (let a = 0x81; a <= 0xfe; a++) for (let b = 0x40; b <= 0xfe; b++) {
+        if (b === 0x7f) continue;
+        const ch = dec.decode(new Uint8Array([a, b]));
+        if (ch.length === 1 && ch !== "\ufffd" && !gbkMap.has(ch)) gbkMap.set(ch, [a, b]);
+      }
+    }
+    const gbk = ch => { const c = ch.codePointAt(0); if (c < 0x80) return [c]; if (!gbkMap) buildGBK(); return gbkMap.get(ch) || null; };
+    const u16 = ch => { const out = []; for (let i = 0; i < ch.length; i++) { const c = ch.charCodeAt(i); out.push(c & 255, c >> 8); } return out; };
+    let text = "数据 ok";
+    const row = V.controls(host);
+    const inp = V.h("input", { class: "enc-in", value: text }); inp.addEventListener("input", () => { text = inp.value; draw(); });
+    host.appendChild(inp);
+    [["数据 ok", "数据 ok"], ["O(n²)", "O(n²)"], ["é 和 é", "é 和 e\u0301"], ["ＡＩ１２３", "ＡＩ１２３"], ["😀", "😀"]].forEach(([l, v]) =>
+      V.button(row, l, () => { text = v; inp.value = v; draw(); }));
+    const out = V.h("div", { style: "margin-top:10px" }); host.appendChild(out);
+    function draw() {
+      const chars = [...text];
+      const enc = new TextEncoder();
+      const per = chars.map(ch => ({ ch, cp: ch.codePointAt(0), u8: [...enc.encode(ch)], g: gbk(ch), u16: u16(ch) }));
+      const show = (ch) => ch === " " ? "␣" : /\p{M}/u.test(ch) ? "◌" + ch : ch;
+      const cell = (p, bytes, bad) => `<span class="${bad ? "bad" : ""}" title="U+${p.cp.toString(16).toUpperCase().padStart(4, "0")}">${bad ? "无" : bytes.map(hex2).join(" ")}<small>${esc(show(p.ch))}</small></span>`;
+      const sum = arr => arr.reduce((n, x) => n + x, 0);
+      const u8all = per.flatMap(p => p.u8), gall = per.flatMap(p => p.g || [0x3f]), gBad = per.some(p => !p.g);
+      let html = '<table class="btbl"><tbody>';
+      html += `<tr><td>字符</td><td><div class="bytes">${per.map(p => `<span>U+${p.cp.toString(16).toUpperCase().padStart(4, "0")}<small>${esc(show(p.ch))}</small></span>`).join("")}</div></td><td class="n">${chars.length} 个</td></tr>`;
+      html += `<tr><td>UTF-8</td><td><div class="bytes">${per.map(p => cell(p, p.u8)).join("")}</div></td><td class="n">${u8all.length} 字节</td></tr>`;
+      html += `<tr><td>GBK</td><td><div class="bytes">${per.map(p => cell(p, p.g || [], !p.g)).join("")}</div></td><td class="n">${gBad ? "出错" : sum(per.map(p => p.g.length)) + " 字节"}</td></tr>`;
+      html += `<tr><td>UTF-16（LE）</td><td><div class="bytes">${per.map(p => cell(p, p.u16)).join("")}</div></td><td class="n">${sum(per.map(p => p.u16.length))} 字节</td></tr>`;
+      const asGBK = new TextDecoder("gbk").decode(new Uint8Array(u8all));
+      const g2u = new TextDecoder("utf-8").decode(new Uint8Array(gall));
+      const kun = new TextDecoder("gbk").decode(enc.encode(g2u));
+      html += `<tr><td>UTF-8 当 GBK 读</td><td colspan="2" style="font-size:15px">${esc(asGBK)}</td></tr>`;
+      html += `<tr><td>GBK 当 UTF-8 读</td><td colspan="2" style="font-size:15px">${gBad ? '<span class="muted">（有字符 GBK 表示不了，先换成了 ?）</span> ' : ""}${esc(g2u)}</td></tr>`;
+      html += `<tr><td>再存 UTF-8、当 GBK 读</td><td colspan="2" style="font-size:15px">${esc(kun)}</td></tr>`;
+      out.innerHTML = html + "</tbody></table>";
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

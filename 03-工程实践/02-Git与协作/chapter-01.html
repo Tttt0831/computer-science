@@ -1,0 +1,655 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 章 Git 的数据模型 · Git 与协作 · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="02" data-chapter="1">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">Git 与协作 · 第 1 章</p>
+  <h1>Git 的数据模型</h1>
+  <p class="lead">很多人用了好几年 Git，靠的是记住几条命令，一旦出了状况就只能删掉重新克隆。其实 Git 的核心非常小：一个按内容哈希命名的对象库，加上几个指向对象的指针。本章打开 .git 目录，一样一样看它存了什么：文件怎样变成对象，目录和提交怎样组成一张快照，暂存区在哪里，分支为什么只是一个 41 字节的文件。最后用一百多行 Python 从零写一个迷你 Git，它写出的仓库，真正的 git 能读，能校验。</p>
+  <p class="question"><b>核心问题</b>Git 到底存了些什么？为什么说提交是快照，分支只是指针？</p>
+  <div class="chips"><span class="chip">约 75 分钟</span><span class="chip">6 节</span><span class="chip">交互：存 10 个版本 · 算一个哈希 · 对象图 · 三个区域 · 分支在哪 · .git 怎样长出来</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>为什么需要版本控制</h2>
+<div class="key">版本控制解决三件事：<b>保存每一个版本</b>，随时能回到过去；<b>知道每次改了什么</b>、谁改的、为什么改；<b>多人同时修改</b>时能把各自的改动合到一起。最朴素的办法是每次复制一份整个目录，起名叫“最终版”“最终版2”“真的最终版”。</div>
+<p>复制目录的问题不只是名字乱。git_storage.sh 拿课程 01 的代码示例目录当作一个项目，保存 10 个版本，每个版本只改其中一个文件，比较两种做法占的空间：</p>
+<pre data-lang="out" data-title="git_storage.sh 的输出">1) 项目：17 个文件，共 40.5 KB
+
+2) 保存 10 个版本
+每个版本复制一份整个目录：406.0 KB
+git 的对象（每个对象单独压缩）：37.5 KB，46 objects
+git gc 打包以后（相似的对象之间只存差异）：28.2 KB
+
+3) 每个版本都还在，而且知道改了什么
+$ git log --oneline | head -4
+627bda5 版本 10：改 fake_train.py
+571e008 版本 9：改 shell_basics.sh
+d0768bc 版本 8：改 noisy.py
+418259a 版本 7：改 strict_mode.sh
+$ git diff --stat HEAD~3 HEAD
+ fake_train.py   | 1 +
+ noisy.py        | 1 +
+ shell_basics.sh | 1 +
+ 3 files changed, 3 insertions(+)</pre>
+<div class="viz" id="viz-store">
+  <p class="viz-title">存 10 个版本要多少空间</p>
+  <p class="viz-hint">每个版本保存之后，两种做法累计占用的空间。灰色是每次复制整个目录，蓝色是 git 的对象库；最右边的虚线是 git gc 打包之后的大小。鼠标停在柱子上看数值。</p>
+</div>
+<p>复制目录的开销随版本数线性增长，10 个版本就是 10 倍。git 存下 10 个版本，比复制一份还小：每个对象都单独压缩过；没改的文件，下一个版本直接复用原来的对象，只有改过的那个文件多存一份。打包（<code>git gc</code>）时，相似的对象之间再只存差异。更重要的是，git 记得每个版本改了哪几行、是谁在什么时候为什么改的，复制目录做不到这些。</p>
+<div class="tip">适合放进 Git 的是代码、配置和不大的文本：它们一行一行地变化，Git 能显示差异、能合并。训练数据、模型检查点这类大文件不要直接提交，在 <code>.gitignore</code> 里排除掉；它们的版本管理是课程 03 的内容。密码和密钥更不能提交：一旦进了历史，删掉文件也还在以前的提交里。</div>
+</section>
+
+<section class="sec">
+<h2>对象：用内容的哈希当名字</h2>
+<div class="key">Git 的仓库是一个<b>按内容寻址</b>的对象库：每个对象的名字，就是它内容的 SHA-1 哈希（40 位十六进制数）。同样的内容永远得到同样的名字；内容哪怕只改一个字节，名字就完全不同。文件内容存成的对象叫 <b>blob</b>。</div>
+<p>git_model.sh 在临时目录里建一个仓库，看一个文件怎样变成对象。作者和时间都是固定的，所以你自己运行时，得到的哈希和这里一模一样：</p>
+<pre data-lang="out" data-title="git_model.sh 的输出（第 1 部分）">1) 一个文件，一个对象
+$ git init -q -b main hello &amp;&amp; cd hello
+$ printf 'hello\n' &gt; hello.txt
+$ git hash-object hello.txt
+ce013625030ba8dba906f756967f9e9ca394464a
+$ python ../blob_sha.py hello.txt
+头部 b'blob 6\x00' + 内容 6 字节
+SHA-1 = ce013625030ba8dba906f756967f9e9ca394464a
+$ git add hello.txt
+$ find .git/objects -type f
+.git/objects/ce/013625030ba8dba906f756967f9e9ca394464a
+$ python ../show_object.py .git/objects/ce/013625030ba8dba906f756967f9e9ca394464a
+磁盘上 21 字节（zlib 压缩），解压后 13 字节：
+b'blob 6\x00hello\n'
+$ git cat-file -t ce01362
+blob
+$ git cat-file -p ce01362
+hello</pre>
+<p>blob 的哈希不是直接对文件内容算的：Git 在内容前面加上一个头部 <code>blob 6\0</code>（类型、空格、长度、一个零字节），再对整串字节算 SHA-1。blob_sha.py 用 Python 的 hashlib 照做一遍，结果和 <code>git hash-object</code> 完全相同。<code>git add</code> 以后，对象就存进 .git/objects，目录名是哈希的前两位，文件名是后 38 位，内容用 zlib 压缩过。注意 blob 里<b>没有文件名</b>，只有内容。</p>
+<pre data-lang="out" data-title="git_model.sh 的输出（第 2 部分）">2) 内容一样，就是同一个对象
+$ cp hello.txt copy.txt &amp;&amp; git add copy.txt
+$ git ls-files -s
+100644 ce013625030ba8dba906f756967f9e9ca394464a 0	copy.txt
+100644 ce013625030ba8dba906f756967f9e9ca394464a 0	hello.txt
+$ find .git/objects -type f | wc -l
+1
+$ printf 'hello!\n' &gt; hello.txt &amp;&amp; git hash-object hello.txt
+4effa19f4f75f846c3229b9dbdbad14eff362f32</pre>
+<p>copy.txt 和 hello.txt 内容相同，就是同一个对象，对象库里仍然只有一个文件。而 hello 后面多一个感叹号，哈希从 ce01362… 变成了 4effa19…，一点也不像。这两条性质，让 Git 既能自动去重，又能发现任何篡改和损坏：读出一个对象时重新算一遍哈希，对不上就是坏了。</p>
+<div class="viz" id="viz-hash">
+  <p class="viz-title">算一个哈希</p>
+  <p class="viz-hint">在框里改文字，看 Git 会给它起什么名字。哈希就在你的浏览器里计算，用的是和 Git 相同的规则；和上一次相比变了的位用颜色标出来。</p>
+</div>
+<div class="note" data-label="SHA-1 还安全吗">2017 年，研究者第一次造出了两个 SHA-1 相同的不同文件。Git 随后换成了带碰撞检测的 SHA-1 实现，能识别这类构造出来的攻击；从 2.29 版开始，也可以用 <code>git init --object-format=sha256</code> 建一个使用 SHA-256 的仓库。对日常使用来说，把哈希当作内容的唯一名字是可靠的。</div>
+</section>
+
+<section class="sec">
+<h2>树与提交：一张快照</h2>
+<div class="key"><b>树</b>对象记录一个目录：每一项是模式、类型、哈希和名字，子目录指向另一棵树。<b>提交</b>对象记录顶层目录的树、父提交、作者、提交者、时间和说明。一个提交是整个项目在那一刻的<b>快照</b>，不是一份差异；没有变的文件和目录，直接指向原来的对象。</div>
+<p>换一个有三个文件、一个子目录的小项目，提交三次：</p>
+<pre data-lang="out" data-title="git_model.sh 的输出（第 3 部分）">3) 树与提交
+$ git init -q -b main proj &amp;&amp; cd proj
+$ git add -A &amp;&amp; git commit -q -m '初始版本' &amp;&amp; git log --oneline
+7389efd 初始版本
+$ git cat-file -p HEAD
+tree 435a736e300c0d3eb7e3bc16f56ccd7f411c5d76
+author Student &lt;student@example.com&gt; 1767578400 +0800
+committer Student &lt;student@example.com&gt; 1767578400 +0800
+
+初始版本
+$ git cat-file -p HEAD^{tree}
+100644 blob 3bf24c0960c4157e6aca6ac497d81c07a824dc6b	README.md
+040000 tree 207d476912d1b44422acd104f34c7226b109ad0f	data
+100644 blob 0bb50e939f78f3fbe2b30719809266caefa6f26d	train.py
+$ git cat-file -p HEAD:data
+100644 blob ff9bc6d884efbf0f36d5c056c3c15506f1dbf4d0	labels.txt
+$ git commit -q -am '调高学习率' &amp;&amp; git cat-file -p HEAD
+tree 114ed75a66c1aaceadb94b8e06d4f53565082fc3
+parent 7389efdbc80d7d87b6ef8f4cf24af49d0761a185
+author Student &lt;student@example.com&gt; 1767582000 +0800
+committer Student &lt;student@example.com&gt; 1767582000 +0800
+
+调高学习率
+$ git ls-tree -r HEAD~1 &amp;&amp; git ls-tree -r HEAD
+100644 blob 3bf24c0960c4157e6aca6ac497d81c07a824dc6b	README.md
+100644 blob ff9bc6d884efbf0f36d5c056c3c15506f1dbf4d0	data/labels.txt
+100644 blob 0bb50e939f78f3fbe2b30719809266caefa6f26d	train.py
+100644 blob 3bf24c0960c4157e6aca6ac497d81c07a824dc6b	README.md
+100644 blob ff9bc6d884efbf0f36d5c056c3c15506f1dbf4d0	data/labels.txt
+100644 blob 3d6eeff3e1095f9d0f64f64e826674a0de932bcd	train.py
+$ git add eval.py &amp;&amp; git commit -q -m '加入评测脚本'
+$ git log --oneline &amp;&amp; git count-objects
+9681dc4 加入评测脚本
+0e82001 调高学习率
+7389efd 初始版本
+12 objects, 1 kilobytes</pre>
+<p>第一个提交没有 parent，后面的提交都写着上一个提交的哈希。第二个提交只改了 train.py：对比两次的 <code>git ls-tree</code>，README.md 和 data/labels.txt 的哈希完全没变，只有 train.py 换成了新的 blob。三个提交一共 12 个对象：第一次 6 个（3 个 blob、2 棵树、1 个提交），之后每次 3 个。</p>
+<div class="viz" id="viz-objects">
+  <p class="viz-title">对象图</p>
+  <p class="viz-hint">逐个提交播放。左边是提交，中间是树，右边是文件（blob）；橙色是这次提交新产生的对象，其余是复用的；实线箭头是这次提交的快照，旧提交的箭头变淡。所有哈希都来自上面的实测。</p>
+</div>
+<p>因为提交里写着父提交的哈希，而父提交里又写着它的父提交，最新一个提交的哈希实际上概括了全部历史：改动过去任何一个提交、任何一个文件，从那里往后所有提交的哈希都会变。所以拿到一个提交哈希，就能确定整个项目的内容和来历。下一章的变基会“改写历史”，说的就是生成一串新哈希的提交。</p>
+<p>既然存的是快照，<code>git diff</code> 显示的差异是从哪来的？是比较两张快照时临时算出来的。快照之间只有差异部分需要比较：两棵树里哈希相同的子树和文件，直接跳过，所以比较很快。</p>
+</section>
+
+<section class="sec">
+<h2>三个区域：工作区、暂存区与仓库</h2>
+<div class="key"><b>工作区</b>是你在编辑器里看到的文件；<b>暂存区</b>（也叫索引，.git/index）是下一次提交的草稿；<b>仓库</b>是已经提交的历史。<code>git add</code> 把文件此刻的内容存成 blob，并登记到暂存区；<code>git commit</code> 把暂存区整个存成树，再加一个提交。</div>
+<pre data-lang="out" data-title="git_model.sh 的输出（第 4 部分）">4) 三个区域：工作区、暂存区、仓库
+$ printf "lr = 0.05\nprint('train', lr)\n" &gt; train.py &amp;&amp; git status --short
+ M train.py
+$ git diff --name-only
+train.py
+$ git diff --staged --name-only
+$ git add train.py &amp;&amp; git status --short
+M  train.py
+$ git diff --name-only
+$ git diff --staged --name-only
+train.py
+$ echo '# 再改一行' &gt;&gt; train.py &amp;&amp; git status --short
+MM train.py
+$ git ls-files -s train.py &amp;&amp; git hash-object train.py
+100644 2a73586ec4204e48630a47970e83efde0dfe6f2a 0	train.py
+4aa8e3b5a7a898a9386240ea5a6c8eeea7740dbb
+$ git restore --staged train.py &amp;&amp; git status --short
+ M train.py
+$ git restore train.py &amp;&amp; git status --short &amp;&amp; echo 工作区干净
+工作区干净</pre>
+<p><code>git status --short</code> 每行前面有两列：第一列比较暂存区和仓库，第二列比较工作区和暂存区。<code> M</code> 是改了还没 add；<code>M </code> 是已经 add，等着提交；<code>MM</code> 是 add 之后又改了，这时暂存区和工作区是 train.py 的两个不同版本：<code>git ls-files -s</code> 显示暂存区里是 2a73586…，工作区的文件算出来是 4aa8e3b…。提交只会提交暂存区里的 2a73586…。</p>
+<div class="viz" id="viz-areas">
+  <p class="viz-title">三个区域</p>
+  <p class="viz-hint">逐步播放上面第 4 部分的每一条命令。三个框是 train.py 在三个区域里各是哪个版本；橙色是这一步变了的区域，下面是此刻 git status --short 的输出。</p>
+</div>
+<p>暂存区的用处是挑选：工作区里同时改了好几件事，可以只 add 其中一部分，分成几个提交，每个提交只做一件事（<code>git add -p</code> 甚至可以只暂存一个文件里的某几处改动）。下一章合并出现冲突时，冲突的几个版本也是放在暂存区里的。</p>
+<div class="warn"><code>git restore 文件</code> 用暂存区里的版本覆盖工作区，没有暂存过的修改<b>直接丢掉，找不回来</b>：它们从来没有被存成对象，Git 不知道它们存在过。已经 add 或者提交过的内容则几乎总能找回来（下一章的 reflog）。所以拿不准的时候，先 <code>git stash</code> 或者提交一下，再动手。</div>
+</section>
+
+<section class="sec">
+<h2>分支和 HEAD 只是指针</h2>
+<div class="key"><b>分支</b>就是 .git/refs/heads/ 下面的一个文本文件，里面只有一个提交哈希，41 个字节。<b>HEAD</b> 表示“我现在在哪”：通常写着 <code>ref: refs/heads/main</code>，指向一个分支。提交时，HEAD 指向的那个分支向前移到新提交上，其他分支不动。</div>
+<pre data-lang="out" data-title="git_model.sh 的输出（第 5 部分）">5) 分支和 HEAD 都只是文件
+$ cat .git/HEAD &amp;&amp; cat .git/refs/heads/main
+ref: refs/heads/main
+9681dc4a019b0be3dd4f16e486f4c6465e0521cc
+$ git branch exp &amp;&amp; wc -c .git/refs/heads/exp
+41 .git/refs/heads/exp
+$ git switch -q exp &amp;&amp; cat .git/HEAD
+ref: refs/heads/exp
+$ git commit -q -am '试一个更大的学习率' &amp;&amp; git log --oneline --decorate --all
+d274057 (HEAD -&gt; exp) 试一个更大的学习率
+9681dc4 (main) 加入评测脚本
+0e82001 调高学习率
+7389efd 初始版本
+$ git switch -q --detach HEAD~2 &amp;&amp; cat .git/HEAD &amp;&amp; git status | head -1
+0e820011fd6884b85d7dbedb9358f9b94c9e30c3
+HEAD detached at 0e82001
+$ git switch -q main &amp;&amp; git branch
+  exp
+* main</pre>
+<p>新建分支只是写一个 41 字节的文件，不复制任何代码，所以在 Git 里开分支几乎不花时间，可以为每个实验、每个功能随手开一个。切换到 exp 再提交，exp 前进到 d274057，main 还停在 9681dc4。<code>git switch --detach</code> 让 HEAD 直接写着一个提交哈希，叫<b>分离的 HEAD</b>：可以看、可以试，但在这里做的提交不属于任何分支，切走以后就没有名字指着它们了。</p>
+<div class="viz" id="viz-refs">
+  <p class="viz-title">分支在哪</p>
+  <p class="viz-hint">逐步播放上面第 5 部分。圆点是提交，方框是分支，HEAD 指向它当前所在的位置；下面是此刻 .git 里这几个文件的内容。</p>
+</div>
+<div class="tip">在分离的 HEAD 上做了提交，想留下来，就在切走之前 <code>git switch -c 新分支名</code> 给它起个名字。已经切走了也别慌，下一章的 <code>git reflog</code> 记着 HEAD 去过的每一个地方。</div>
+</section>
+
+<section class="sec">
+<h2>从零写一个迷你 Git</h2>
+<div class="key">前面看到的机制，用 Python 标准库一百多行就能实现。mini_git.py 分五步：对象库、树、提交、引用、历史与检出。每一步只用到前一步的函数。它写出的 .git 目录格式和 Git 完全一样，所以真正的 git 可以直接读它。</div>
+<p>第 1 步，对象库：加头部、算哈希、压缩、按哈希存放；读的时候解压、拆开头部、检查长度。</p>
+<pre data-lang="py" data-title="mini_git.py：第 1 步 对象库">def hash_object(data, kind="blob", write=True):
+    """对象 = 类型 + 空格 + 长度 + \\0 + 内容。它的名字是这串字节的 SHA-1，
+    存在 .git/objects/前两位/后 38 位，用 zlib 压缩。"""
+    raw = f"{kind} {len(data)}".encode() + b"\0" + data
+    sha = hashlib.sha1(raw).hexdigest()
+    path = GIT / "objects" / sha[:2] / sha[2:]
+    if write and not path.exists():                 # 同样的内容只存一份
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(zlib.compress(raw))
+    return sha
+
+def read_object(sha):
+    raw = zlib.decompress((GIT / "objects" / sha[:2] / sha[2:]).read_bytes())
+    head, data = raw.split(b"\0", 1)
+    kind, size = head.decode().split()
+    assert int(size) == len(data), "对象损坏"
+    return kind, data</pre>
+<p>第 2、3 步，树和提交：树把每一项的“模式 名字\0”和 20 字节的二进制哈希拼在一起，子目录递归处理；提交就是几行文字。</p>
+<pre data-lang="py" data-title="mini_git.py：第 2、3 步 树与提交">def write_tree(directory="."):
+    """每一项是 “模式 名字\\0” 加 20 字节的哈希；子目录递归存成子树。"""
+    entries = []
+    for p in Path(directory).iterdir():
+        if p.name == ".git":
+            continue
+        if p.is_dir():
+            mode, sha = "40000", write_tree(p)
+        else:
+            mode, sha = "100644", hash_object(p.read_bytes())
+        entries.append((p.name + "/" * p.is_dir(), mode, p.name, sha))
+    entries.sort()                    # git 的排序：目录名当作末尾多一个 /
+    data = b"".join(f"{mode} {name}".encode() + b"\0" + bytes.fromhex(sha)
+                    for _, mode, name, sha in entries)
+    return hash_object(data, "tree")
+
+def commit_tree(tree, parent, message, when):
+    lines = [f"tree {tree}"] + ([f"parent {parent}"] if parent else []) + [
+        f"author {AUTHOR} {when} +0800",
+        f"committer {AUTHOR} {when} +0800", "", message]
+    return hash_object(("\n".join(lines) + "\n").encode(), "commit")</pre>
+<p>第 4、5 步，引用、历史与检出：分支是一个装着哈希的文件，提交以后把它改成新提交的哈希；log 顺着 parent 往回走。checkout 反过来，把一棵树里的文件写回工作目录，代码在源文件里。</p>
+<pre data-lang="py" data-title="mini_git.py：第 4、5 步 引用、历史与检出">def resolve(name="HEAD"):
+    """名字 → 提交哈希。分支是 .git/refs/heads/ 下只装着一个哈希的文件。"""
+    path = GIT / (head_ref() if name == "HEAD" else f"refs/heads/{name}")
+    return path.read_text().strip() if path.exists() else None
+
+def update_ref(sha, ref=None):
+    path = GIT / (ref or head_ref())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(sha + "\n", newline="\n")
+
+def commit(message, when):
+    sha = commit_tree(write_tree(), resolve(), message, when)
+    update_ref(sha)                                 # 分支向前移一步，指向新提交
+    return sha
+
+def log():
+    sha = resolve()
+    while sha:                                      # 顺着 parent 一路往回走
+        _, data = read_object(sha)
+        head, message = data.decode().split("\n\n", 1)
+        fields = dict(line.split(" ", 1) for line in head.split("\n"))
+        print(sha[:7], message.strip())
+        sha = fields.get("parent")</pre>
+<p>mini_git_demo.sh 用它建一个和第 3 节一样的小项目：</p>
+<pre data-lang="out" data-title="mini_git_demo.sh 的输出（第 1、2 部分）">1) 对象：和 git 算出的哈希一样
+$ python ../mini_git.py init
+$ find .git
+.git
+.git/HEAD
+.git/objects
+.git/refs
+.git/refs/heads
+$ python ../mini_git.py hash-object train.py
+0bb50e939f78f3fbe2b30719809266caefa6f26d
+$ git hash-object train.py
+0bb50e939f78f3fbe2b30719809266caefa6f26d
+
+2) 树和提交
+$ python ../mini_git.py write-tree
+435a736e300c0d3eb7e3bc16f56ccd7f411c5d76
+$ python ../mini_git.py cat-file $(python ../mini_git.py write-tree)
+tree 104 字节
+  100644 README.md 3bf24c0960c4157e6aca6ac497d81c07a824dc6b
+  40000 data 207d476912d1b44422acd104f34c7226b109ad0f
+  100644 train.py 0bb50e939f78f3fbe2b30719809266caefa6f26d
+$ python ../mini_git.py commit '初始版本' 1767578400
+7389efdbc80d7d87b6ef8f4cf24af49d0761a185
+$ cat .git/HEAD .git/refs/heads/main
+ref: refs/heads/main
+7389efdbc80d7d87b6ef8f4cf24af49d0761a185
+$ python ../mini_git.py commit '调高学习率' 1767582000
+0e820011fd6884b85d7dbedb9358f9b94c9e30c3
+$ python ../mini_git.py log
+0e82001 调高学习率
+7389efd 初始版本
+$ find .git/objects -type f | wc -l
+9</pre>
+<div class="viz" id="viz-mini">
+  <p class="viz-title">.git 怎样长出来</p>
+  <p class="viz-hint">逐步播放 mini_git 的每一条命令，看 .git 目录里多了哪些文件（橙色是新出现的）。每个对象文件后面注明它是什么。</p>
+</div>
+<p>注意两个提交的哈希：7389efd 和 0e82001，和第 3 节用真正的 git 提交时得到的一模一样。内容相同、作者和时间相同，Git 算出的名字就相同，不管是谁写的程序。再让真正的 git 来读这个仓库：</p>
+<pre data-lang="out" data-title="mini_git_demo.sh 的输出（第 3、4 部分）">3) 让真正的 git 来读
+$ git log --oneline
+0e82001 调高学习率
+7389efd 初始版本
+$ git cat-file -p HEAD
+tree 114ed75a66c1aaceadb94b8e06d4f53565082fc3
+parent 7389efdbc80d7d87b6ef8f4cf24af49d0761a185
+author Student &lt;student@example.com&gt; 1767582000 +0800
+committer Student &lt;student@example.com&gt; 1767582000 +0800
+
+调高学习率
+$ git ls-tree -r HEAD
+100644 blob 3bf24c0960c4157e6aca6ac497d81c07a824dc6b	README.md
+100644 blob ff9bc6d884efbf0f36d5c056c3c15506f1dbf4d0	data/labels.txt
+100644 blob 3d6eeff3e1095f9d0f64f64e826674a0de932bcd	train.py
+$ git fsck --full &amp;&amp; echo fsck 没有发现问题
+fsck 没有发现问题
+
+4) 分支与检出
+$ python ../mini_git.py branch exp
+$ ls .git/refs/heads
+exp
+main
+$ python ../mini_git.py checkout $(git rev-parse HEAD~1)
+$ cat train.py
+lr = 0.01
+print('train', lr)
+$ git show HEAD~1:train.py
+lr = 0.01
+print('train', lr)</pre>
+<p><code>git log</code>、<code>git cat-file</code> 都正常工作，<code>git fsck --full</code> 逐个检查了所有对象的格式和哈希，没有发现问题。mini_git 还缺很多东西：暂存区、差异、合并、打包、和远程仓库同步。其中合并是下一章的主题；有兴趣的话，可以照着延伸阅读里的 Write yourself a Git 把它补全。</p>
+</section>
+
+<section class="end" id="summary">
+<h2>本章小结</h2>
+<div class="summary-grid">
+  <div><b>版本控制</b>保存每个版本、记录改了什么、合并多人的修改。实测存 10 个版本：复制目录 406 KB，git 37.5 KB，打包后 28.2 KB。</div>
+  <div><b>对象</b>对象的名字是“类型 长度\0内容”的 SHA-1。内容相同就是同一个对象，改一个字节名字全变。blob 只存内容，不存文件名。</div>
+  <div><b>树与提交</b>树记录目录，提交记录树、父提交、作者和说明。提交是快照；没变的部分复用原来的对象，差异是比较时临时算的。</div>
+  <div><b>三个区域</b>工作区、暂存区、仓库。add 把内容存成 blob 登记到暂存区，commit 把暂存区存成树。没 add 过的修改被 restore 就找不回来。</div>
+  <div><b>分支与 HEAD</b>分支是装着一个提交哈希的 41 字节文件；HEAD 指向当前分支，提交时那个分支前移。分离的 HEAD 上的提交要及时起名。</div>
+  <div><b>迷你 Git</b>对象库、树、提交、引用、历史，一百多行 Python。写出的仓库哈希和 git 相同，git fsck 检查通过。</div>
+</div>
+</section>
+
+<section class="end" id="exercises">
+<h2>练习</h2>
+<ol class="exercises">
+  <li>把一个已经提交过的文件改名（内容不变）再提交，会产生哪些新对象？ <span class="lvl e">基础</span>
+    <details><summary>查看解答</summary><p>不会产生新的 blob，因为内容没变，哈希不变。文件名记录在树里，所以所在目录的树变了，它上面一直到根目录的每一层树都变了，再加一个新提交。文件在根目录下时，就是 1 棵新树加 1 个新提交。这也说明 Git 并不“记录改名”，git log --follow 显示的改名是比较前后两张快照时推断出来的。</p></details></li>
+  <li><code>git status --short</code> 显示 <code>MM train.py</code>。三个区域里的 train.py 各是什么状态？现在执行 <code>git commit</code>，提交的是哪个版本？ <span class="lvl e">基础</span>
+    <details><summary>查看解答</summary><p>第一列 M：暂存区和仓库（HEAD）不同，有一个已经 add 的版本；第二列 M：工作区和暂存区又不同，add 之后又改过。三个区域里是三个不同的版本。git commit 只提交暂存区里的那个版本，工作区里后来的修改留在原地，提交以后 git status 会显示 <code> M train.py</code>。想连后来的修改一起提交，先再 add 一次，或者用 git commit -a。</p></details></li>
+  <li>修改深层目录里的一个文件 a/b/c/d.txt 并提交，会产生几个新对象？如果同时还修改了 a/x.txt 呢？ <span class="lvl m">进阶</span>
+    <details><summary>查看解答</summary><p>d.txt 的新 blob 1 个；c、b、a 三层目录和根目录的树各变一次，4 棵新树；再加 1 个提交，一共 6 个。同时改 a/x.txt：多一个 x.txt 的 blob，但 a 和根目录的树本来就要重写，不会再多出树，所以一共 7 个。路径上的每一层树都要重写，这正是“快照 + 复用”的代价，好在树对象都很小。</p></details></li>
+  <li>你在分离的 HEAD 上做了两个提交，然后 <code>git switch main</code>。这两个提交还在吗？怎样把它们找回来？ <span class="lvl m">进阶</span>
+    <details><summary>查看解答</summary><p>还在。提交对象已经存进对象库，只是没有分支指着它们；Git 要过很久（默认几周以后，执行 gc 时）才会清理这种没人引用的对象。切走时 Git 会提示那两个提交的哈希；忘了的话，<code>git reflog</code> 列出 HEAD 最近去过的位置，找到那个哈希，<code>git branch 新名字 哈希</code> 就救回来了。</p></details></li>
+  <li>给 mini_git.py 加一个 status 命令：比较工作目录和 HEAD 指向的提交，列出新增、修改和删除的文件。说出思路即可。 <span class="lvl h">挑战</span>
+    <details><summary>查看解答</summary><p>写一个函数把树展开成“路径 → blob 哈希”的字典：读 HEAD 的提交，取出树，像 restore 那样递归，子树就把目录名拼到路径前面。再遍历工作目录（跳过 .git），对每个文件用 <code>hash_object(data, write=False)</code> 算哈希但不写入，得到另一个字典。两个字典比较：只在工作目录里有的是新增，只在 HEAD 里有的是删除，两边都有但哈希不同的是修改。哈希相同就不用比较内容，这正是内容寻址的好处。真正的 git 还会借助暂存区里记下的文件大小和修改时间，跳过没动过的文件，连哈希都不用算。</p></details></li>
+</ol>
+</section>
+
+<section class="end" id="more">
+<h2>配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/git_model.sh">git_model.sh</a> <span class="muted">— 本章的主要实验：对象、树与提交、三个区域、分支和 HEAD</span></li>
+  <li><a href="代码示例/git_storage.sh">git_storage.sh</a> <span class="muted">— 保存 10 个版本：复制目录与 git 对象库占的空间</span></li>
+  <li><a href="代码示例/mini_git.py">mini_git.py</a>、<a href="代码示例/mini_git_demo.sh">mini_git_demo.sh</a> <span class="muted">— 从零写的迷你 Git，以及让真正的 git 读它写出的仓库</span></li>
+  <li><a href="代码示例/blob_sha.py">blob_sha.py</a>、<a href="代码示例/show_object.py">show_object.py</a>、<a href="代码示例/git_graph.py">git_graph.py</a> <span class="muted">— 自己算 blob 的哈希、解压一个对象、导出对象之间的关系</span></li>
+  <li><a href="https://git-scm.com/book/zh/v2/Git-%E5%86%85%E9%83%A8%E5%8E%9F%E7%90%86-%E5%BA%95%E5%B1%82%E5%91%BD%E4%BB%A4%E4%B8%8E%E4%B8%8A%E5%B1%82%E5%91%BD%E4%BB%A4" target="_blank" rel="noopener">Pro Git 第 10 章：Git 内部原理</a> <span class="muted">— 对象、引用、打包文件的官方讲解，有中文版</span></li>
+  <li><a href="https://wyag.thb.lt/" target="_blank" rel="noopener">Write yourself a Git</a> <span class="muted">— 用 Python 一步步实现一个更完整的 Git</span></li>
+  <li><a href="https://missing.csail.mit.edu/2020/version-control/" target="_blank" rel="noopener">Missing Semester：Version Control (Git)</a> <span class="muted">— 从数据模型讲起的 Git 入门</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+const D = {"git":{"model":{"commits":[{"sha":"7389efdbc80d7d87b6ef8f4cf24af49d0761a185","tree":"435a736e300c0d3eb7e3bc16f56ccd7f411c5d76","msg":"初始版本","parents":[]},{"sha":"0e820011fd6884b85d7dbedb9358f9b94c9e30c3","tree":"114ed75a66c1aaceadb94b8e06d4f53565082fc3","msg":"调高学习率","parents":["7389efdbc80d7d87b6ef8f4cf24af49d0761a185"]},{"sha":"9681dc4a019b0be3dd4f16e486f4c6465e0521cc","tree":"c55ac1149cda2ca80c36b370c61de5763fdebc48","msg":"加入评测脚本","parents":["0e820011fd6884b85d7dbedb9358f9b94c9e30c3"]}],"objects":{"3bf24c0960c4157e6aca6ac497d81c07a824dc6b":{"type":"blob","text":"# 小项目\n"},"ff9bc6d884efbf0f36d5c056c3c15506f1dbf4d0":{"type":"blob","text":"cat\ndog\n"},"207d476912d1b44422acd104f34c7226b109ad0f":{"type":"tree","items":[{"name":"labels.txt","type":"blob","sha":"ff9bc6d884efbf0f36d5c056c3c15506f1dbf4d0"}]},"0bb50e939f78f3fbe2b30719809266caefa6f26d":{"type":"blob","text":"lr = 0.01\nprint('train', lr)\n"},"435a736e300c0d3eb7e3bc16f56ccd7f411c5d76":{"type":"tree","items":[{"name":"README.md","type":"blob","sha":"3bf24c0960c4157e6aca6ac497d81c07a824dc6b"},{"name":"data","type":"tree","sha":"207d476912d1b44422acd104f34c7226b109ad0f"},{"name":"train.py","type":"blob","sha":"0bb50e939f78f3fbe2b30719809266caefa6f26d"}]},"3d6eeff3e1095f9d0f64f64e826674a0de932bcd":{"type":"blob","text":"lr = 0.03\nprint('train', lr)\n"},"114ed75a66c1aaceadb94b8e06d4f53565082fc3":{"type":"tree","items":[{"name":"README.md","type":"blob","sha":"3bf24c0960c4157e6aca6ac497d81c07a824dc6b"},{"name":"data","type":"tree","sha":"207d476912d1b44422acd104f34c7226b109ad0f"},{"name":"train.py","type":"blob","sha":"3d6eeff3e1095f9d0f64f64e826674a0de932bcd"}]},"bf946c4c49752287b48be5aceb9b5e7d3a79a619":{"type":"blob","text":"print('eval')\n"},"c55ac1149cda2ca80c36b370c61de5763fdebc48":{"type":"tree","items":[{"name":"README.md","type":"blob","sha":"3bf24c0960c4157e6aca6ac497d81c07a824dc6b"},{"name":"data","type":"tree","sha":"207d476912d1b44422acd104f34c7226b109ad0f"},{"name":"eval.py","type":"blob","sha":"bf946c4c49752287b48be5aceb9b5e7d3a79a619"},{"name":"train.py","type":"blob","sha":"3d6eeff3e1095f9d0f64f64e826674a0de932bcd"}]}},"refs":{"refs/heads/main":"9681dc4a019b0be3dd4f16e486f4c6465e0521cc"},"head":"refs/heads/main"},"branch":{"commits":[{"sha":"7389efdbc80d7d87b6ef8f4cf24af49d0761a185","tree":"435a736e300c0d3eb7e3bc16f56ccd7f411c5d76","msg":"初始版本","parents":[]},{"sha":"0e820011fd6884b85d7dbedb9358f9b94c9e30c3","tree":"114ed75a66c1aaceadb94b8e06d4f53565082fc3","msg":"调高学习率","parents":["7389efdbc80d7d87b6ef8f4cf24af49d0761a185"]},{"sha":"9681dc4a019b0be3dd4f16e486f4c6465e0521cc","tree":"c55ac1149cda2ca80c36b370c61de5763fdebc48","msg":"加入评测脚本","parents":["0e820011fd6884b85d7dbedb9358f9b94c9e30c3"]},{"sha":"d27405763f999fcc0b59f8900518a30c33bdbcb5","tree":"7930bf4aa56349531642dc65f6f5a2d67c9265b1","msg":"试一个更大的学习率","parents":["9681dc4a019b0be3dd4f16e486f4c6465e0521cc"]}],"objects":{"3bf24c0960c4157e6aca6ac497d81c07a824dc6b":{"type":"blob","text":"# 小项目\n"},"ff9bc6d884efbf0f36d5c056c3c15506f1dbf4d0":{"type":"blob","text":"cat\ndog\n"},"207d476912d1b44422acd104f34c7226b109ad0f":{"type":"tree","items":[{"name":"labels.txt","type":"blob","sha":"ff9bc6d884efbf0f36d5c056c3c15506f1dbf4d0"}]},"0bb50e939f78f3fbe2b30719809266caefa6f26d":{"type":"blob","text":"lr = 0.01\nprint('train', lr)\n"},"435a736e300c0d3eb7e3bc16f56ccd7f411c5d76":{"type":"tree","items":[{"name":"README.md","type":"blob","sha":"3bf24c0960c4157e6aca6ac497d81c07a824dc6b"},{"name":"data","type":"tree","sha":"207d476912d1b44422acd104f34c7226b109ad0f"},{"name":"train.py","type":"blob","sha":"0bb50e939f78f3fbe2b30719809266caefa6f26d"}]},"3d6eeff3e1095f9d0f64f64e826674a0de932bcd":{"type":"blob","text":"lr = 0.03\nprint('train', lr)\n"},"114ed75a66c1aaceadb94b8e06d4f53565082fc3":{"type":"tree","items":[{"name":"README.md","type":"blob","sha":"3bf24c0960c4157e6aca6ac497d81c07a824dc6b"},{"name":"data","type":"tree","sha":"207d476912d1b44422acd104f34c7226b109ad0f"},{"name":"train.py","type":"blob","sha":"3d6eeff3e1095f9d0f64f64e826674a0de932bcd"}]},"bf946c4c49752287b48be5aceb9b5e7d3a79a619":{"type":"blob","text":"print('eval')\n"},"c55ac1149cda2ca80c36b370c61de5763fdebc48":{"type":"tree","items":[{"name":"README.md","type":"blob","sha":"3bf24c0960c4157e6aca6ac497d81c07a824dc6b"},{"name":"data","type":"tree","sha":"207d476912d1b44422acd104f34c7226b109ad0f"},{"name":"eval.py","type":"blob","sha":"bf946c4c49752287b48be5aceb9b5e7d3a79a619"},{"name":"train.py","type":"blob","sha":"3d6eeff3e1095f9d0f64f64e826674a0de932bcd"}]},"57fc007dd4402586536b199e8f5800e2ff28f3a5":{"type":"blob","text":"lr = 0.1\nprint('train', lr)\n"},"7930bf4aa56349531642dc65f6f5a2d67c9265b1":{"type":"tree","items":[{"name":"README.md","type":"blob","sha":"3bf24c0960c4157e6aca6ac497d81c07a824dc6b"},{"name":"data","type":"tree","sha":"207d476912d1b44422acd104f34c7226b109ad0f"},{"name":"eval.py","type":"blob","sha":"bf946c4c49752287b48be5aceb9b5e7d3a79a619"},{"name":"train.py","type":"blob","sha":"57fc007dd4402586536b199e8f5800e2ff28f3a5"}]}},"refs":{"refs/heads/exp":"d27405763f999fcc0b59f8900518a30c33bdbcb5","refs/heads/main":"9681dc4a019b0be3dd4f16e486f4c6465e0521cc"},"head":"refs/heads/main"}},"minisnap":[{"step":"init","files":[".git/HEAD"]},{"step":"write-tree","files":[".git/HEAD",".git/objects/0b/b50e939f78f3fbe2b30719809266caefa6f26d",".git/objects/20/7d476912d1b44422acd104f34c7226b109ad0f",".git/objects/3b/f24c0960c4157e6aca6ac497d81c07a824dc6b",".git/objects/43/5a736e300c0d3eb7e3bc16f56ccd7f411c5d76",".git/objects/ff/9bc6d884efbf0f36d5c056c3c15506f1dbf4d0"]},{"step":"commit 1","files":[".git/HEAD",".git/objects/0b/b50e939f78f3fbe2b30719809266caefa6f26d",".git/objects/20/7d476912d1b44422acd104f34c7226b109ad0f",".git/objects/3b/f24c0960c4157e6aca6ac497d81c07a824dc6b",".git/objects/43/5a736e300c0d3eb7e3bc16f56ccd7f411c5d76",".git/objects/73/89efdbc80d7d87b6ef8f4cf24af49d0761a185",".git/objects/ff/9bc6d884efbf0f36d5c056c3c15506f1dbf4d0",".git/refs/heads/main"]},{"step":"commit 2","files":[".git/HEAD",".git/objects/0b/b50e939f78f3fbe2b30719809266caefa6f26d",".git/objects/0e/820011fd6884b85d7dbedb9358f9b94c9e30c3",".git/objects/11/4ed75a66c1aaceadb94b8e06d4f53565082fc3",".git/objects/20/7d476912d1b44422acd104f34c7226b109ad0f",".git/objects/3b/f24c0960c4157e6aca6ac497d81c07a824dc6b",".git/objects/3d/6eeff3e1095f9d0f64f64e826674a0de932bcd",".git/objects/43/5a736e300c0d3eb7e3bc16f56ccd7f411c5d76",".git/objects/73/89efdbc80d7d87b6ef8f4cf24af49d0761a185",".git/objects/ff/9bc6d884efbf0f36d5c056c3c15506f1dbf4d0",".git/refs/heads/main"]},{"step":"branch exp","files":[".git/HEAD",".git/objects/0b/b50e939f78f3fbe2b30719809266caefa6f26d",".git/objects/0e/820011fd6884b85d7dbedb9358f9b94c9e30c3",".git/objects/11/4ed75a66c1aaceadb94b8e06d4f53565082fc3",".git/objects/20/7d476912d1b44422acd104f34c7226b109ad0f",".git/objects/3b/f24c0960c4157e6aca6ac497d81c07a824dc6b",".git/objects/3d/6eeff3e1095f9d0f64f64e826674a0de932bcd",".git/objects/43/5a736e300c0d3eb7e3bc16f56ccd7f411c5d76",".git/objects/73/89efdbc80d7d87b6ef8f4cf24af49d0761a185",".git/objects/ff/9bc6d884efbf0f36d5c056c3c15506f1dbf4d0",".git/refs/heads/exp",".git/refs/heads/main"]}],"storage":{"rows":[{"v":1,"copies":40.5,"git":22.5},{"v":2,"copies":81.0,"git":23.9},{"v":3,"copies":121.5,"git":25.5},{"v":4,"copies":162.1,"git":27.2},{"v":5,"copies":202.7,"git":28.9},{"v":6,"copies":243.3,"git":30.3},{"v":7,"copies":283.9,"git":32.2},{"v":8,"copies":324.6,"git":33.2},{"v":9,"copies":365.2,"git":35.8},{"v":10,"copies":406.0,"git":37.5}],"packed":28.2}};
+const M = D.git.model, B = D.git.branch;
+const s7 = h => h.slice(0, 7);
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 200,
+    groups: [{ x: 8, y: 10, w: 560, h: 180, label: "Git 存了什么" }, { x: 580, y: 10, w: 272, h: 180, label: "自己动手" }],
+    nodes: [
+      { s: 1, x: 95, y: 72, t: "为什么", w: 110 },
+      { s: 2, x: 250, y: 72, t: "对象", w: 110, cls: "accent" },
+      { s: 3, x: 420, y: 72, t: "树与提交", w: 120 },
+      { s: 4, x: 250, y: 145, t: "三个区域", w: 120 },
+      { s: 5, x: 420, y: 145, t: "分支与 HEAD", w: 130 },
+      { s: 6, x: 715, y: 108, t: "迷你 Git", w: 120, cls: "accent" }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 2, b: 4 }, { a: 3, b: 5 }, { a: 3, b: 6 }, { a: 5, b: 6 }]
+  });
+
+  /* ---------- 存 10 个版本 ---------- */
+  (function () {
+    const host = V.$("#viz-store"), S = D.storage;
+    const svg = V.svg(host, 860, 270);
+    const X0 = 60, W = 660, Y0 = 220, H = 180, MAXV = 420, y = v => Y0 - v / MAXV * H;
+    [0, 100, 200, 300, 400].forEach(v => { V.line(svg, X0, y(v), X0 + W, y(v), "thin"); V.text(svg, X0 - 8, y(v) + 4, v + "", "xs mute", "end"); });
+    V.text(svg, X0 - 8, 16, "KB", "xs mute", "end");
+    const gw = W / S.rows.length;
+    S.rows.forEach((r, i) => {
+      const cx = X0 + gw * i + gw / 2;
+      const a = V.s("rect", { x: cx - 25, y: y(r.copies), width: 24, height: Y0 - y(r.copies), rx: 3, cls: "v-bar" }, svg);
+      V.s("title", { text: `版本 ${r.v}：复制目录累计 ${r.copies} KB` }, a);
+      const b = V.s("rect", { x: cx + 1, y: y(r.git), width: 24, height: Y0 - y(r.git), rx: 3, cls: "v-bar blue" }, svg);
+      V.s("title", { text: `版本 ${r.v}：git 对象累计 ${r.git} KB` }, b);
+      V.text(svg, cx, Y0 + 18, "v" + r.v, "xs mute");
+    });
+    const last = S.rows[S.rows.length - 1], lx = X0 + gw * (S.rows.length - 0.5);
+    V.text(svg, lx + 34, y(last.copies) + 2, "复制目录 " + last.copies + " KB", "xs b", "start");
+    V.text(svg, lx + 34, y(last.git) - 14, "git " + last.git + " KB", "xs b blue", "start");
+    V.line(svg, lx - 2, y(S.packed), lx + 30, y(S.packed), "dash hl");
+    V.text(svg, lx + 34, y(S.packed) + 2, "gc 打包后 " + S.packed + " KB", "xs hl", "start");
+    V.rect(svg, X0, 244, 12, 12, "", 3).setAttribute("class", "v-bar");
+    V.text(svg, X0 + 18, 254, "每次复制整个目录", "xs", "start");
+    V.rect(svg, X0 + 140, 244, 12, 12, "", 3).setAttribute("class", "v-bar blue");
+    V.text(svg, X0 + 158, 254, "git 对象库", "xs", "start");
+  })();
+
+  /* ---------- 算一个哈希 ---------- */
+  function sha1(bytes) {
+    const total = Math.ceil((bytes.length + 9) / 64) * 64, m = new Uint8Array(total);
+    m.set(bytes); m[bytes.length] = 0x80;
+    const dv = new DataView(m.buffer), bits = bytes.length * 8;
+    dv.setUint32(total - 4, bits >>> 0); dv.setUint32(total - 8, Math.floor(bits / 4294967296));
+    let h = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    const w = new Uint32Array(80);
+    for (let off = 0; off < total; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4);
+      for (let i = 16; i < 80; i++) { const x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]; w[i] = (x << 1) | (x >>> 31); }
+      let [a, b, c, d, e] = h;
+      for (let i = 0; i < 80; i++) {
+        const f = i < 20 ? (b & c) | (~b & d) : i < 40 ? b ^ c ^ d : i < 60 ? (b & c) | (b & d) | (c & d) : b ^ c ^ d;
+        const k = i < 20 ? 0x5A827999 : i < 40 ? 0x6ED9EBA1 : i < 60 ? 0x8F1BBCDC : 0xCA62C1D6;
+        const t = (((a << 5) | (a >>> 27)) + f + e + k + w[i]) >>> 0;
+        e = d; d = c; c = ((b << 30) | (b >>> 2)) >>> 0; b = a; a = t;
+      }
+      h = [h[0] + a, h[1] + b, h[2] + c, h[3] + d, h[4] + e].map(x => x >>> 0);
+    }
+    return h.map(x => x.toString(16).padStart(8, "0")).join("");
+  }
+  (function () {
+    const host = V.$("#viz-hash");
+    let text = "hello", nl = true, prev = null;
+    const row = V.controls(host);
+    const inp = V.input(row, "文件内容", text, v => { text = v; draw(); }, { style: "width:200px;font-family:var(--mono)" });
+    const nb = V.button(row, "末尾带换行 \\n", () => { nl = !nl; nb.classList.toggle("on", nl); draw(); }, "on");
+    ["hello", "hello!", "Hello", "lr = 0.01"].forEach(t => V.button(row, t, () => { text = t; inp.value = t; draw(); }));
+    const box = V.h("div");
+    host.appendChild(box);
+    const out = V.stepText(host);
+    const esc = s => s.replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+    function draw() {
+      const content = new TextEncoder().encode(text + (nl ? "\n" : ""));
+      const head = new TextEncoder().encode(`blob ${content.length}\0`);
+      const all = new Uint8Array(head.length + content.length);
+      all.set(head); all.set(content, head.length);
+      const h = sha1(all);
+      const diff = prev ? [...h].filter((c, i) => c !== prev[i]).length : 0;
+      const shown = prev ? [...h].map((c, i) => c !== prev[i] ? `<b style="color:var(--hl)">${c}</b>` : c).join("") : h;
+      V.clear(box);
+      V.kv(box, [
+        ["交给 SHA-1 的字节", esc(`blob ${content.length}`) + '<span style="color:var(--hl)">\\0</span>' + esc(JSON.stringify(text + (nl ? "\n" : "")).slice(1, -1))],
+        ["长度", `头部 ${head.length} 字节 + 内容 ${content.length} 字节`],
+        ["对象名（SHA-1）", shown, "hl"],
+        ["存放位置", `.git/objects/${h.slice(0, 2)}/${h.slice(2)}`]
+      ]);
+      out.innerHTML = prev == null ? "这就是 Git 给这段内容起的名字。改一下框里的文字，或者点上面的按钮。"
+        : diff ? `40 位里有 <b>${diff}</b> 位变了。哈希函数的设计就是这样：输入哪怕只差一个字节，输出也像换了一个随机数，没法从名字的相似看出内容的相似。` : "内容没变，名字也一个字都没变。";
+      prev = h;
+    }
+    draw();
+  })();
+
+  /* ---------- 对象图 ---------- */
+  (function () {
+    const host = V.$("#viz-objects");
+    const holder = V.h("div");
+    host.appendChild(holder);
+    const pos = {}, info = {};
+    const blobY = [35, 95, 155, 215], cy = i => 50 + i * 115;
+    let nb = 0, dataTree = null;
+    const reach = M.commits.map((c, i) => {
+      const set = new Set([c.sha, c.tree]);
+      pos[c.sha] = [85, cy(i)]; info[c.sha] = { label: s7(c.sha), sub: c.msg, kind: "commit" };
+      pos[c.tree] = [290, cy(i)]; info[c.tree] = { label: "树 " + s7(c.tree), sub: "根目录", kind: "tree" };
+      (function walk(t, path) {
+        M.objects[t].items.forEach(it => {
+          set.add(it.sha);
+          if (pos[it.sha]) { if (it.type === "tree") walk(it.sha, path + it.name + "/"); return; }
+          if (it.type === "tree") {
+            dataTree = it.sha; pos[it.sha] = [500, 330]; info[it.sha] = { label: "树 " + s7(it.sha), sub: path + it.name + "/", kind: "tree" };
+            walk(it.sha, path + it.name + "/");
+          } else {
+            const inData = path !== "";
+            pos[it.sha] = [720, inData ? 330 : blobY[nb++]];
+            const txt = M.objects[it.sha].text.split("\n")[0];
+            info[it.sha] = { label: path + it.name, sub: s7(it.sha) + " · " + (txt.length > 14 ? txt.slice(0, 14) + "…" : txt), kind: "blob" };
+          }
+        });
+      })(c.tree, "");
+      return set;
+    });
+    const steps = M.commits.map((c, i) => {
+      const prevAll = new Set(); for (let j = 0; j < i; j++) reach[j].forEach(x => prevAll.add(x));
+      const fresh = [...reach[i]].filter(x => !prevAll.has(x));
+      return { i, fresh, text: `<b>提交 ${i + 1}「${c.msg}」</b>：新产生 ${fresh.length} 个对象（${fresh.map(x => info[x].kind === "commit" ? "提交" : info[x].kind === "tree" ? "树" : info[x].label).join("、")}），复用 ${reach[i].size - fresh.length} 个。到这里对象库里一共 ${new Set([...prevAll, ...reach[i]]).size} 个对象。` };
+    });
+    V.stepper(host, { steps, auto: 3000, render(st) {
+      V.clear(holder);
+      const shown = new Set(); for (let j = 0; j <= st.i; j++) reach[j].forEach(x => shown.add(x));
+      const nodes = [...shown].map(id => ({ id, x: pos[id][0], y: pos[id][1], w: info[id].kind === "blob" ? 170 : 150, h: 48,
+        label: info[id].label, sub: info[id].sub, cls: st.fresh.includes(id) ? "hl" : info[id].kind === "commit" ? "accent" : "" }));
+      const edges = [];
+      M.commits.slice(0, st.i + 1).forEach((c, i) => {
+        const cls = i === st.i ? "acc" : "dim";
+        edges.push({ a: c.sha, b: c.tree, cls });
+        if (i) edges.push({ a: c.sha, b: M.commits[i - 1].sha, dash: true, label: "parent", lx: -34, ly: 4 });
+        M.objects[c.tree].items.forEach(it => edges.push(it.type === "blob" ? { a: c.tree, b: it.sha, cls, bx: -89, by: 0 } : { a: c.tree, b: it.sha, cls }));
+      });
+      if (dataTree && shown.has(dataTree)) M.objects[dataTree].items.forEach(it => edges.push({ a: dataTree, b: it.sha }));
+      const seen = new Set();
+      V.diagram(holder, { w: 860, h: 365, nodes, edges: edges.filter(e => { const k = e.a + e.b; if (seen.has(k)) return false; seen.add(k); return true; }) });
+    } });
+  })();
+
+  /* ---------- 三个区域 ---------- */
+  (function () {
+    const host = V.$("#viz-areas");
+    const V1 = ["3d6eeff", "lr = 0.03"], V2 = ["2a73586", "lr = 0.05"], V3 = ["4aa8e3b", "lr = 0.05 + 再改一行"];
+    const steps = [
+      { cmd: "（干净的状态）", w: V1, i: V1, h: V1, st: "", ch: [], text: "三个区域里是同一个版本：仓库里最新提交的 train.py（blob 3d6eeff）。git status 什么也不显示。" },
+      { cmd: "改 train.py：lr = 0.05", w: V2, i: V1, h: V1, st: " M train.py", ch: ["w"], text: "只改了工作区。状态的第二列是 M：工作区和暂存区不同。<code>git diff</code> 能看到这个改动。" },
+      { cmd: "git add train.py", w: V2, i: V2, h: V1, st: "M  train.py", ch: ["i"], text: "add 把文件此刻的内容存成 blob 2a73586，登记到暂存区。第一列变成 M：暂存区和仓库不同；<code>git diff --staged</code> 能看到它。" },
+      { cmd: "在末尾再加一行", w: V3, i: V2, h: V1, st: "MM train.py", ch: ["w"], text: "add 之后又改了。现在三个区域是三个不同的版本，提交的话只会提交暂存区里的 2a73586。" },
+      { cmd: "git restore --staged train.py", w: V3, i: V1, h: V1, st: " M train.py", ch: ["i"], text: "用仓库里的版本覆盖暂存区，等于撤销 add。工作区不受影响，改动还在。" },
+      { cmd: "git restore train.py", w: V1, i: V1, h: V1, st: "", ch: ["w"], text: "用暂存区的版本覆盖工作区：两次修改都没了，而且<b>找不回来</b>，它们从没被存成对象。" }
+    ];
+    const svg = V.svg(host, 860, 180);
+    const tab = V.h("div");
+    host.appendChild(tab);
+    V.stepper(host, { steps, auto: 2800, render(st) {
+      V.clear(svg);
+      const cols = [["w", "工作区", "你看到的文件", st.w], ["i", "暂存区", ".git/index", st.i], ["h", "仓库（HEAD）", "最新的提交", st.h]];
+      cols.forEach(([k, name, sub, v], j) => {
+        const x = 30 + j * 300;
+        V.text(svg, x + 100, 20, name, "sm b"); V.text(svg, x + 100, 38, sub, "xs mute");
+        V.box(svg, x, 52, 200, 70, { cls: st.ch.includes(k) ? "hl" : "", label: v[1], sub: "blob " + v[0] });
+      });
+      V.arrow(svg, 236, 80, 324, 80, { cls: st.cmd.startsWith("git add") ? "hl" : "", label: "git add" });
+      V.arrow(svg, 536, 80, 624, 80, { label: "git commit" });
+      V.arrow(svg, 324, 104, 236, 104, { cls: st.cmd === "git restore train.py" ? "hl" : "thin", label: "restore", ly: 14 });
+      V.arrow(svg, 624, 104, 536, 104, { cls: st.cmd.includes("--staged") ? "hl" : "thin", label: "restore --staged", ly: 14 });
+      V.text(svg, 430, 160, st.cmd.startsWith("git") ? "$ " + st.cmd : st.cmd, "sm mono b");
+      V.clear(tab);
+      V.kv(tab, [["git status --short", st.st ? st.st.replace(/ /g, "&nbsp;") : "（没有输出）"]]);
+    } });
+  })();
+
+  /* ---------- 分支在哪 ---------- */
+  (function () {
+    const host = V.$("#viz-refs");
+    const C = [["7389efd", "初始版本"], ["0e82001", "调高学习率"], ["9681dc4", "加入评测脚本"], ["d274057", "试一个更大的学习率"]];
+    const steps = [
+      { cmd: "（开始）", n: 3, refs: { main: 2 }, head: "main", text: "main 指向最新的提交 9681dc4，HEAD 指向 main。" },
+      { cmd: "git branch exp", n: 3, refs: { main: 2, exp: 2 }, head: "main", text: "新建分支 exp：只是写了一个 41 字节的文件，内容和 main 一样。HEAD 还在 main 上。" },
+      { cmd: "git switch exp", n: 3, refs: { main: 2, exp: 2 }, head: "exp", text: "切换分支：HEAD 文件改成 <code>ref: refs/heads/exp</code>。两个分支指着同一个提交，所以工作区什么也不用变。" },
+      { cmd: "git commit", n: 4, refs: { main: 2, exp: 3 }, head: "exp", text: "提交：新提交 d274057 的 parent 是 9681dc4，HEAD 指向的 exp 前移到它上面。main 不动。" },
+      { cmd: "git switch --detach HEAD~2", n: 4, refs: { main: 2, exp: 3 }, head: 1, text: "分离的 HEAD：HEAD 文件里直接写着提交哈希 0e82001，不指向任何分支。这时提交，新提交没有分支跟着它。" },
+      { cmd: "git switch main", n: 4, refs: { main: 2, exp: 3 }, head: "main", text: "回到 main。exp 上的实验提交还在，随时可以切回去或者合并（下一章）。" }
+    ];
+    const svg = V.svg(host, 860, 180);
+    const R = V.h("div");
+    host.appendChild(R);
+    V.stepper(host, { steps, auto: 2600, render(st) {
+      V.clear(svg);
+      const X = i => 130 + i * 200, Y = 120;
+      for (let i = 0; i < st.n; i++) {
+        if (i) V.arrow(svg, X(i) - 16, Y, X(i - 1) + 16, Y, { cls: "thin" });
+        V.circle(svg, X(i), Y, 14, i === 3 && st.cmd === "git commit" ? "hl" : "acc");
+        V.text(svg, X(i), Y + 32, C[i][0], "xs mono b");
+        V.text(svg, X(i), Y + 48, C[i][1], "xs mute");
+      }
+      const stack = {};
+      Object.entries(st.refs).forEach(([name, at]) => {
+        const k = stack[at] = (stack[at] || 0) + 1, y = Y - 30 - k * 34;
+        V.box(svg, X(at) - 34, y, 68, 26, { cls: name === st.head ? "hl" : "info", label: name });
+        if (k === 1) V.arrow(svg, X(at), y + 26, X(at), Y - 16, { cls: "thin" });
+        if (name === st.head) { V.text(svg, X(at) + 44, y + 13, "← HEAD", "sm b hl", "start"); }
+      });
+      if (typeof st.head === "number") {
+        V.box(svg, X(st.head) - 34, Y - 64, 68, 26, { cls: "hl", label: "HEAD" });
+        V.arrow(svg, X(st.head), Y - 38, X(st.head), Y - 16, { cls: "hl" });
+      }
+      V.clear(R);
+      const full = { 2: "9681dc4…", 3: "d274057…", 1: "0e82001…" };
+      V.kv(R, [[".git/HEAD", typeof st.head === "number" ? full[st.head] : "ref: refs/heads/" + st.head, "hl"]]
+        .concat(Object.entries(st.refs).map(([n, at]) => [".git/refs/heads/" + n, full[at]])), { head: ["文件", "内容"] });
+    } });
+  })();
+
+  /* ---------- .git 怎样长出来 ---------- */
+  (function () {
+    const host = V.$("#viz-mini");
+    const kinds = {};
+    Object.entries(M.objects).forEach(([sha, o]) => kinds[sha] = o.type);
+    M.commits.forEach(c => kinds[c.sha] = "commit");
+    const names = {};
+    M.commits.forEach(c => { names[c.sha] = "提交「" + c.msg + "」"; names[c.tree] = names[c.tree] || "树：根目录";
+      M.objects[c.tree].items.forEach(it => { names[it.sha] = names[it.sha] || (it.type === "tree" ? "树：" + it.name + "/" : "文件 " + it.name + " 的内容");
+        if (it.type === "tree") M.objects[it.sha].items.forEach(x => names[x.sha] = names[x.sha] || "文件 " + it.name + "/" + x.name + " 的内容"); }); });
+    const refAt = { "commit 1": { main: "7389efd" }, "commit 2": { main: "0e82001" }, "branch exp": { main: "0e82001", exp: "0e82001" } };
+    const TXT = {
+      "init": "<b>init</b>：建 objects、refs/heads 两个空目录和一个 HEAD 文件。这就是一个空仓库。",
+      "write-tree": "<b>write-tree</b>：递归地存下 3 个文件（blob）和 2 个目录（树），5 个对象。",
+      "commit 1": "<b>commit</b>：再写一个提交对象，然后新建 refs/heads/main，写进它的哈希。",
+      "commit 2": "<b>第二次 commit</b>：只改了 train.py，所以只多了它的新 blob、新的根树和新提交，3 个对象。README 和 data/ 都复用。",
+      "branch exp": "<b>branch exp</b>：新建分支就是多一个文件，内容和 main 一样。"
+    };
+    let prev = [];
+    const box = V.h("div");
+    host.appendChild(box);
+    V.stepper(host, { steps: D.minisnap.map((s, i) => Object.assign({ i, text: TXT[s.step] }, s)), auto: 2600, render(st) {
+      prev = st.i ? D.minisnap[st.i - 1].files : [];
+      V.clear(box);
+      const rows = st.files.map(f => {
+        let desc = "";
+        if (f === ".git/HEAD") desc = "ref: refs/heads/main";
+        else if (f.startsWith(".git/refs/heads/")) desc = "分支，内容是 " + (refAt[st.step] || {})[f.split("/").pop()] + "…";
+        else { const sha = f.split("/").slice(-2).join(""); desc = (kinds[sha] || "?") + " · " + (names[sha] || ""); }
+        return { f, row: [f.replace(/(objects\/..\/)(.{7}).*/, "$1$2…"), desc, prev.includes(f) ? "" : "hl"] };
+      });
+      const all = D.minisnap[D.minisnap.length - 1].files;
+      const dim = t => `<span style="opacity:.3">${t}</span>`;
+      const out = all.map(f => { const r = rows.find(x => x.f === f); return r ? r.row : [dim(f.replace(/(objects\/..\/)(.{7}).*/, "$1$2…")), dim("还没有")]; });
+      V.kv(box, out, { head: [`.git 里的文件（${st.files.length} 个）`, "是什么"] });
+    } });
+  })();
+});
+</script>
+</body>
+</html>

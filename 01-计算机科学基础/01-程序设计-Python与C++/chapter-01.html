@@ -1,0 +1,599 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 章 程序是怎样运行的 · 程序设计 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="01" data-chapter="1">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">程序设计：Python 与 C++ · 第 1 章</p>
+  <h1>程序是怎样运行的</h1>
+  <p class="lead">这一章建立整门课最基础的心智模型：程序是一串<b>操作数据的步骤</b>，计算机严格按顺序执行它们。Python 和 C++ 用两条不同的路——解释与编译——把这串步骤交给 CPU。</p>
+  <p class="question"><b>核心问题</b>你写下的一行代码，是怎样变成计算机的动作的？</p>
+  <div class="chips"><span class="chip">约 60 分钟</span><span class="chip">6 节</span><span class="chip">交互：执行追踪器 · 表达式求值树</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<!-- ============================================================ -->
+<section class="sec">
+<h2>程序：数据加上对数据的操作</h2>
+<div class="key">程序是对“怎样处理数据”的<b>精确</b>描述。计算机不会猜你的意图，它只会极快、极准地执行简单步骤——所以每一步都必须写清楚。</div>
+
+<p>假设要算一个班的平均分。人会说“把分数加起来除以人数”，然后自然地处理掉各种细节：空白的格子跳过、写错的数字问一下。计算机做不到这些——它需要你把每一步都说死：从哪里拿到分数、怎样逐个累加、人数为 0 时怎么办、结果显示几位小数。</p>
+<p>几乎所有程序都可以拆成同一个形状：<b>输入</b>数据，按步骤<b>处理</b>，<b>输出</b>结果。处理的过程中，程序需要三种能力：</p>
+<ul>
+  <li><b>记住数据</b>——用变量给数据起名字（1.3 节）；</li>
+  <li><b>计算新数据</b>——用表达式把已有的值组合成新的值（1.4 节）；</li>
+  <li><b>决定下一步做什么</b>——用分支和循环控制执行顺序（1.5 节）。</li>
+</ul>
+<p>这三样东西，再加上输入输出（1.6 节），就是本章的全部内容。它们在每一种编程语言里都存在，只是写法不同。下面是同一个“求平均分”的程序，分别用 Python 和 C++ 写成：</p>
+
+<div class="code-pair">
+<pre data-lang="py" data-title="average.py">
+scores = [72, 95, 58, 88]
+total = 0
+for s in scores:
+    total = total + s
+print("平均分:", total / len(scores))
+</pre>
+<pre data-lang="cpp" data-title="average.cpp">
+#include &lt;iostream&gt;
+#include &lt;vector&gt;
+int main() {
+    std::vector&lt;int&gt; scores = {72, 95, 58, 88};
+    int total = 0;
+    for (int s : scores) total = total + s;
+    std::cout &lt;&lt; "平均分: " &lt;&lt; total / (double)scores.size() &lt;&lt; "\n";
+}
+</pre>
+</div>
+
+<p>两段代码做的事完全一样，差异却很明显：C++ 要写 <code>int</code>、<code>std::vector&lt;int&gt;</code> 这样的<b>类型</b>，要有一个 <code>main</code> 函数作为入口，每句以分号结尾；Python 用缩进表示“哪些语句属于循环”，不写类型。这些差异背后，是两种语言在“程序怎样被执行”这件事上的根本分歧——下一节的主题。</p>
+
+<div class="viz" id="viz-ipo">
+  <p class="viz-title">输入—处理—输出</p>
+  <p class="viz-hint">几乎所有程序都是这个形状；中间的“处理”由变量、表达式、控制流三种积木搭成。</p>
+</div>
+</section>
+
+<!-- ============================================================ -->
+<section class="sec">
+<h2>从源码到执行：解释与编译</h2>
+<div class="key">CPU 只能执行<b>机器码</b>（二进制指令）。C++ 由<b>编译器</b>事先把整个程序翻译成机器码；Python 由<b>解释器</b>先把源码编译成<b>字节码</b>，再由一个虚拟机循环逐条执行。</div>
+
+<p>CPU 并不认识 <code>for</code>、<code>print</code> 这些单词。它能做的只是一组非常简单的<b>机器指令</b>：从内存读一个数、把两个数相加、比较大小、跳到另一条指令……每条指令都编码成一串 0 和 1（第 3 门课「计算机组成」会讲 CPU 怎样执行它们）。我们写的<b>源代码</b>是给人看的文本，在执行之前必须被翻译成机器能执行的形式。翻译有两种主要策略：</p>
+
+<div class="compare">
+  <div><h4>编译（C++）</h4><p><b>事先</b>把整个源文件翻译成机器码，生成一个可执行文件。之后运行时不再需要源码和编译器，CPU 直接执行机器码。</p><p class="small muted">像把一本书整本翻译好再出版。</p></div>
+  <div><h4>解释（Python）</h4><p>运行时由<b>解释器</b>这个程序读取源码，先编译成一种中间形式——<b>字节码</b>，再由解释器内部的“虚拟机”一条条执行字节码。</p><p class="small muted">像带着同声传译，边读边说。</p></div>
+</div>
+
+<div class="viz" id="viz-pipeline">
+  <p class="viz-title">两条执行路径</p>
+  <p class="viz-hint">切换语言，看源码经过哪些步骤到达 CPU。注意 Python 那条路上，CPU 真正执行的是“解释器自己的机器码”。</p>
+</div>
+
+<p>你可以亲眼看到 Python 的字节码。标准库里的 <code>dis</code> 模块能把函数“反汇编”出来：</p>
+<pre data-lang="py">
+import dis
+def add_tax(price):
+    return price * 1.1
+dis.dis(add_tax)
+</pre>
+<pre data-lang="out">
+  LOAD_FAST        0 (price)     # 把局部变量 price 压到栈上
+  LOAD_CONST       1 (1.1)       # 把常数 1.1 压到栈上
+  BINARY_OP        5 (*)         # 弹出两个值相乘，结果压回栈
+  RETURN_VALUE                   # 返回栈顶的值
+</pre>
+<p class="small muted">（不同 Python 版本的输出略有差别。）</p>
+<p>每一行字节码都比一行 Python 简单得多。解释器的核心是一个大循环：取出下一条字节码，看它是什么操作，执行对应的 C 代码，再取下一条。这层“每条都要先查一下是什么”的开销，是 Python 比 C++ 慢的主要原因。</p>
+
+<table>
+  <thead><tr><th></th><th>C++（编译）</th><th>Python（解释）</th></tr></thead>
+  <tbody>
+    <tr><td>什么时候发现类型错误</td><td>编译时，程序还没运行</td><td>运行到那一行时</td></tr>
+    <tr><td>运行速度</td><td>快，直接执行机器码</td><td>通常慢 10–100 倍（纯循环计算时）</td></tr>
+    <tr><td>改完代码到看到结果</td><td>要先重新编译</td><td>直接运行</td></tr>
+    <tr><td>发布给别人</td><td>可执行文件，但要按平台分别编译</td><td>源码 + 对方装好解释器</td></tr>
+  </tbody>
+</table>
+
+<details class="quiz"><summary>NumPy、PyTorch 是 Python 库，为什么算矩阵却很快？</summary><div class="body"><p>因为真正的计算不在 Python 字节码里做。NumPy 的 <code>a @ b</code> 只执行了几条字节码，就把整块矩阵交给用 C/C++/CUDA 写好的、已编译的函数去算。Python 只负责“指挥”，慢的是指挥本身，而一次指挥对应了几百万次乘法。这就是“热点代码用编译型语言写，外层用 Python 粘起来”的常见架构。</p></div></details>
+
+<details class="deep"><summary>“编译型语言”和“解释型语言”其实不是语言本身的属性</summary><div class="body">
+<p>严格说，编译还是解释是<b>实现</b>的选择，而不是语言的属性。Python 的官方实现 CPython 是“编译成字节码 + 解释执行”；PyPy 是另一个 Python 实现，它带有 <b>JIT（即时编译）</b>：运行中发现某段代码被反复执行，就把它编译成机器码，速度可以快好几倍。JavaScript、Java 也都使用 JIT。反过来，C++ 也有解释器（如 Cling）。</p>
+<p>所以更准确的说法是：“C++ 通常被提前编译（AOT），Python 通常被解释执行”。</p>
+</div></details>
+</section>
+
+<!-- ============================================================ -->
+<section class="sec">
+<h2>值、类型与变量</h2>
+<div class="key">每个值都有<b>类型</b>，类型决定它占多少空间、能做哪些运算。Python 的类型跟着<b>值</b>走，运行时才检查（动态类型）；C++ 的类型跟着<b>变量</b>走，编译时就检查（静态类型）。</div>
+
+<p><code>42</code> 和 <code>"42"</code> 看起来差不多，却是完全不同的东西：前者是整数，可以加减乘除；后者是由字符 '4' 和 '2' 组成的文本，<code>"42" + "1"</code> 得到的是 <code>"421"</code>。<b>类型</b>就是值的“种类”，它规定了这个值在内存里怎样表示、允许哪些操作。</p>
+
+<table>
+  <thead><tr><th>含义</th><th>Python</th><th>C++</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>整数</td><td><code>int</code></td><td><code>int</code>、<code>long long</code></td><td>C++ 的 int 通常 32 位，有范围上限；Python 的 int 可以任意大</td></tr>
+    <tr><td>小数</td><td><code>float</code></td><td><code>double</code></td><td>都是 64 位浮点数，只能近似表示大多数小数</td></tr>
+    <tr><td>真假</td><td><code>bool</code>：<code>True</code>/<code>False</code></td><td><code>bool</code>：<code>true</code>/<code>false</code></td><td>条件判断的结果</td></tr>
+    <tr><td>文本</td><td><code>str</code></td><td><code>std::string</code></td><td>字符序列</td></tr>
+    <tr><td>单个字符</td><td>（长度为 1 的 str）</td><td><code>char</code></td><td>C++ 的 char 本质是一个小整数</td></tr>
+  </tbody>
+</table>
+
+<h3>变量：给值起名字</h3>
+<p><b>变量</b>是一个名字，让你之后能再次用到某个值。赋值语句 <code>total = 0</code> 读作“让 total 表示 0”，而不是数学里的“total 等于 0”——所以 <code>total = total + s</code> 完全合理：先算右边，再让名字指向新结果。</p>
+<p>两种语言对变量的理解不同，这是本课程的一条主线（第 4 章会彻底讲清）：</p>
+<div class="code-pair">
+<pre data-lang="py">
+x = 5          # x 指向一个整数对象
+x = "hello"    # 合法：x 改为指向一个字符串
+print(type(x)) # &lt;class 'str'&gt;
+</pre>
+<pre data-lang="cpp">
+int x = 5;     // x 是一个只能装 int 的格子
+x = "hello";   // 编译错误！类型不匹配
+               // 程序根本不会被生成
+</pre>
+</div>
+<p>静态类型的代价是要多写类型；好处是一大类错误在程序运行之前就被编译器拦下，而且编译器知道每个变量的确切大小，能生成更快的机器码。Python 后来也加入了可选的<b>类型注解</b>（<code>x: int = 5</code>），配合检查工具（mypy、pyright）在运行前发现错误，但解释器本身并不强制。</p>
+
+<h3>有限的格子：溢出与精度</h3>
+<p>C++ 的 <code>int</code> 通常占 32 位，能表示 −2,147,483,648 到 2,147,483,647。超出这个范围会发生<b>溢出</b>，对有符号整数来说这是“未定义行为”——编译器不保证任何结果。Python 的 <code>int</code> 会自动变长，代价是更慢、更占内存。</p>
+<div class="code-pair">
+<pre data-lang="py">
+print(2 ** 31)      # 2147483648，没问题
+print(2 ** 100)     # 也没问题，31 位数字
+print(0.1 + 0.2)    # 0.30000000000000004
+</pre>
+<pre data-lang="cpp">
+int big = 2147483647;
+big = big + 1;      // 溢出：未定义行为
+long long ok = 2147483648LL;  // 换 64 位
+double d = 0.1 + 0.2;  // 同样不精确
+</pre>
+</div>
+<div class="warn"><code>0.1 + 0.2 != 0.3</code> 不是 bug。浮点数用二进制保存小数，0.1 在二进制里是无限循环小数，只能存一个近似值（「计算机组成」第 1 章细讲）。比较浮点数时用误差范围：<code>abs(a - b) &lt; 1e-9</code>，或 Python 的 <code>math.isclose(a, b)</code>。涉及金额时用整数“分”或 <code>decimal</code> 模块。</div>
+</section>
+
+<!-- ============================================================ -->
+<section class="sec">
+<h2>表达式与运算</h2>
+<div class="key"><b>表达式</b>是能算出一个值的代码。运算按<b>优先级</b>组织成一棵树，从叶子往根算。整数除法、取模和短路求值是最常见的三个坑。</div>
+
+<p><code>3 + 4 * 2</code> 等于 11 而不是 14，因为乘法优先级更高。计算机内部会先把表达式解析成一棵<b>表达式树</b>：运算符是内部节点，数值和变量是叶子。求值就是从叶子往上，每个节点用子节点的结果算出自己的值。</p>
+
+<div class="viz" id="viz-expr">
+  <p class="viz-title">表达式求值树</p>
+  <p class="viz-hint">选择一个表达式，单步播放求值过程。变量取值：a = 3，b = 4，c = 5，d = 8。</p>
+</div>
+
+<h3>常用运算符</h3>
+<table>
+  <thead><tr><th>类别</th><th>Python</th><th>C++</th><th>注意</th></tr></thead>
+  <tbody>
+    <tr><td>算术</td><td><code>+ - * / // % **</code></td><td><code>+ - * / %</code></td><td>Python 的 <code>/</code> 总得小数，<code>//</code> 是整除；C++ 两个整数相除就是整除</td></tr>
+    <tr><td>比较</td><td><code>== != &lt; &lt;= &gt; &gt;=</code></td><td>同左</td><td>Python 支持连写 <code>0 &lt;= x &lt; 10</code></td></tr>
+    <tr><td>逻辑</td><td><code>and or not</code></td><td><code>&amp;&amp; || !</code></td><td>短路求值：左边已能决定结果时不算右边</td></tr>
+    <tr><td>赋值</td><td><code>= += -= *=</code></td><td>同左，另有 <code>++ --</code></td><td>Python 没有 <code>++</code></td></tr>
+  </tbody>
+</table>
+
+<h3>整除与取模：负数时两种语言不一样</h3>
+<p>Python 的 <code>//</code> 向<b>负无穷</b>取整，C++ 的整数 <code>/</code> 向<b>零</b>取整。两种语言都保证 <code>a == (a / b) * b + a % b</code>，所以余数的符号也随之不同：</p>
+<table class="center">
+  <thead><tr><th>表达式</th><th>Python</th><th>C++</th></tr></thead>
+  <tbody>
+    <tr><td>7 整除 2</td><td><code>7 // 2 = 3</code></td><td><code>7 / 2 = 3</code></td></tr>
+    <tr><td>−7 整除 2</td><td><code>-7 // 2 = -4</code></td><td><code>-7 / 2 = -3</code></td></tr>
+    <tr><td>−7 取模 2</td><td><code>-7 % 2 = 1</code></td><td><code>-7 % 2 = -1</code></td></tr>
+  </tbody>
+</table>
+<p>判断奇偶时，<code>x % 2 == 1</code> 在 C++ 里对负奇数会失败，写成 <code>x % 2 != 0</code> 更安全。</p>
+
+<h3>短路求值</h3>
+<p><code>A and B</code> 中，若 A 为假，结果一定为假，B 根本不会被计算。这个规则常用来“先检查、再使用”：</p>
+<pre data-lang="py">
+if count != 0 and total / count > 60:   # count 为 0 时右边不会执行，不会除以零
+    print("及格")
+</pre>
+
+<h3>类型转换</h3>
+<p>不同类型参与同一个运算时，需要转换。<b>隐式转换</b>由语言自动完成，比如 <code>3 + 0.5</code> 中整数 3 被提升为 3.0；<b>显式转换</b>由你写出来：Python 的 <code>int("42")</code>、<code>float(x)</code>、<code>str(n)</code>，C++ 的 <code>static_cast&lt;double&gt;(n)</code>。开头 C++ 例子里的 <code>total / (double)scores.size()</code> 就是为了避免整数除法把小数部分丢掉。</p>
+</section>
+
+<!-- ============================================================ -->
+<section class="sec">
+<h2>控制流：分支与循环</h2>
+<div class="key">程序默认自上而下逐行执行；<b>分支</b>（if）选择走哪条路，<b>循环</b>（for / while）让一段代码重复执行。写每个循环时想清楚三件事：从哪里开始、每一轮改变什么、什么时候停。</div>
+
+<p>下面这个追踪器展示了程序执行时真实发生的事：<b>高亮行</b>是下一步要执行的语句，右侧是此刻所有变量的值。先猜一猜下一步会跳到哪一行、哪个变量会变，再点“下一步”。</p>
+
+<div class="viz" id="viz-trace">
+  <p class="viz-title">执行追踪器：统计平均分与及格人数</p>
+  <p class="viz-hint">橙色行 = 即将执行；橙色变量 = 刚被修改。注意 for 循环每一轮都会回到第 4 行取下一个元素。</p>
+</div>
+
+<h3>分支</h3>
+<div class="code-pair">
+<pre data-lang="py">
+if score >= 90:
+    grade = "A"
+elif score >= 60:
+    grade = "B"
+else:
+    grade = "C"
+</pre>
+<pre data-lang="cpp">
+char grade;
+if (score >= 90) {
+    grade = 'A';
+} else if (score >= 60) {
+    grade = 'B';
+} else {
+    grade = 'C';
+}
+</pre>
+</div>
+<p>条件从上往下检查，<b>第一个</b>为真的分支执行，其余跳过。所以第二个条件不必写成 <code>60 &lt;= score &lt; 90</code>——能走到这里，说明 <code>score &gt;= 90</code> 已经不成立。Python 用<b>缩进</b>界定代码块，C++ 用<b>花括号</b>；C++ 中缩进只是给人看的。</p>
+
+<h3>循环</h3>
+<p><b>while</b> 循环在条件为真时反复执行，适合“不知道要循环几次”的情况；<b>for</b> 循环逐个取出一个序列中的元素，适合“对每个元素做某事”。</p>
+<div class="code-pair">
+<pre data-lang="py">
+# 1 + 2 + ... + n
+total = 0
+for i in range(1, n + 1):   # range 不含终点
+    total += i
+
+# 反复除以 2，数一数要几次才到 1
+steps = 0
+while n > 1:
+    n //= 2
+    steps += 1
+</pre>
+<pre data-lang="cpp">
+long long total = 0;
+for (int i = 1; i <= n; i++) {
+    total += i;
+}
+
+int steps = 0;
+while (n > 1) {
+    n /= 2;
+    steps++;
+}
+</pre>
+</div>
+<p>C++ 经典 for 循环的三段 <code>(初始化; 条件; 每轮之后)</code> 正好对应“三件事”。<code>break</code> 立即跳出整个循环，<code>continue</code> 跳过本轮剩下的语句、直接开始下一轮。</p>
+
+<div class="warn" data-label="易错 · 差一错误">循环边界最容易差一。<code>range(1, n)</code> 是 1 到 n−1，不含 n；C++ 的 <code>i &lt; n</code> 和 <code>i &lt;= n</code> 差一轮。检查方法：用 n = 0、1、2 这样的小值手算一遍，看循环体执行了几次。</div>
+
+<details class="quiz"><summary>这个 while 循环什么时候会永远停不下来？<code>while x != 0: x -= 2</code></summary><div class="body"><p>当 x 初始是奇数（或负数）时。x 每次减 2，奇数永远跳过 0，条件 <code>x != 0</code> 永远为真。更稳妥的写法是 <code>while x &gt; 0</code>：用“越过边界”作为停止条件，而不是“正好等于”。</p></div></details>
+</section>
+
+<!-- ============================================================ -->
+<section class="sec">
+<h2>输入、输出与第一次出错</h2>
+<div class="key">程序通过输入输出与外界交流。外部输入不可信：<b>先转换、再校验</b>，转换失败时给出提示，而不是让程序崩溃。错误分三种：语法错误、运行时错误、逻辑错误，越往后越难发现。</div>
+
+<div class="code-pair">
+<pre data-lang="py">
+name = input("你的名字: ")    # 读到的总是 str
+age = int(input("年龄: "))    # 需要自己转换
+print(f"{name} 明年 {age + 1} 岁")
+</pre>
+<pre data-lang="cpp">
+std::string name;
+int age;
+std::cout &lt;&lt; "你的名字: ";
+std::cin &gt;&gt; name;   // 读到空白为止
+std::cout &lt;&lt; "年龄: ";
+std::cin &gt;&gt; age;    // 按 int 解析
+std::cout &lt;&lt; name &lt;&lt; " 明年 " &lt;&lt; age + 1 &lt;&lt; " 岁\n";
+</pre>
+</div>
+<p>如果用户在“年龄”处输入 <code>abc</code>：Python 的 <code>int("abc")</code> 会抛出 <code>ValueError</code> 异常，程序终止并打印错误信息；C++ 的 <code>cin</code> 会进入“失败状态”，<code>age</code> 被置为 0，后续读取全部失效——更隐蔽。正确的做法是检查并处理：</p>
+<pre data-lang="py">
+text = input("分数 (0-100): ")
+try:
+    score = int(text)
+except ValueError:
+    print(f"“{text}” 不是整数")
+else:
+    if 0 <= score <= 100:
+        print("已记录", score)
+    else:
+        print("超出范围")
+</pre>
+
+<h3>三种错误</h3>
+<table>
+  <thead><tr><th>类型</th><th>何时出现</th><th>例子</th><th>怎样发现</th></tr></thead>
+  <tbody>
+    <tr><td><b>语法错误</b></td><td>运行（或编译）之前</td><td>少了冒号、括号不配对、拼错关键字</td><td>解释器/编译器直接报错并指出行号</td></tr>
+    <tr><td><b>运行时错误</b></td><td>执行到某一行时</td><td>除以零、下标越界、把 "abc" 转成整数</td><td>Python 抛异常并打印调用栈；C++ 可能崩溃，也可能悄悄出错</td></tr>
+    <tr><td><b>逻辑错误</b></td><td>从不报错</td><td>平均分忘了除以人数、循环少算一轮</td><td>只能靠测试：拿已知答案的输入去对比</td></tr>
+  </tbody>
+</table>
+
+<h3>读懂 Python 的报错</h3>
+<pre data-lang="out" data-title="运行时的报错信息（traceback）">
+Traceback (most recent call last):
+  File "average.py", line 5, in &lt;module&gt;
+    print("平均分:", total / len(scores))
+                     ~~~~~~^~~~~~~~~~~~~
+ZeroDivisionError: division by zero
+</pre>
+<p>从<b>最后一行</b>读起：错误类型是 <code>ZeroDivisionError</code>，原因是除以零。往上看是出错的位置：第 5 行，<code>~~~^~~~</code> 指向出错的运算。再往上的行（如果有）是函数调用的链条，第 2 章讲调用栈时会看到。</p>
+
+<div class="tip">养成习惯：程序报错时，先完整读一遍错误信息再改代码。90% 的情况下，最后一行和它指向的行号已经告诉你答案。</div>
+</section>
+
+<!-- ============================================================ -->
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>程序</b>对数据处理步骤的精确描述：输入 → 处理 → 输出。处理由变量、表达式、控制流组成。</div>
+  <div><b>编译与解释</b>C++ 提前翻译成机器码；Python 编译成字节码后由虚拟机逐条执行，灵活但慢。</div>
+  <div><b>类型</b>决定值的表示和可做的运算。Python 类型随值（动态），C++ 类型随变量（静态，编译期检查）。</div>
+  <div><b>有限表示</b>C++ 整数有范围会溢出；浮点数只能近似，比较时用误差范围。</div>
+  <div><b>表达式</b>按优先级组成树求值。注意整除方向、负数取模和短路求值。</div>
+  <div><b>控制流</b>if 选择、for/while 重复。循环想清起点、每轮变化、终止条件；用小值检查边界。</div>
+  <div><b>输入与错误</b>外部输入先转换再校验。语法错误最早暴露，逻辑错误只能靠测试发现。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>不运行程序，写出下面每个表达式的值（Python）：<code>17 // 5</code>、<code>17 % 5</code>、<code>-17 // 5</code>、<code>2 ** 3 ** 2</code>、<code>not 3 &gt; 2 and 1 &gt; 2</code>。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div><code>3</code>、<code>2</code>、<code>-4</code>（向负无穷取整）、<code>512</code>（<code>**</code> 从右往左结合：<code>3**2=9</code>，<code>2**9=512</code>）、<code>False</code>（<code>not</code> 优先级高于 <code>and</code>：<code>(not True) and False</code>）。</div></details></li>
+  <li><p>写一个程序：输入正整数 n，输出 1 到 n 中所有既不是 3 的倍数、也不是 5 的倍数的数之和。分别用 Python 和 C++ 实现，并用 n = 1、15 手算验证。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="py">
+n = int(input())
+total = 0
+for i in range(1, n + 1):
+    if i % 3 != 0 and i % 5 != 0:
+        total += i
+print(total)
+</pre>n = 1 时输出 1；n = 15 时，1..15 总和 120，减去 3 的倍数之和 45、5 的倍数之和 30，再加回 15 的倍数 15，得 60。C++ 版本把循环写成 <code>for (int i = 1; i &lt;= n; i++)</code>，<code>total</code> 用 <code>long long</code> 防止 n 很大时溢出。</div></details></li>
+  <li><p>下面的 C++ 程序本意是求平均值，输出却是 <code>2</code> 而不是 <code>2.5</code>。找出原因并修复：<code>int a = 2, b = 3; double avg = (a + b) / 2; cout &lt;&lt; avg;</code> <span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div><code>(a + b) / 2</code> 两边都是 int，执行的是整数除法，得到 2，然后才转换成 double 存入 avg。改为 <code>(a + b) / 2.0</code> 或 <code>static_cast&lt;double&gt;(a + b) / 2</code>，让除法本身在浮点数上进行。</div></details></li>
+  <li><p>“考拉兹猜想”：对正整数 n，若为偶数则除以 2，否则乘 3 加 1，重复直到 n 为 1。写程序输出 n = 27 时需要多少步。这里为什么用 while 而不是 for？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="py">
+n, steps = 27, 0
+while n != 1:
+    n = n // 2 if n % 2 == 0 else 3 * n + 1
+    steps += 1
+print(steps)   # 111
+</pre>事先不知道要循环多少次，循环由“条件”而不是“序列”驱动，所以用 while。注意这里用 <code>n != 1</code> 作终止条件是安全的：n 始终是正整数且最终会到 1（至少对所有被验证过的数成立）。</div></details></li>
+  <li><p>为输入校验程序加一个功能：用户输入错误时不退出，而是提示后重新输入，直到得到 0–100 的整数。要求最多尝试 3 次，3 次都失败则输出“放弃”。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="py">
+for attempt in range(3):
+    text = input("分数 (0-100): ")
+    try:
+        score = int(text)
+    except ValueError:
+        print("不是整数，请重试")
+        continue
+    if 0 <= score <= 100:
+        print("已记录", score)
+        break
+    print("超出范围，请重试")
+else:                      # for 正常结束（没有 break）时执行
+    print("放弃")
+</pre>Python 的 <code>for ... else</code> 中，<code>else</code> 块只在循环没有被 <code>break</code> 打断时执行，正好表达“三次都失败”。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/hello.py">hello.py</a> / <a href="代码示例/hello.cpp">hello.cpp</a> <span class="muted">— 第一个程序，确认环境可用</span></li>
+  <li><a href="代码示例/variables.py">variables.py</a> / <a href="代码示例/variables.cpp">variables.cpp</a> <span class="muted">— 类型、溢出与浮点精度</span></li>
+  <li><a href="代码示例/branches.py">branches.py</a>、<a href="代码示例/loops.py">loops.py</a>、<a href="代码示例/while_loop.py">while_loop.py</a> <span class="muted">— 分支与循环（均有 .cpp 对照）</span></li>
+  <li><a href="代码示例/input_score.py">input_score.py</a> / <a href="代码示例/input_score.cpp">input_score.cpp</a> <span class="muted">— 输入的转换与校验</span></li>
+  <li><b>教材</b> <span class="muted">— 《Think Python》第 1–7 章；《C++ 程序设计原理与实践》第 2–4 章。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+
+  /* 本章地图 */
+  V.chapterMap("#map", { w: 860, h: 190,
+    nodes: [
+      { s: 1, x: 90, y: 95, t: "程序 = 数据 + 操作", w: 160 },
+      { s: 2, x: 290, y: 95, t: "解释与编译", w: 150 },
+      { s: 3, x: 500, y: 40, t: "值、类型、变量", w: 150 },
+      { s: 4, x: 500, y: 150, t: "表达式与运算", w: 150 },
+      { s: 5, x: 710, y: 40, t: "分支与循环", w: 150 },
+      { s: 6, x: 710, y: 150, t: "输入输出与错误", w: 150 }
+    ],
+    edges: [{ a: 1, b: 2, label: "怎样执行" }, { a: 2, b: 3 }, { a: 2, b: 4 }, { a: 3, b: 4, label: "组合" }, { a: 3, b: 5 }, { a: 4, b: 5, label: "条件" }, { a: 5, b: 6 }]
+  });
+
+  /* 1.1 输入—处理—输出 */
+  V.diagram("#viz-ipo", { w: 760, h: 170,
+    groups: [{ x: 230, y: 12, w: 300, h: 150, label: "处理" }],
+    nodes: [
+      { id: "in", x: 100, y: 87, w: 150, label: "输入", sub: "键盘 · 文件 · 网络", cls: "info" },
+      { id: "v", x: 380, y: 52, w: 120, h: 40, label: "变量", sub: "", cls: "accent" },
+      { id: "e", x: 310, y: 122, w: 120, h: 40, label: "表达式", cls: "accent" },
+      { id: "c", x: 455, y: 122, w: 120, h: 40, label: "控制流", cls: "accent" },
+      { id: "out", x: 660, y: 87, w: 150, label: "输出", sub: "屏幕 · 文件 · 网络", cls: "ok" }
+    ],
+    edges: [{ a: "in", b: "v", label: "存入" }, { a: "v", b: "out", label: "结果" }, { a: "v", b: "e", line: true }, { a: "v", b: "c", line: true }, { a: "e", b: "c", line: true }]
+  });
+
+  /* 1.2 两条执行路径 */
+  (function () {
+    const host = V.$("#viz-pipeline");
+    const row = V.controls(host);
+    host.insertBefore(row, host.querySelector(".viz-hint").nextSibling);
+    const stage = V.h("div", {});
+    host.insertBefore(stage, row.nextSibling);
+    const txt = V.stepText(host);
+    const paths = {
+      cpp: {
+        nodes: [
+          { id: "src", x: 80, y: 70, w: 130, label: "hello.cpp", sub: "源代码（文本）", cls: "info" },
+          { id: "comp", x: 260, y: 70, w: 140, label: "编译器 g++", sub: "整体翻译 + 优化", cls: "accent" },
+          { id: "exe", x: 450, y: 70, w: 150, label: "hello.exe", sub: "机器码（二进制）", cls: "ok" },
+          { id: "cpu", x: 650, y: 70, w: 130, label: "CPU", sub: "直接执行", cls: "hl" },
+          { id: "t1", shape: "text", x: 260, y: 140, label: "编译时：只做一次，可能要几秒到几分钟", labelCls: "sm mute" },
+          { id: "t2", shape: "text", x: 560, y: 140, label: "运行时：没有翻译开销", labelCls: "sm mute" }
+        ],
+        edges: [{ a: "src", b: "comp" }, { a: "comp", b: "exe" }, { a: "exe", b: "cpu", cls: "hl" }],
+        text: "<b>C++：</b>编译器读完整个源文件，检查类型、做优化，输出一个装满机器码的可执行文件。之后每次运行，CPU 直接执行这些机器码，源码和编译器都不再需要。"
+      },
+      py: {
+        nodes: [
+          { id: "src", x: 80, y: 70, w: 130, label: "hello.py", sub: "源代码（文本）", cls: "info" },
+          { id: "comp", x: 255, y: 70, w: 130, label: "编译成字节码", sub: "解释器内部", cls: "accent" },
+          { id: "bc", x: 425, y: 70, w: 130, label: "字节码", sub: "LOAD / ADD / CALL…", cls: "violet" },
+          { id: "vm", x: 600, y: 70, w: 150, label: "Python 虚拟机", sub: "取一条 → 执行一条", cls: "accent" },
+          { id: "cpu", x: 600, y: 160, w: 190, h: 44, label: "CPU 执行的是解释器的机器码", labelCls: "sm b", cls: "hl" },
+          { id: "t1", shape: "text", x: 250, y: 160, label: "每次运行都要经过整条路（字节码可缓存为 .pyc）", labelCls: "sm mute" }
+        ],
+        edges: [{ a: "src", b: "comp" }, { a: "comp", b: "bc" }, { a: "bc", b: "vm" }, { a: "vm", b: "cpu", cls: "hl" }, { a: "vm", b: "vm" }],
+        text: "<b>Python：</b>运行时，解释器先把源码编译成字节码（比源码简单、比机器码抽象），再由虚拟机在一个循环里逐条执行。CPU 从头到尾执行的都是<b>解释器程序本身</b>的机器码，你的代码只是它读入的“数据”。"
+      }
+    };
+    function show(k) {
+      V.clear(stage);
+      const p = paths[k];
+      V.diagram(stage, { w: 760, h: 195, nodes: p.nodes, edges: p.edges.filter(e => e.a !== e.b) });
+      txt.innerHTML = p.text;
+    }
+    V.seg(row, [["cpp", "C++：编译"], ["py", "Python：解释"]], "cpp", show);
+    show("cpp");
+  })();
+
+  /* 1.4 表达式求值树 */
+  (function () {
+    const host = V.$("#viz-expr");
+    const env = { a: 3, b: 4, c: 5, d: 8 };
+    // 简易解析器：支持 + - * / // % ** 和括号
+    function parse(src) {
+      const toks = src.match(/\*\*|\/\/|\d+|[a-z]|[-+*/%()]/g); let i = 0;
+      const peek = () => toks[i], eat = () => toks[i++];
+      const prec = { "+": 1, "-": 1, "*": 2, "/": 2, "//": 2, "%": 2, "**": 3 };
+      function primary() { const t = eat(); if (t === "(") { const e = expr(0); eat(); return e; } return { v: t, leaf: true }; }
+      function expr(minP) {
+        let left = primary();
+        while (peek() && prec[peek()] >= minP + (0)) {
+          const op = peek(), p = prec[op];
+          if (p < minP) break;
+          eat();
+          const right = expr(op === "**" ? p : p + 1);
+          left = { v: op, l: left, r: right };
+        }
+        return left;
+      }
+      return expr(1);
+    }
+    const ops = { "+": (x, y) => x + y, "-": (x, y) => x - y, "*": (x, y) => x * y, "/": (x, y) => x / y, "//": (x, y) => Math.floor(x / y), "%": (x, y) => ((x % y) + y) % y, "**": (x, y) => x ** y };
+    function buildSteps(src) {
+      const root = parse(src), steps = [];
+      const fmt = v => Number.isInteger(v) ? String(v) : String(+v.toFixed(4));
+      // 后序遍历求值，每个节点一步
+      (function ev(n) {
+        if (n.leaf) { n.val = /\d/.test(n.v) ? +n.v : env[n.v]; return; }
+        ev(n.l); ev(n.r);
+        n.val = ops[n.v](n.l.val, n.r.val);
+        steps.push({ node: n, text: `计算 <b>${fmt(n.l.val)} ${n.v} ${fmt(n.r.val)} = ${fmt(n.val)}</b>` + (n.v === "/" ? "（Python 的 / 总得到小数）" : n.v === "//" ? "（整除，向负无穷取整）" : "") });
+      })(root);
+      steps.unshift({ node: null, text: `先按优先级把 <code>${src}</code> 解析成树：运算符在内部节点，变量和数字在叶子。叶子的值直接查表得到。` });
+      steps.push({ node: root, done: true, text: `根节点的值就是整个表达式的结果：<b>${fmt(root.val)}</b>。` });
+      return { root, steps, fmt };
+    }
+    const exprs = ["(a + b) * c - d / 2", "a + b * c ** 2", "-1 + d // 3 % a"];
+    const row = V.controls(host);
+    host.insertBefore(row, host.querySelector(".viz-hint").nextSibling);
+    const svg = V.svg(host, 620, 260);
+    host.insertBefore(svg, row.nextSibling);
+    let cur, stepper;
+    function load(src) {
+      cur = buildSteps(src.replace("-1 +", "0 - 1 +"));
+      if (stepper) stepper.setSteps(cur.steps); else stepper = V.stepper(host, { steps: cur.steps, render, auto: 1000 });
+    }
+    function render(st, i) {
+      V.clear(svg);
+      // 已计算的节点 = 当前步之前处理过的节点
+      const doneSet = new Set(cur.steps.slice(1, i + 1).map(s => s.node));
+      const info = V.drawTree(svg, cur.root, { x: 0, y: 20, dx: 56, dy: 62, r: 20,
+        cls: n => n === st.node ? "hl" : doneSet.has(n) || n.leaf ? "ok" : "",
+        label: n => n.v,
+        sub: n => (n.leaf || doneSet.has(n)) ? "= " + cur.fmt(n.val) : "" });
+      svg.setAttribute("viewBox", `${-((620 - info.width) / 2)} 0 620 ${info.height + 30}`);
+    }
+    V.seg(row, exprs.map(e => [e, e]), exprs[0], load);
+    load(exprs[0]);
+  })();
+
+  /* 1.5 执行追踪器 */
+  (function () {
+    const host = V.$("#viz-trace");
+    const src = `scores = [72, 95, 58, 88]
+total = 0
+passed = 0
+for s in scores:
+    total += s
+    if s >= 60:
+        passed += 1
+avg = total / len(scores)
+print(avg, passed)`;
+    const [L, R] = V.grid2(host, null, null, "1.35fr 1fr");
+    const cv = V.codeView(L, src, "py");
+    const varsHost = V.h("div", {});
+    const outHost = V.h("div", { class: "viz-out mono" });
+    R.append(V.h("p", { class: "viz-title", style: "margin:2px 0 6px" }, "变量"), varsHost, V.h("p", { class: "viz-title", style: "margin:12px 0 4px" }, "屏幕输出"), outHost);
+    // 模拟执行，记录每一步
+    const steps = [], vars = {}, order = ["scores", "total", "passed", "s", "avg"];
+    let out = "";
+    const fmt = v => Array.isArray(v) ? "[" + v.join(", ") + "]" : typeof v === "number" && !Number.isInteger(v) ? String(v) : String(v);
+    const snap = (line, changed, text) => steps.push({ line, vars: Object.assign({}, vars), changed, out, text });
+    snap(1, null, "程序从第 1 行开始执行。");
+    vars.scores = [72, 95, 58, 88]; snap(2, "scores", "创建列表，名字 <b>scores</b> 指向它。");
+    vars.total = 0; snap(3, "total", "<b>total</b> 设为 0，用来累加。");
+    vars.passed = 0; snap(4, "passed", "<b>passed</b> 设为 0，用来计数。");
+    vars.scores.forEach((v, k) => {
+      vars.s = v; snap(5, "s", `for 取出第 ${k + 1} 个元素：<b>s = ${v}</b>。`);
+      vars.total += v; snap(6, "total", `total += s → <b>total = ${vars.total}</b>。`);
+      if (v >= 60) {
+        snap(7, null, `判断 ${v} >= 60 → <b>真</b>，进入 if 内部。`);
+        vars.passed += 1; snap(4, "passed", `passed += 1 → <b>passed = ${vars.passed}</b>。本轮结束，回到 for 行。`);
+      } else {
+        snap(4, null, `判断 ${v} >= 60 → <b>假</b>，跳过第 7 行。本轮结束，回到 for 行。`);
+      }
+    });
+    snap(8, null, "for 发现列表已经取完，循环结束，跳到循环之后的第 8 行。");
+    vars.avg = vars.total / 4; snap(9, "avg", `avg = ${vars.total} / 4 = <b>${vars.avg}</b>（/ 得到小数）。`);
+    out = `${vars.avg} ${vars.passed}`; snap(0, null, "print 把结果显示到屏幕上。程序结束。");
+    V.stepper(host, { steps, auto: 900, render(st) {
+      cv.hl(st.line);
+      V.clear(varsHost);
+      V.kv(varsHost, order.filter(k => k in st.vars).map(k => [k, fmt(st.vars[k]), k === st.changed ? "hl" : ""]), { head: ["名字", "值"] });
+      outHost.textContent = st.out || "（空）";
+    } });
+  })();
+});
+</script>
+</body>
+</html>

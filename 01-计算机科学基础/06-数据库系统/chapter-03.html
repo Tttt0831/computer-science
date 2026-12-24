@@ -1,0 +1,630 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 3 章 存储与索引 · 数据库系统 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="06" data-chapter="3">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">数据库系统 · 第 3 章</p>
+  <h1>存储与索引</h1>
+  <p class="lead">从这一章开始，我们打开数据库的引擎盖。表最终是磁盘上的文件，而磁盘比内存慢几个数量级，所以数据库的存储层围绕一个目标设计：<b>尽量少读磁盘</b>。数据按固定大小的<b>页</b>读写，常用的页留在内存的<b>缓冲池</b>里；为了不必扫描整张表，又在数据之外建立<b>索引</b>——最重要的是 B+ 树，它让我们在十亿行中只读三四个页就找到目标。最后看看为写入而优化的另一种结构：LSM 树。</p>
+  <p class="question"><b>核心问题</b>数据在磁盘上怎样存放？怎样从上亿行里瞬间找到一行？</p>
+  <div class="chips"><span class="chip">约 160 分钟</span><span class="chip">8 节</span><span class="chip">交互：页的容量 · 槽式页 · 行存与列存 · 缓冲池替换 · 扫描与索引代价 · B+ 树 · 哈希索引 · 回表 · LSM 树</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>页：数据库读写的单位</h2>
+<div class="key">数据库把文件划分成固定大小的<b>页</b>（PostgreSQL 为 8 KB，MySQL InnoDB 为 16 KB），每次读写磁盘都以整页为单位：哪怕只要一行，也得把它所在的整页读进内存。因此衡量查询代价的基本单位是<b>读了多少页</b>，而不是比较了多少次。另一个关键事实是<b>顺序读远快于随机读</b>：连续的页可以一次大批量读入，随机位置的页每次都要单独寻址。</div>
+<div class="viz" id="viz-page">
+  <p class="viz-title">一张 100 万行的表占多少页</p>
+  <p class="viz-hint">调节每行的大小和页的大小。下方的条带是表文件，每一格是一页，第一页展开显示它装了哪些行。</p>
+</div>
+<p>这里的时间估算假设 SSD 顺序读约 2 GB/s、一次随机读约 0.1 ms；机械硬盘的随机读要慢 100 倍（约 10 ms）。数据库的许多设计——B+ 树又矮又胖、LSM 树把随机写变成顺序写、优化器在“走索引”和“全表扫描”之间权衡——都是在和这两个数字打交道。</p>
+</section>
+
+<section class="sec">
+<h2>页内的记录布局</h2>
+<div class="key">变长的记录怎样放进一个页？最常用的是<b>槽式页</b>（slotted page）：页头之后是一个<b>槽数组</b>，从前往后增长，每个槽记录一条记录的偏移和长度；记录本身从页尾往前存放。两者之间是空闲空间。外界用<b>（页号，槽号）</b>来指向一条记录，记录在页内移动时只需更新槽里的偏移，外部引用不受影响。</div>
+<div class="viz" id="viz-slot">
+  <p class="viz-title">一个 512 字节的槽式页</p>
+  <p class="viz-hint">插入不同长度的记录、删除记录、整理页面。注意删除后槽号不变，整理后偏移变了但槽号仍然不变。</p>
+</div>
+<p>上面讲的是<b>行存储</b>：一行的所有列挨在一起。分析型数据库常用<b>列存储</b>：同一列的值挨在一起。两者存的是同样的数据（<code>column_layout.py</code> 用两种布局算出同一个总分），区别在于一次查询要读多少字节：</p>
+<div class="viz" id="viz-col">
+  <p class="viz-title">行存储与列存储</p>
+  <p class="viz-hint">切换布局和查询。高亮的是查询必须读取的数据。</p>
+</div>
+<p>列存储还有一个好处：同一列的值类型相同、经常重复，压缩效果极好（例如“性别”列只有两种值）。所以事务处理系统（OLTP，频繁地读写单行）多用行存储，数据仓库（OLAP，扫描大量行但只看几列）多用列存储。</p>
+</section>
+
+<section class="sec">
+<h2>缓冲池</h2>
+<div class="key"><b>缓冲池</b>是数据库在内存中管理的一组<b>页框</b>。访问一个页时先查缓冲池：命中就直接用，未命中才从磁盘读入，如果没有空闲页框就要<b>淘汰</b>一个页——被修改过的<b>脏页</b>必须先写回磁盘。数据库不直接依赖操作系统的页缓存，因为它更清楚自己的访问模式，也需要精确控制脏页何时写回（第 6 章的日志规则）。</div>
+<div class="viz" id="viz-buf">
+  <p class="viz-title">4 个页框的缓冲池</p>
+  <p class="viz-hint">访问序列：先反复访问热点页 A、B，中途一次全表扫描读过 S1–S4，然后再访问 A、B、C。比较两种替换策略。</p>
+</div>
+<p>朴素的 LRU 有一个致命弱点：一次大的顺序扫描会把所有热点页挤出去，而扫描读入的页以后再也不会被用到——这叫<b>顺序洪泛</b>。InnoDB 的做法是把 LRU 链表分成“新”“旧”两段，新读入的页先放在旧段的头部，只有被再次访问才晋升到新段；PostgreSQL 则让大表扫描只使用一个很小的环形缓冲区。两者的思想相同：<b>只被访问一次的页不配占据热点位置</b>。</p>
+</section>
+
+<section class="sec">
+<h2>为什么需要索引</h2>
+<div class="key">没有索引时，找到 <code>id = 42</code> 的一行只能读遍整张表。<b>索引</b>是一个额外的数据结构，把“键 → 行的位置”组织成便于查找的形式，代价是占用额外空间、每次写入都要同步维护。对一个有序的索引，查找代价从表的页数 N 降到 log N 级别——在大表上，这是几百万次和几次的差别。</div>
+<div class="viz" id="viz-why">
+  <p class="viz-title">查找一行要读多少页</p>
+  <p class="viz-hint">两个坐标轴都是对数刻度。假设每页 100 行。调节 B+ 树每个节点的扇出（子节点数）。</p>
+</div>
+<p>二分查找也是 log N，为什么还需要 B+ 树？因为二分查找的底数是 2，而且要求数据在文件中严格有序——插入一行就可能要移动后面所有的数据。B+ 树的底数是扇出（几百），树只有三四层；插入只影响少数几个页。</p>
+</section>
+
+<section class="sec">
+<h2>B+ 树</h2>
+<div class="key"><b>B+ 树</b>是一棵多路平衡搜索树：每个节点占一个页，存放很多个有序的键；<b>内部节点</b>只存键和子指针，用来导航；所有数据（或指向行的指针）都在<b>叶子节点</b>，叶子之间用指针串成一个有序链表。所有叶子在同一深度，查找的代价就是树高。插入时如果节点放不下，就<b>分裂</b>成两个，把一个键送到父节点；父节点满了继续向上分裂，根分裂时树长高一层。</div>
+<div class="viz" id="viz-bpt">
+  <p class="viz-title">一棵每个节点最多 3 个键的 B+ 树</p>
+  <p class="viz-hint">插入键观察分裂；查找一个键看它经过的路径；范围查询沿叶子链表向右扫描。真实的 B+ 树每个节点有几百个键。</p>
+</div>
+<p>叶子链表让<b>范围查询</b>非常高效：先找到下界所在的叶子，然后沿链表向右顺序读，直到超过上界——<code>index_range_model.py</code> 用 <code>bisect</code> 在一个有序列表上模拟了这个过程。这也是分页查询应当使用<b>游标</b>（keyset）而不是 OFFSET 的原因：<code>OFFSET 100000</code> 要先数过 10 万个条目再扔掉，而“从上一页最后一条之后开始”可以直接定位：</p>
+<pre data-lang="sql" data-title="keyset_pagination.py：用上一页最后一行的 (stamp, id) 作为游标">
+-- 第一页
+SELECT stamp, id FROM events ORDER BY stamp, id LIMIT 2;
+-- 下一页：直接在索引上定位到游标之后，不必跳过前面的行
+SELECT stamp, id FROM events
+WHERE stamp > ? OR (stamp = ? AND id > ?)
+ORDER BY stamp, id LIMIT 2;
+</pre>
+</section>
+
+<section class="sec">
+<h2>哈希索引</h2>
+<div class="key"><b>哈希索引</b>用哈希函数把键直接映射到一个<b>桶</b>（一个页或一串页），等值查找平均只需读一个桶，比 B+ 树还少几次 I/O。代价是键在桶之间是乱序的，<b>不支持范围查询和排序</b>；桶装满后要挂溢出页，链条变长后性能下降，需要扩容重新哈希。</div>
+<div class="viz" id="viz-hash">
+  <p class="viz-title">静态哈希：h(k) = k mod 桶数</p>
+  <p class="viz-hint">每个桶页最多放 3 个键，满了就链接溢出页（虚线）。插入、查找，或扩容到 8 个桶。</p>
+</div>
+<p>因为不支持范围查询，哈希索引在磁盘数据库中用得不多（PostgreSQL 支持但很少用，InnoDB 只在内存中自动建立“自适应哈希索引”）；但在内存中它无处不在：第 4 章的哈希连接、键值存储（第 6 章）、缓冲池里“页号 → 页框”的映射，都是哈希表。</p>
+</section>
+
+<section class="sec">
+<h2>聚簇索引与二级索引</h2>
+<div class="key"><b>聚簇索引</b>决定表数据本身的物理顺序：InnoDB 的表就是一棵以主键为键的 B+ 树，叶子里存放完整的行。在其他列上建立的<b>二级索引</b>，叶子里存的是“索引键 → 主键”；通过二级索引查到主键后，还要再到聚簇索引里查一次才能拿到整行，这叫<b>回表</b>。如果查询需要的列全部包含在二级索引中，就不必回表，这样的索引叫<b>覆盖索引</b>。</div>
+<div class="viz" id="viz-clu">
+  <p class="viz-title">二级索引（name）与聚簇索引（id）</p>
+  <p class="viz-hint">选择一个查询，单步执行，数一数读了多少页。</p>
+</div>
+<p>回表是随机 I/O：二级索引中相邻的条目，对应的行可能散落在聚簇索引的各处。当范围查询命中很多行时，几千次随机回表可能比直接顺序扫描整张表还慢，这时优化器会放弃索引（第 4 章）。PostgreSQL 没有聚簇索引，表是无序的“堆”，所有索引都是二级索引，叶子里存的是行的物理位置（页号，槽号）。</p>
+</section>
+
+<section class="sec">
+<h2>LSM 树</h2>
+<div class="key">B+ 树就地更新：每次写入都可能修改树中任意位置的页，是随机写。<b>LSM 树</b>（日志结构合并树）反其道而行：写入先进入内存中的有序表（<b>memtable</b>），满了就整体顺序写到磁盘，成为一个不可修改的有序文件（<b>SSTable</b>）；后台不断把小文件<b>合并</b>成大文件，丢掉被覆盖的旧值和删除标记。写入全是顺序的，代价转移到了读取和合并上。</div>
+<div class="viz" id="viz-lsm">
+  <p class="viz-title">一个迷你 LSM 树</p>
+  <p class="viz-hint">memtable 最多 4 个键，写满自动刷到 L0；L0 积累 3 个文件时自动合并进 L1。写入、删除、读取，观察数据在各层之间的流动。</p>
+</div>
+<p>读取一个键时要从新到旧依次查找 memtable、每个 L0 文件、再到 L1，最先找到的版本就是最新的。为了避免逐个文件读磁盘，每个 SSTable 都带一个<b>布隆过滤器</b>，能以很小的内存快速判断“这个文件里肯定没有这个键”。LSM 树是 RocksDB、LevelDB、Cassandra、HBase 的存储核心，适合写入量巨大的场景；B+ 树读取更稳定，仍是传统关系数据库的主流。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>页</b>磁盘读写的单位；代价按页数计；顺序读远快于随机读。</div>
+  <div><b>槽式页</b>槽数组从前往后、记录从后往前；（页号，槽号）是稳定的行标识。</div>
+  <div><b>行存与列存</b>行存适合读写整行（OLTP），列存适合扫描少数列（OLAP）。</div>
+  <div><b>缓冲池</b>命中则免读磁盘；淘汰脏页要先写回；防止大扫描冲掉热点页。</div>
+  <div><b>B+ 树</b>多路平衡，数据都在叶子，叶子串成链表；树高 3–4 层即可容纳十亿行。</div>
+  <div><b>哈希索引</b>等值查找最快，不支持范围和排序。</div>
+  <div><b>聚簇与二级</b>聚簇索引的叶子是整行；二级索引查到主键后回表；覆盖索引免回表。</div>
+  <div><b>LSM 树</b>内存缓冲 + 顺序写不可变文件 + 后台合并；写快，读要查多层。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>一张表有 1000 万行，每行约 200 字节，页大小 8 KB。全表扫描要读多少页？在 id 上建 B+ 树索引，每个索引条目约 20 字节，树有几层？按 id 查找一行总共要读几个页？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>每页约 8192 / 200 ≈ 40 行，全表约 1000 万 / 40 = 25 万页。索引每页约 8192 / 20 ≈ 400 个条目：叶子层 1000 万 / 400 = 2.5 万页，上一层 2.5 万 / 400 ≈ 63 页，再上一层 1 页（根）。树高 3 层，查找读 3 个索引页 + 1 个数据页 = 4 页；而且根和第二层几乎总在缓冲池中，实际磁盘读通常只有 1–2 次。</div></details></li>
+  <li><p>槽式页中，为什么外部引用一条记录用（页号，槽号），而不是（页号，页内字节偏移）？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>记录在页内会移动：删除产生空洞后要整理，变长记录更新后变长了也可能要换位置。如果外部（例如索引）保存的是字节偏移，每次移动都要更新所有引用它的地方。槽号是一层间接：记录移动时只需修改页内槽数组中的偏移，槽号不变，所有外部引用依然有效。</div></details></li>
+  <li><p>缓冲池有 1000 个页框，使用纯 LRU。一个查询反复顺序扫描一张 1001 页的表，命中率是多少？数据库怎样避免这个问题？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>命中率为 0：每次需要的页恰好是 LRU 刚刚淘汰掉的那一页（第 1001 页挤掉第 1 页，下一轮又要第 1 页……）。这就是顺序洪泛。对策：大表扫描只使用一个小的环形缓冲区（PostgreSQL）；新读入的页先放在 LRU 的“旧”段，再次访问才晋升（InnoDB）；或者使用 LRU-K 等考虑访问频率的算法。对这种反复扫描的模式，MRU（淘汰最近使用的）反而最优。</div></details></li>
+  <li><p>对下面每种查询，哈希索引和 B+ 树索引哪个能用上？<code>WHERE email = ?</code>；<code>WHERE age BETWEEN 20 AND 30</code>；<code>ORDER BY created_at LIMIT 10</code>；<code>WHERE name LIKE 'Li%'</code>；<code>WHERE name LIKE '%Li'</code>。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>等值查找：两者都可以，哈希略快。范围查询：只有 B+ 树。按索引列排序取前几条：只有 B+ 树（沿叶子链表顺序读，无需排序）。前缀匹配 'Li%' 等价于范围 ['Li', 'Lj')：只有 B+ 树。后缀匹配 '%Li'：两者都用不上，因为不知道从哪里开始找（可以对反转后的字符串建索引，或用全文索引）。</div></details></li>
+  <li><p><code>query_plan.py</code> 在 records(category, value) 上建了复合索引。下面的查询各能怎样利用它？(a) <code>WHERE category = 'A' AND value &gt;= 94</code>；(b) <code>WHERE value &gt;= 94</code>；(c) <code>WHERE category = 'A' ORDER BY value</code>；(d) <code>SELECT category, value ... WHERE category = 'A'</code>。<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>复合索引按 (category, value) 字典序排列，相当于先按 category 分段，每段内按 value 有序。(a) 最理想：定位到 category = 'A' 段中 value = 94 的位置，向后扫描。(b) value 不是最左列，索引中 value ≥ 94 的条目散布在每个 category 段里，无法直接定位，只能扫描整个索引或全表——这就是<b>最左前缀原则</b>。(c) 定位到 'A' 段后条目已按 value 有序，免去排序。(d) 查询的列都在索引中，是覆盖索引，不必回表。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/index_range_model.py">index_range_model.py</a> <span class="muted">— 在有序的（键，行号）列表上用二分查找截取范围，模拟索引范围扫描</span></li>
+  <li><a href="代码示例/keyset_pagination.py">keyset_pagination.py</a> <span class="muted">— 游标式分页：用上一页的最后一行定位下一页</span></li>
+  <li><a href="代码示例/column_layout.py">column_layout.py</a> <span class="muted">— 同一批数据的行布局与列布局</span></li>
+  <li><b>延伸</b> <span class="muted">— CMU 15-445 第 3–9 讲（存储、缓冲池、哈希表、B+ 树）；Graefe, <i>Modern B-Tree Techniques</i>；O'Neil 等, <i>The Log-Structured Merge-Tree</i>（1996）；SQLite 文档 “Database File Format” 详细描述了真实的页结构。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 294,
+    groups: [{ x: 8, y: 10, w: 844, h: 88, label: "页与内存" }, { x: 8, y: 108, w: 844, h: 176, label: "索引结构" }],
+    nodes: [
+      { s: 1, x: 130, y: 62, t: "页：读写的单位", w: 170, cls: "accent" },
+      { s: 2, x: 430, y: 62, t: "页内的记录布局", w: 170 },
+      { s: 3, x: 730, y: 62, t: "缓冲池", w: 170 },
+      { s: 4, x: 130, y: 160, t: "为什么需要索引", w: 170 },
+      { s: 5, x: 430, y: 160, t: "B+ 树", w: 170, cls: "accent" },
+      { s: 7, x: 730, y: 160, t: "聚簇索引与二级索引", w: 170 },
+      { s: 6, x: 130, y: 246, t: "哈希索引", w: 170 },
+      { s: 8, x: 430, y: 246, t: "LSM 树", w: 170 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 1, b: 4 }, { a: 4, b: 5 }, { a: 5, b: 7 }, { a: 4, b: 6 }, { a: 5, b: 8, label: "为写入优化", lx: 46, ly: 4 }]
+  });
+  const rng = seed => () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+
+  /* 3.1 页 */
+  (function () {
+    const host = V.$("#viz-page");
+    const row = V.controls(host);
+    let rs = 200, ps = 8;
+    V.slider(row, "每行大小", 50, 2000, rs, 50, v => { rs = v; draw(); }, v => v + " B");
+    V.seg(row, [["4", "4 KB 页"], ["8", "8 KB 页"], ["16", "16 KB 页"]], "8", v => { ps = +v; draw(); });
+    const svg = V.svg(host, 790, 170);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const N = 1e6;
+    const fmtT = s => s < 1e-3 ? (s * 1e6).toFixed(0) + " μs" : s < 1 ? (s * 1e3).toFixed(1) + " ms" : s.toFixed(2) + " s";
+    function draw() {
+      V.clear(svg);
+      const per = Math.floor((ps * 1024 - 96) / (rs + 4)), pages = Math.ceil(N / per), bytes = pages * ps * 1024;
+      V.text(svg, 20, 14, "表文件（每格一页）", "xs b mute", "start");
+      for (let i = 0; i < 60; i++) V.rect(svg, 20 + i * 12.5, 24, 10.5, 22, i === 0 ? "hl" : "fill", 2);
+      V.text(svg, 775, 35, "… 共 " + pages.toLocaleString() + " 页", "xs mute", "end");
+      V.line(svg, 20, 48, 20, 70, "thin"); V.line(svg, 31, 48, 770, 70, "thin");
+      V.rect(svg, 20, 70, 750, 70, "hl", 6);
+      V.rect(svg, 24, 74, 40, 62, "fill", 3); V.text(svg, 44, 105, "页头", "xs");
+      const show = Math.min(per, 30), w = (700 - 4) / show;
+      for (let i = 0; i < show; i++) {
+        V.rect(svg, 68 + i * w, 80, Math.max(2, w - 3), 50, "info", 3);
+        if (w > 30) V.text(svg, 68 + i * w + (w - 3) / 2, 105, "行" + (i + 1), "xs");
+      }
+      V.text(svg, 395, 158, per > show ? `第 1 页（只画了前 ${show} 行，实际能放 ${per} 行）` : `第 1 页：能放 ${per} 行`, "xs mute");
+      out.innerHTML = `每页约 <b>${per}</b> 行，100 万行需要 <b>${pages.toLocaleString()}</b> 页，约 ${(bytes / 1048576).toFixed(0)} MB。全表扫描顺序读完约 <b>${fmtT(bytes / 2e9)}</b>；已知页号读一行只需一次随机读，约 <b>0.1 ms</b>。行越宽，每页放的行越少，扫描要读的页就越多——这也是不要 SELECT * 读取用不到的大字段的原因之一。`;
+    }
+    draw();
+  })();
+
+  /* 3.2 槽式页 */
+  (function () {
+    const host = V.$("#viz-slot");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 196);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const P = 512, H = 24, SL = 4, X0 = 18, SC = 754 / P;
+    let slots, R, last;
+    const reset = () => { slots = []; last = null; [60, 40, 90].forEach(l => insert(l, true)); out.innerHTML = "页中已有 3 条记录。"; };
+    const freeEnd = () => Math.min(P, ...slots.filter(s => s.alive).map(s => s.off));
+    function insert(len, quiet) {
+      const dead = slots.findIndex(s => !s.alive);
+      const slotEnd = H + (slots.length + (dead >= 0 ? 0 : 1)) * SL;
+      const fe = freeEnd();
+      if (fe - slotEnd < len) {
+        const used = slots.filter(s => s.alive).reduce((a, s) => a + s.len, 0);
+        out.innerHTML = P - slotEnd - used >= len ? `插入 ${len} 字节失败：连续的空闲空间不够，但页内的空洞加起来够。点“整理页面”把记录挤到一起再试。` : `插入 ${len} 字节失败：<b>页已满</b>。需要另找一个有空间的页（数据库用“空闲空间映射”记录各页还剩多少空间）。`;
+        last = null; return;
+      }
+      const s = { off: fe - len, len, alive: true };
+      let k;
+      if (dead >= 0) { slots[dead] = s; k = dead; } else { slots.push(s); k = slots.length - 1; }
+      last = k;
+      if (!quiet) out.innerHTML = `插入 ${len} 字节的记录：放在空闲空间的末端（偏移 ${s.off}），` + (dead >= 0 ? `复用了已删除的槽 <b>#${k}</b>。` : `槽数组新增槽 <b>#${k}</b>。`) + ` 这条记录的行 ID 是 (页 7, 槽 ${k})。`;
+    }
+    function del() {
+      const alive = slots.map((s, i) => s.alive ? i : -1).filter(i => i >= 0);
+      if (!alive.length) { out.innerHTML = "没有可删除的记录。"; return; }
+      const k = alive[Math.floor(alive.length / 2)];
+      slots[k].alive = false; last = k;
+      out.innerHTML = `删除槽 #${k} 的记录：只把槽标记为空，记录占用的 ${slots[k].len} 字节变成空洞（灰色）。其他记录不动，它们的行 ID 都不变。`;
+    }
+    function compact() {
+      let end = P;
+      slots.forEach((s, i) => { if (s.alive) { end -= s.len; s.off = end; } });
+      last = null;
+      out.innerHTML = "整理页面：把所有存活的记录挤到页尾，空洞合并成一整块空闲空间。记录的偏移都变了，但只需更新槽里的偏移——<b>槽号不变</b>，索引中保存的（页号，槽号）依然有效。";
+    }
+    const r = rng(3);
+    V.button(row, "插入记录", () => { insert(30 + Math.floor(r() * 10) * 10); draw(); }, "primary");
+    V.button(row, "删除一条", () => { del(); draw(); });
+    V.button(row, "整理页面", () => { compact(); draw(); });
+    V.button(row, "⟲ 重置", () => { reset(); draw(); });
+    const COL = ["info", "violet", "yellow", "ok", "accent", "info", "violet", "yellow", "ok", "accent"];
+    function draw() {
+      V.clear(svg);
+      const x = b => X0 + b * SC;
+      V.rect(svg, x(0), 40, P * SC, 54, "fill", 4);
+      V.rect(svg, x(0), 40, H * SC, 54, "dim", 3); V.text(svg, x(H / 2), 67, "头", "xs");
+      slots.forEach((s, i) => { V.rect(svg, x(H + i * SL), 40, SL * SC, 54, i === last ? "hl" : s.alive ? "info" : "dim", 2); });
+      const se = H + slots.length * SL, fe = freeEnd();
+      if (fe - se > 30) V.text(svg, x((se + fe) / 2), 67, "空闲 " + (fe - se) + " B", "xs mute");
+      slots.forEach((s, i) => {
+        V.rect(svg, x(s.off), 40, s.len * SC, 54, s.alive ? (i === last ? "hl" : COL[i % COL.length]) : "dim", 3);
+        V.text(svg, x(s.off + s.len / 2), 60, s.alive ? "#" + i : "空洞", "xs b" + (s.alive ? "" : " mute"));
+        if (s.alive) V.text(svg, x(s.off + s.len / 2), 78, s.len + "B", "xs mono");
+      });
+      [0, 128, 256, 384, 512].forEach(b => V.text(svg, x(b), 106, b, "xs mono mute"));
+      V.text(svg, x(H) + 2, 30, "槽数组 →", "xs b", "start"); V.text(svg, x(P) - 2, 30, "← 记录从页尾往前存", "xs b", "end");
+      V.text(svg, 18, 134, "槽数组内容", "xs b mute", "start");
+      slots.forEach((s, i) => {
+        const bx = 18 + i * 96;
+        if (bx > 700) return;
+        V.box(svg, bx, 142, 90, 40, { label: "#" + i, sub: s.alive ? "偏移 " + s.off + "，长 " + s.len : "（空）", cls: i === last ? "hl" : s.alive ? "fill" : "dim", labelCls: "xs b", subCls: "xs" });
+      });
+    }
+    reset(); draw();
+  })();
+
+  /* 3.2b 行存 vs 列存 */
+  (function () {
+    const host = V.$("#viz-col");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 150);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const D = [[1, "Lin", 80], [2, "Mei", 95], [3, "Bo", 75], [4, "Yu", 88], [5, "Ann", 92], [6, "Kai", 67]];
+    let lay = "row", q = "sum";
+    V.seg(row, [["row", "行存储"], ["col", "列存储"]], lay, v => { lay = v; draw(); });
+    V.seg(row, [["sum", "SELECT SUM(score)"], ["one", "SELECT * WHERE id = 4"]], q, v => { q = v; draw(); });
+    function draw() {
+      V.clear(svg);
+      const cells = [];
+      if (lay === "row") D.forEach((r, i) => r.forEach((v, j) => cells.push([v, i, j])));
+      else [0, 1, 2].forEach(j => D.forEach((r, i) => cells.push([r[j], i, j])));
+      const W = 41, X0 = 26;
+      const need = c => q === "sum" ? c[2] === 2 : c[1] === 3;
+      cells.forEach((c, k) => {
+        const page = Math.floor(k / 6), x = X0 + k * W + page * 6;
+        V.rect(svg, x, 50, W - 3, 34, need(c) ? "hl" : ["info", "violet", "yellow"][c[2]], 3);
+        V.text(svg, x + (W - 3) / 2, 67, c[0], "xs mono b");
+      });
+      for (let p = 0; p < 3; p++) { const x = X0 + p * (6 * W + 6); V.text(svg, x + 3 * W - 3, 100, "页 " + (p + 1), "xs mute"); V.line(svg, x, 92, x + 6 * W - 3, 92, "thin"); }
+      V.text(svg, X0, 34, lay === "row" ? "行存储：每行的 id、name、score 挨在一起" : "列存储：先存所有 id，再存所有 name，再存所有 score", "xs b", "start");
+      [["id", "info"], ["name", "violet"], ["score", "yellow"]].forEach(([n, c], i) => { V.rect(svg, 26 + i * 90, 120, 14, 14, c, 3); V.text(svg, 46 + i * 90, 127, n, "xs mono", "start"); });
+      V.rect(svg, 300, 120, 14, 14, "hl", 3); V.text(svg, 320, 127, "查询需要的数据", "xs", "start");
+      const pages = new Set(cells.map((c, k) => need(c) ? Math.floor(k / 6) : -1).filter(p => p >= 0)).size;
+      out.innerHTML = `需要读 <b>${pages}</b> 个页。` + (q === "sum" ? (lay === "row" ? "score 分散在每一行里，为了 6 个分数要把 3 个页全读进来，其中三分之二的字节是用不到的 id 和 name。" : "所有 score 挨在一起，只读一个页。对只看几列的分析查询，列存储读的数据少得多。")
+        : (lay === "row" ? "一整行在同一个页里，读一个页就拿到 id、name、score。" : "这一行的三列分散在三个页里，要读三个页再拼成一行。读写单行是行存储的强项。"));
+    }
+    draw();
+  })();
+
+  /* 3.3 缓冲池 */
+  (function () {
+    const host = V.$("#viz-buf");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 236);
+    const SEQ = ["A", "B", "A", "B*", "A", "B", "S1", "S2", "S3", "S4", "A", "B", "C"];
+    let pol = "lru";
+    function sim() {
+      const res = [];
+      let lru = [], young = [], old = [], dirty = new Set(), hits = 0, writes = 0;
+      SEQ.forEach((raw, t) => {
+        const p = raw.replace("*", ""), w = raw.endsWith("*");
+        let hit = false, ev = null;
+        if (pol === "lru") {
+          const i = lru.indexOf(p);
+          if (i >= 0) { hit = true; lru.splice(i, 1); }
+          else if (lru.length === 4) { ev = lru.pop(); }
+          lru.unshift(p);
+        } else {
+          if (young.includes(p)) { hit = true; young.splice(young.indexOf(p), 1); young.unshift(p); }
+          else if (old.includes(p)) { hit = true; old.splice(old.indexOf(p), 1); if (young.length === 2) old.unshift(young.pop()); young.unshift(p); }
+          else { if (young.length + old.length === 4) ev = old.length ? old.pop() : young.pop(); old.unshift(p); }
+        }
+        if (hit) hits++;
+        let wb = false;
+        if (ev && dirty.has(ev)) { wb = true; writes++; dirty.delete(ev); }
+        if (w) dirty.add(p);
+        res.push({ t, p, w, hit, ev, wb, hits, writes, frames: pol === "lru" ? lru.slice() : young.concat(old), split: pol === "lru" ? null : young.length, dirty: new Set(dirty) });
+      });
+      return res;
+    }
+    function steps() {
+      return sim().map(s => ({ s, text: `访问 ${s.p}${s.w ? "（写入，页变脏）" : ""}：` + (s.hit ? "<b>命中</b>" : "<b>未命中</b>，从磁盘读入") + (s.ev ? `，淘汰 ${s.ev}` + (s.wb ? "（脏页，先写回磁盘）" : "") : "") + "。" + (s.t === SEQ.length - 1 ? ` 共 ${SEQ.length} 次访问，命中 <b>${s.hits}</b> 次。` + (pol === "lru" ? "扫描把 A、B 都挤了出去，扫描之后的访问全部未命中。" : "扫描页只在冷区里流过，热区的 A、B 不受影响。") : "") }));
+    }
+    const st = V.stepper(host, { steps: steps(), auto: 1100, render(S, i) {
+      const s = S.s;
+      V.clear(svg);
+      V.text(svg, 20, 16, "访问序列（* 表示写入）", "xs b mute", "start");
+      SEQ.forEach((p, k) => { V.box(svg, 20 + k * 57, 24, 50, 30, { label: p, cls: k === i ? (s.hit ? "ok" : "bad") : k < i ? "fill" : "ghost", labelCls: "sm b mono" }); });
+      V.text(svg, 20, 84, pol === "lru" ? "缓冲池（左边最近使用，右边最久未用，满了淘汰最右边）" : "缓冲池：热区（再次访问过的页）| 冷区（只访问过一次，满了淘汰冷区最右边）", "xs b mute", "start");
+      for (let f = 0; f < 4; f++) {
+        const p = s.frames[f], x = 20 + f * 130 + (s.split != null && f >= s.split ? 20 : 0);
+        V.box(svg, x, 94, 116, 56, { label: p || "（空）", sub: p ? (s.dirty.has(p) ? "脏页" : "干净") : "", cls: p === s.p ? (s.hit ? "ok" : "hl") : p ? (s.split != null && f < s.split ? "violet" : "info") : "ghost", labelCls: "lg b mono", subCls: "xs" + (p && s.dirty.has(p) ? " b" : "") });
+      }
+      if (s.split != null) { if (s.split > 0) V.text(svg, 20 + s.split * 65 - 6, 166, "热区", "xs b", "middle"); if (s.split < 4) V.text(svg, 20 + s.split * 130 + 20 + (4 - s.split) * 65 - 6, 166, "冷区", "xs b", "middle"); }
+      if (s.ev) { V.box(svg, 580, 94, 190, 56, { label: "淘汰 " + s.ev, sub: s.wb ? "脏页：先写回磁盘" : "干净页：直接丢弃", cls: s.wb ? "bad" : "fill", labelCls: "sm b", subCls: "xs" }); }
+      V.text(svg, 20, 204, `命中 ${s.hits} / ${i + 1}　　写回磁盘 ${s.writes} 次`, "sm b", "start");
+    } });
+    V.seg(row, [["lru", "LRU"], ["mid", "冷热分区（类似 InnoDB）"]], pol, v => { pol = v; st.setSteps(steps(), 0); });
+  })();
+
+  /* 3.4 为什么需要索引 */
+  (function () {
+    const host = V.$("#viz-why");
+    const row = V.controls(host);
+    let F = 200;
+    V.slider(row, "B+ 树扇出", 10, 500, F, 10, v => { F = v; draw(); });
+    const sup = e => "10" + String(e).split("").map(c => "⁰¹²³⁴⁵⁶⁷⁸⁹"[+c]).join("");
+    const ch = V.chart(host, { w: 790, h: 300, margin: { r: 20 }, endLabels: false, x: { log: true, min: 1e3, max: 1e10, label: "表的行数", name: "行数", fmt: v => sup(Math.round(Math.log10(v))), tipFmt: v => Math.round(v).toLocaleString() + " 行" }, y: { log: true, min: 1, max: 1e8, label: "要读的页数", fmt: v => sup(Math.round(Math.log10(v))), tipFmt: v => Math.round(v).toLocaleString() } });
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function draw() {
+      const xs = V.range(71).map(i => 10 ** (3 + i * 0.1));
+      const pages = n => Math.max(1, n / 100);
+      ch.update([
+        { name: "全表扫描", slot: 8, pts: xs.map(n => [n, pages(n)]) },
+        { name: "有序文件二分查找", slot: 2, pts: xs.map(n => [n, Math.max(1, Math.ceil(Math.log2(pages(n))))]) },
+        { name: "B+ 树（扇出 " + F + "）", slot: 1, pts: xs.map(n => [n, Math.max(1, Math.ceil(Math.log(n) / Math.log(F)))]) }
+      ]);
+      const h = n => Math.ceil(Math.log(n) / Math.log(F));
+      out.innerHTML = `十亿行时：全表扫描约 <b>1000 万</b>页，二分查找约 <b>${Math.ceil(Math.log2(1e7))}</b> 页，B+ 树只要 <b>${h(1e9)}</b> 页（树高）。而且 B+ 树最上面一两层几乎总在缓冲池中，实际磁盘读往往只有一两次。扇出越大树越矮——这就是 B+ 树节点做成整页大小的原因。`;
+    }
+    draw();
+  })();
+
+  /* 3.5 B+ 树 */
+  (function () {
+    const host = V.$("#viz-bpt");
+    const row = V.controls(host);
+    const row2 = V.controls(host);
+    const svg = V.svg(host, 790, 300);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const MAX = 3;
+    let root, hl = {}, msg = "";
+    const leafOf = (k, path) => { let n = root; while (!n.leaf) { path && path.push(n); let i = 0; while (i < n.keys.length && k >= n.keys[i]) i++; n = n.kids[i]; } path && path.push(n); return n; };
+    function insert(k) {
+      const path = [], leaf = leafOf(k, path), log = [];
+      if (leaf.keys.includes(k)) return `${k} 已经存在（这棵树的键是唯一的）。`;
+      leaf.keys.push(k); leaf.keys.sort((a, b) => a - b);
+      log.push(`沿路径找到叶子，插入 ${k}`);
+      let node = leaf, depth = path.length - 1;
+      while (node.keys.length > MAX) {
+        let right, up;
+        if (node.leaf) {
+          right = { leaf: true, keys: node.keys.slice(2), next: node.next }; node.keys = node.keys.slice(0, 2); node.next = right; up = right.keys[0];
+          log.push(`叶子溢出（4 个键）→ 分裂为 [${node.keys.join(" ")}] 和 [${right.keys.join(" ")}]，把 ${up} <b>复制</b>到父节点`);
+        } else {
+          up = node.keys[2];
+          right = { leaf: false, keys: node.keys.slice(3), kids: node.kids.slice(3) }; node.keys = node.keys.slice(0, 2); node.kids = node.kids.slice(0, 3);
+          log.push(`内部节点溢出 → 分裂，把中间的 ${up} <b>移</b>到父节点`);
+        }
+        const parent = path[depth - 1];
+        if (!parent) { root = { leaf: false, keys: [up], kids: [node, right] }; log.push(`根分裂，树长高一层`); break; }
+        let i = 0; while (i < parent.keys.length && up >= parent.keys[i]) i++;
+        parent.keys.splice(i, 0, up); parent.kids.splice(i + 1, 0, right);
+        node = parent; depth--;
+      }
+      hl = { path: path, key: k };
+      return "插入 " + k + "：" + log.join("；") + "。";
+    }
+    function count() { let n = leafOf(-Infinity), c = 0; while (n) { c += n.keys.length; n = n.next; } return c; }
+    const reset = () => { root = { leaf: true, keys: [], next: null }; hl = {}; };
+    let inp = V.input(row, "键", "27", () => { }, { style: "width:64px;font-family:var(--mono)" });
+    const val = () => parseInt(inp.value, 10);
+    V.button(row, "插入", () => { const k = val(); if (isNaN(k)) return; if (count() >= 18 && !leafOf(k).keys.includes(k)) { msg = "演示中最多插入 18 个键。"; } else msg = insert(k); draw(); }, "primary");
+    V.button(row, "查找", () => { const k = val(); if (isNaN(k)) return; const path = []; const leaf = leafOf(k, path); hl = { path, key: k, found: leaf.keys.includes(k) }; msg = `查找 ${k}：从根开始，每个节点里找到第一个大于 ${k} 的键，走它左边的指针。读了 <b>${path.length}</b> 个页（树高），` + (hl.found ? "在叶子中<b>找到</b>。" : "叶子中<b>没有</b>这个键。"); draw(); });
+    let rinp = V.input(row, "范围", "10-30", () => { }, { style: "width:76px;font-family:var(--mono)" });
+    V.button(row, "范围查询", () => {
+      const m = rinp.value.match(/(-?\d+)\s*[-–~,]\s*(-?\d+)/); if (!m) return;
+      const lo = +m[1], hi = +m[2], path = [];
+      let n = leafOf(lo, path); const leaves = [], keys = [];
+      while (n) { leaves.push(n); let stop = false; n.keys.forEach(k => { if (k >= lo && k <= hi) keys.push(k); if (k > hi) stop = true; }); if (stop) break; n = n.next; }
+      hl = { path, range: [lo, hi], leaves };
+      msg = `范围查询 ${lo} ≤ k ≤ ${hi}：先从根走到 ${lo} 所在的叶子（${path.length} 个页），再沿叶子链表向右读了 ${leaves.length - 1} 个叶子，找到 ${keys.length} 个键：${keys.join(", ") || "无"}。`;
+      draw();
+    });
+    V.button(row2, "依次插入 1–12", () => { reset(); for (let k = 1; k <= 12; k++) insert(k * 5); hl = {}; msg = "依次插入了 5, 10, …, 60。顺序插入时总是最右边的叶子分裂，左边的叶子都只有半满——这是 B+ 树空间利用率的一个已知问题，有些数据库对此做了专门优化。"; draw(); });
+    V.button(row2, "随机插入 6 个", () => { const r = Math.random; let n = 0, tries = 0; const got = []; while (n < 6 && count() < 18 && tries < 100) { const k = 1 + Math.floor(r() * 99); tries++; if (!leafOf(k).keys.includes(k)) { insert(k); got.push(k); n++; } } hl = {}; msg = got.length ? "随机插入了 " + got.join(", ") + "。无论插入顺序如何，所有叶子始终在同一层。" : "演示中最多插入 18 个键。"; draw(); });
+    V.button(row2, "⟲ 清空", () => { reset(); msg = "树已清空。"; draw(); });
+    function draw() {
+      V.clear(svg);
+      const levels = []; (function walk(n, d) { (levels[d] = levels[d] || []).push(n); if (!n.leaf) n.kids.forEach(c => walk(c, d + 1)); })(root, 0);
+      const nl = levels[levels.length - 1].length, CW = 24, NW = MAX * CW + 6, gap = Math.min(18, (770 - nl * NW) / Math.max(1, nl - 1)), totalW = nl * NW + (nl - 1) * gap;
+      const LH = 74, top = 16, x0 = (790 - totalW) / 2;
+      const pos = new Map();
+      levels[levels.length - 1].forEach((n, i) => pos.set(n, [x0 + i * (NW + gap), top + (levels.length - 1) * LH]));
+      for (let d = levels.length - 2; d >= 0; d--) levels[d].forEach(n => { const a = pos.get(n.kids[0]), b = pos.get(n.kids[n.kids.length - 1]); pos.set(n, [(a[0] + b[0]) / 2, top + d * LH]); });
+      const onPath = n => hl.path && hl.path.includes(n);
+      levels.forEach(L => L.forEach(n => {
+        const [x, y] = pos.get(n);
+        if (!n.leaf) n.kids.forEach((c, i) => { const [cx, cy] = pos.get(c); V.line(svg, x + 3 + i * CW, y + 26, cx + NW / 2, cy, onPath(n) && onPath(c) ? "hl" : "thin"); });
+      }));
+      levels[levels.length - 1].forEach((n, i, A) => { if (i < A.length - 1) { const [x, y] = pos.get(n); V.arrow(svg, x + NW + 1, y + 13, x + NW + gap - 1, y + 13, { cls: hl.leaves && hl.leaves.includes(A[i + 1]) ? "hl" : "thin" }); } });
+      levels.forEach(L => L.forEach(n => {
+        const [x, y] = pos.get(n);
+        const visited = onPath(n) || (hl.leaves && hl.leaves.includes(n));
+        V.rect(svg, x, y, NW, 26, visited ? "hl" : n.leaf ? "info" : "violet", 4);
+        for (let j = 0; j < MAX; j++) {
+          if (j) V.line(svg, x + 3 + j * CW, y + 3, x + 3 + j * CW, y + 23, "thin");
+          const k = n.keys[j];
+          if (k == null) continue;
+          const isHit = (hl.key === k && n.leaf && (hl.found !== false)) || (hl.range && n.leaf && k >= hl.range[0] && k <= hl.range[1]);
+          if (isHit) V.rect(svg, x + 4 + j * CW, y + 3, CW - 2, 20, "ok", 3);
+          V.text(svg, x + 3 + j * CW + CW / 2, y + 13, k, "xs mono b");
+        }
+      }));
+      const H = top + levels.length * LH - 30;
+      V.text(svg, 10, H + 4, "紫色 = 内部节点（只导航）　蓝色 = 叶子（存数据，用链表串起）　高度 " + levels.length, "xs mute", "start");
+      svg.setAttribute("viewBox", "0 0 790 " + (H + 14));
+      out.innerHTML = msg || "输入一个键点“插入”，或者用下面的按钮批量插入。";
+    }
+    reset(); [20, 40, 10, 30, 50, 25, 35].forEach(insert); hl = {}; msg = "这棵树已经插入了 7 个键。试试插入 27：它所在的叶子会满，引起分裂。";
+    draw();
+  })();
+
+  /* 3.6 哈希索引 */
+  (function () {
+    const host = V.$("#viz-hash");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 250);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const CAP = 3;
+    let B = 4, keys = [], hlB = -1, hlK = null;
+    const r = rng(11);
+    const buckets = () => { const b = V.range(B).map(() => []); keys.forEach(k => b[k % B].push(k)); return b; };
+    let inp = V.input(row, "键", "42", () => { }, { style: "width:64px;font-family:var(--mono)" });
+    V.button(row, "插入", () => { const k = parseInt(inp.value, 10); if (isNaN(k)) return; if (keys.includes(k)) { out.innerHTML = k + " 已存在。"; return; } keys.push(k); hlB = k % B; hlK = k; const n = buckets()[hlB].length; out.innerHTML = `h(${k}) = ${k} mod ${B} = <b>${hlB}</b>，放入桶 ${hlB}` + (n > CAP ? `。桶页已满，写入溢出页——以后查这个桶要多读一页。` : "。"); draw(); }, "primary");
+    V.button(row, "查找", () => { const k = parseInt(inp.value, 10); if (isNaN(k)) return; hlB = k % B; hlK = k; const b = buckets()[hlB], pages = Math.max(1, Math.ceil(b.length / CAP)); out.innerHTML = `h(${k}) = ${k} mod ${B} = <b>${hlB}</b>，只需读桶 ${hlB}：${pages} 个页` + (pages > 1 ? "（含溢出页）" : "") + "，" + (b.includes(k) ? "<b>找到</b>。" : "没有这个键。") + "与表的大小无关。"; draw(); });
+    V.button(row, "随机插入 5 个", () => { for (let i = 0; i < 5; i++) { let k; do { k = 1 + Math.floor(r() * 99); } while (keys.includes(k)); keys.push(k); } hlB = -1; hlK = null; out.innerHTML = "随机插入了 5 个键。键在桶之间的分布取决于哈希函数，这里用的取模很简单，真实系统会用质量更好的哈希函数。"; draw(); });
+    V.button(row, "查询 20 ≤ k ≤ 30", () => { hlB = -2; hlK = null; out.innerHTML = "范围查询：相邻的键被哈希到不同的桶，无法知道 20–30 之间的键在哪里，只能<b>读遍所有桶</b>逐个检查。这就是哈希索引不支持范围查询的原因。"; draw(); });
+    V.seg(row, [["4", "4 个桶"], ["8", "8 个桶"]], "4", v => { B = +v; hlB = -1; hlK = null; out.innerHTML = B === 8 ? "扩容到 8 个桶：所有键按 k mod 8 重新分配，链条变短了。代价是一次性搬动全部数据；可扩展哈希和线性哈希能每次只分裂一个桶。" : "回到 4 个桶。"; draw(); });
+    function draw() {
+      V.clear(svg);
+      const bs = buckets(), bw = Math.min(180, 760 / B - 8);
+      svg.setAttribute("viewBox", "0 0 790 " + (48 + Math.max(...bs.map(b => Math.max(1, Math.ceil(b.length / CAP))), 2) * 66));
+      bs.forEach((b, i) => {
+        const x = 15 + i * (bw + 8);
+        V.box(svg, x, 10, bw, 26, { label: "桶 " + i, cls: hlB === i || hlB === -2 ? "hl" : "violet", labelCls: "sm b" });
+        const pages = Math.max(1, Math.ceil(b.length / CAP));
+        for (let p = 0; p < pages; p++) {
+          const y = 48 + p * 66;
+          if (p) V.arrow(svg, x + bw / 2, y - 12, x + bw / 2, y - 2, { cls: "thin", dash: true });
+          V.rect(svg, x, y, bw, 54, p ? "ghost" : "fill", 4);
+          if (p) V.text(svg, x + bw - 6, y + 10, "溢出", "xs mute", "end");
+          b.slice(p * CAP, p * CAP + CAP).forEach((k, j) => { const cx = x + 8 + j * ((bw - 16) / CAP); const ww = (bw - 16) / CAP - 4; V.rect(svg, cx, y + 16, ww, 26, k === hlK ? "ok" : hlB === -2 && k >= 20 && k <= 30 ? "ok" : "info", 3); V.text(svg, cx + ww / 2, y + 29, k, "xs mono b"); });
+        }
+      });
+    }
+    keys = [12, 7, 33, 20, 25, 18, 41, 9, 16]; draw(); out.innerHTML = "已有 9 个键。桶 1 放了 4 个键，已经挂上了溢出页。";
+  })();
+
+  /* 3.7 聚簇与二级索引 */
+  (function () {
+    const host = V.$("#viz-clu");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 250);
+    const SEC = { root: ["Kai", "Mei"], leaves: [[["Ann", 12], ["Bo", 3]], [["Kai", 15], ["Lin", 9]], [["Mei", 7], ["Yu", 5]]] };
+    const CLU = { root: [7, 12], leaves: [[[3, "Bo", "CS"], [5, "Yu", "Math"]], [[7, "Mei", "Math"], [9, "Lin", "CS"]], [[12, "Ann", "CS"], [15, "Kai", "EE"]]] };
+    const cluLeaf = id => id < 7 ? 0 : id < 12 ? 1 : 2;
+    const Q = {
+      pk: { sql: "SELECT * FROM users WHERE id = 9;", seq: [["c", "root"], ["c", 1, 9]], end: "按主键查找：只走聚簇索引，根 → 叶子，叶子里就是整行。<b>2 个页</b>。" },
+      sec: { sql: "SELECT * FROM users WHERE name = 'Mei';", seq: [["s", "root"], ["s", 2, "Mei"], ["c", "root"], ["c", 1, 7]], end: "二级索引查到 Mei 的主键 7，再到聚簇索引里查 id = 7 拿到整行（回表）。<b>4 个页</b>。" },
+      cov: { sql: "SELECT id FROM users WHERE name = 'Mei';", seq: [["s", "root"], ["s", 2, "Mei"]], end: "只需要 id，而二级索引的叶子里本来就有主键：<b>覆盖索引</b>，不必回表。<b>2 个页</b>。" },
+      rng: { sql: "SELECT * FROM users WHERE name BETWEEN 'Bo' AND 'Lin';", seq: [["s", "root"], ["s", 0, "Bo"], ["s", 1, "Kai", "Lin"], ["c", "root"], ["c", 0, 3], ["c", "root"], ["c", 2, 15], ["c", "root"], ["c", 1, 9]], end: "二级索引顺序扫描出 3 个主键 3、15、9，它们在聚簇索引中的位置毫无规律，每个都要单独回表一次。<b>9 次页访问</b>，其中回表是随机的。命中的行越多，这个代价越可怕。" }
+    };
+    let q = "sec";
+    function steps() {
+      const s = Q[q].seq;
+      return s.map((x, i) => ({ k: i, text: (x[0] === "s" ? "二级索引" : "聚簇索引") + (x[1] === "root" ? "：读根节点，决定往哪个叶子走。" : "：读叶子 " + (x[1] + 1) + "，" + (x[0] === "s" ? "找到 " + x.slice(2).map(n => n + " → 主键 " + SEC.leaves.flat().find(e => e[0] === n)[1]).join("，") : "找到 id = " + x[2] + " 的整行") + "。") + (i === s.length - 1 ? " " + Q[q].end : "") }));
+    }
+    const cv = V.h("div", { style: "margin:4px 0 6px" }); host.insertBefore(cv, svg);
+    const st = V.stepper(host, { steps: steps(), auto: 1300, render(S, i) {
+      V.clear(svg);
+      const done = Q[q].seq.slice(0, i + 1), cur = Q[q].seq[i];
+      const isCur = (t, l) => cur[0] === t && cur[1] === l, was = (t, l) => done.some(x => x[0] === t && x[1] === l);
+      const tree = (t, X, title, rootKeys, leaves, fmt) => {
+        V.text(svg, X + 175, 14, title, "sm b");
+        V.box(svg, X + 115, 26, 120, 30, { label: rootKeys.join(" | "), cls: isCur(t, "root") ? "hl" : was(t, "root") ? "yellow" : "violet", labelCls: "sm b mono" });
+        leaves.forEach((L, j) => {
+          const lx = X + j * 122;
+          V.line(svg, X + 175, 56, lx + 56, 100, "thin");
+          V.rect(svg, lx, 100, 112, 76, isCur(t, j) ? "hl" : was(t, j) ? "yellow" : "info", 5);
+          L.forEach((e, k) => { const hit = isCur(t, j) && cur.slice(2).includes(e[0]); if (hit) V.rect(svg, lx + 4, 106 + k * 34, 104, 30, "ok", 4); V.text(svg, lx + 56, 121 + k * 34, fmt(e), "xs mono b"); });
+          if (j < 2) V.arrow(svg, lx + 113, 138, lx + 121, 138, { cls: "thin" });
+        });
+      };
+      tree("s", 18, "二级索引（name → 主键）", SEC.root, SEC.leaves, e => e[0] + " → " + e[1]);
+      tree("c", 420, "聚簇索引（主键 → 整行）", CLU.root, CLU.leaves, e => e.join(" "));
+      if (cur[0] === "c" && done.some(x => x[0] === "s")) V.arrow(svg, 385, 200, 425, 200, { cls: "hl", label: "回表", ly: 18 });
+      V.text(svg, 20, 238, "已读页数：" + (i + 1), "sm b", "start");
+    } });
+    function setQ(v) { q = v; V.clear(cv); V.codeView(cv, Q[q].sql, "sql"); st.setSteps(steps(), 0); }
+    V.seg(row, [["pk", "按主键"], ["sec", "按 name"], ["cov", "覆盖索引"], ["rng", "name 范围"]], q, setQ);
+    setQ(q);
+  })();
+
+  /* 3.8 LSM 树 */
+  (function () {
+    const host = V.$("#viz-lsm");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 300);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const MEM = 4, L0MAX = 3, FILE = 4;
+    let mem, L0, L1, ver, userW, diskW, hl;
+    const r = rng(21);
+    const reset = () => { mem = new Map(); L0 = []; L1 = []; ver = 0; userW = 0; diskW = 0; hl = null; };
+    const sorted = m => [...m.entries()].sort((a, b) => a[0] - b[0]);
+    function flush() {
+      if (!mem.size) return "";
+      L0.unshift(sorted(mem)); diskW += mem.size; mem = new Map();
+      let s = "memtable 已满，整体按键排序后<b>顺序写</b>成一个新的 L0 文件。";
+      if (L0.length >= L0MAX) s += " " + compact();
+      return s;
+    }
+    function compact() {
+      const all = new Map();
+      L1.flat().forEach(([k, v]) => all.set(k, v));
+      L0.slice().reverse().forEach(f => f.forEach(([k, v]) => all.set(k, v)));
+      const live = [...all.entries()].filter(([, v]) => v !== "删除").sort((a, b) => a[0] - b[0]);
+      const before = L0.reduce((a, f) => a + f.length, 0) + L1.reduce((a, f) => a + f.length, 0);
+      L1 = []; for (let i = 0; i < live.length; i += FILE) L1.push(live.slice(i, i + FILE));
+      diskW += live.length; L0 = [];
+      return `L0 积累了 ${L0MAX} 个文件，触发<b>合并</b>：把 L0 和 L1 的所有条目归并排序，同一个键只保留最新的版本，丢掉删除标记，写出新的 L1（${before} 条 → ${live.length} 条）。`;
+    }
+    function put(k, v) { mem.set(k, v); userW++; return mem.size >= MEM ? flush() : ""; }
+    let inp = V.input(row, "键", "7", () => { }, { style: "width:56px;font-family:var(--mono)" });
+    V.button(row, "写入 3 个随机键", () => { const ks = []; let m = ""; for (let i = 0; i < 3; i++) { const k = 1 + Math.floor(r() * 16); ks.push(k); m = put(k, "v" + (++ver)) || m; } hl = null; out.innerHTML = "写入 " + ks.join(", ") + "：只写进内存中的 memtable，不碰磁盘上的任何文件。" + (m ? " " + m : ""); draw(); }, "primary");
+    V.button(row, "删除", () => { const k = parseInt(inp.value, 10); if (isNaN(k)) return; const m = put(k, "删除"); hl = null; out.innerHTML = `删除 ${k}：LSM 树不能修改已写出的文件，所以删除也是一次写入——写一个<b>删除标记</b>（墓碑），读取时遇到它就当作不存在，合并时再真正丢掉。` + (m ? " " + m : ""); draw(); });
+    V.button(row, "读取", () => {
+      const k = parseInt(inp.value, 10); if (isNaN(k)) return;
+      const visit = [["mem"]]; let found = null, where = "";
+      if (mem.has(k)) { found = mem.get(k); where = "memtable"; }
+      if (found == null) for (let i = 0; i < L0.length; i++) { visit.push(["L0", i]); const e = L0[i].find(x => x[0] === k); if (e) { found = e[1]; where = `L0 第 ${i + 1} 个文件`; break; } }
+      if (found == null) { const fi = L1.findIndex(f => k >= f[0][0] && k <= f[f.length - 1][0]); if (fi >= 0) { visit.push(["L1", fi]); const e = L1[fi].find(x => x[0] === k); if (e) { found = e[1]; where = `L1 第 ${fi + 1} 个文件`; } } }
+      hl = { visit, k };
+      out.innerHTML = `读取 ${k}：从新到旧查找，依次查了 ${visit.length} 处。` + (found == null ? "都没有找到：键不存在。" : found === "删除" ? `在 ${where} 遇到删除标记：键已被删除（更旧的版本被它遮蔽）。` : `在 ${where} 找到 ${k} = <b>${found}</b>，更旧的层里即使还有这个键的旧值也不用再看。`) + " L1 的文件之间键范围不重叠，所以 L1 最多只需查一个文件。";
+      draw();
+    });
+    const init = () => { reset(); while (!L1.length) put(1 + Math.floor(r() * 16), "v" + (++ver)); for (let i = 0; i < 2; i++) put(1 + Math.floor(r() * 16), "v" + (++ver)); hl = null; };
+    V.button(row, "⟲ 重置", () => { init(); out.innerHTML = "已回到初始状态。"; draw(); });
+    function draw() {
+      V.clear(svg);
+      const vis = (t, i) => hl && hl.visit.some(x => x[0] === t && (i == null || x[1] === i));
+      const fileBox = (x, y, w, entries, cls, title) => {
+        V.rect(svg, x, y, w, 30 + Math.max(1, entries.length) * 18, cls, 6);
+        V.text(svg, x + w / 2, y + 13, title, "xs b");
+        entries.forEach(([k, v], j) => V.text(svg, x + w / 2, y + 32 + j * 18, k + ": " + v, "xs mono" + (hl && hl.k === k ? " b hl" : "") + (v === "删除" ? " mute" : "")));
+      };
+      V.text(svg, 14, 20, "内存", "sm b", "start"); V.text(svg, 14, 136, "磁盘", "sm b", "start");
+      V.line(svg, 10, 112, 780, 112, "dash");
+      fileBox(70, 8, 150, sorted(mem), vis("mem") ? "hl" : "violet", `memtable（${mem.size}/${MEM}）`);
+      V.text(svg, 70, 136, "L0（新 → 旧，键范围可能重叠）", "xs b mute", "start");
+      L0.forEach((f, i) => fileBox(70 + i * 160, 144, 150, f, vis("L0", i) ? "hl" : "info", "L0 文件 " + (i + 1)));
+      if (!L0.length) V.text(svg, 80, 170, "（空）", "xs mute", "start");
+      V.text(svg, 580, 136, "统计", "xs b mute", "start");
+      V.text(svg, 580, 156, "用户写入 " + userW + " 条", "xs", "start");
+      V.text(svg, 580, 174, "磁盘写入 " + diskW + " 条", "xs", "start");
+      V.text(svg, 580, 192, "写放大 " + (userW ? (diskW / userW).toFixed(2) : "—"), "xs b", "start");
+      const y1 = 144 + 30 + 4 * 18 + 22;
+      V.text(svg, 14, y1 + 4, "L1（有序，文件之间键范围不重叠）", "xs b mute", "start");
+      L1.forEach((f, i) => fileBox(14 + i * 128, y1 + 12, 120, f, vis("L1", i) ? "hl" : "fill", `L1 [${f[0][0]}–${f[f.length - 1][0]}]`));
+      if (!L1.length) V.text(svg, 24, y1 + 34, "（空）", "xs mute", "start");
+      const H = y1 + 12 + 30 + 4 * 18 + 10;
+      svg.setAttribute("viewBox", "0 0 790 " + H);
+    }
+    init(); out.innerHTML = `已经写入了 ${userW} 条数据：memtable 刷盘 3 次后触发了一次合并，重复的键只保留了最新版本，所以 L1 中只有 ${L1.flat().length} 条。继续写入，观察 memtable 刷到 L0、L0 合并进 L1；再输入一个键读取。`; draw();
+  })();
+});
+</script>
+</body>
+</html>

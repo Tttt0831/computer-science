@@ -1,0 +1,531 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 3 章 组织数据：容器 · 程序设计 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="01" data-chapter="3">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">程序设计：Python 与 C++ · 第 3 章</p>
+  <h1>组织数据：容器</h1>
+  <p class="lead">真实程序处理的不是一个数，而是一批数据。<b>容器</b>就是装数据的结构：按位置排的序列、按名字查的映射、只关心“有没有”的集合。选对容器，代码更短，速度可能快上千倍。</p>
+  <p class="question"><b>核心问题</b>同一批数据放进不同的容器，为什么写法和速度都不一样？</p>
+  <div class="chips"><span class="chip">约 70 分钟</span><span class="chip">7 节</span><span class="chip">交互：动态数组扩容 · 切片 · 集合运算 · 生成器</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>序列：list 与 vector</h2>
+<div class="key">Python 的 <code>list</code> 和 C++ 的 <code>std::vector</code> 都是<b>动态数组</b>：元素在内存中连续存放，按下标访问只需一步；在末尾追加平均很快；在开头或中间插入要挪动后面所有元素，很慢。</div>
+<div class="code-pair">
+<pre data-lang="py">
+nums = [3, 1, 4]
+nums.append(1)       # 末尾追加 → [3, 1, 4, 1]
+nums[0] = 9          # 按下标修改
+print(nums[-1])      # 负下标：倒数第一个 → 1
+print(len(nums))     # 4
+nums.insert(0, 7)    # 开头插入，后面全部后移
+x = nums.pop()       # 弹出末尾
+</pre>
+<pre data-lang="cpp">
+std::vector&lt;int&gt; nums = {3, 1, 4};
+nums.push_back(1);
+nums[0] = 9;              // 不检查越界！
+std::cout &lt;&lt; nums.back(); // 最后一个
+std::cout &lt;&lt; nums.size();
+nums.insert(nums.begin(), 7);
+nums.pop_back();          // 只删除，不返回
+int y = nums.at(10);      // at() 越界会抛异常
+</pre>
+</div>
+<p>“连续存放”带来了按下标访问的高效：第 i 个元素的地址 = 起始地址 + i × 元素大小，一次乘法加法就能算出来，与列表多长无关。这叫<b>随机访问</b>，时间是 O(1)（「数据结构与算法」第 1 章会正式定义这个记号，这里可理解为“与规模无关的常数时间”）。</p>
+<p>但数组的大小在分配时就确定了，元素一直追加怎么办？动态数组的办法是：预先多申请一些空间（<b>容量</b> capacity 大于当前长度 size）；装满时，申请一块<b>两倍大</b>的新空间，把旧元素全部搬过去。</p>
+
+<div class="viz" id="viz-grow">
+  <p class="viz-title">动态数组的扩容</p>
+  <p class="viz-hint">逐个 append。灰色格子是已分配但还没用的容量；容量满时，会整体搬到一块两倍大的新内存。</p>
+</div>
+
+<p>搬家很贵，但越来越少发生：追加 n 个元素，总共的复制次数是 1 + 2 + 4 + … + n/2 &lt; n。平摊到每次 append 上，只多花了常数时间——这叫<b>均摊 O(1)</b>。代价是最坏情况下有近一半的容量闲置。</p>
+<div class="warn" data-label="易错 · C++ 迭代器失效">vector 扩容后元素搬到了新地址，之前取得的指针、引用和迭代器全部指向已释放的旧内存。边遍历边 push_back 是 C++ 中的经典 bug。若能预知大小，先 <code>v.reserve(n)</code> 一次分配到位。</div>
+<details class="quiz"><summary>为什么 <code>list.pop(0)</code> 比 <code>list.pop()</code> 慢得多？要频繁从开头取元素该用什么？</summary><div class="body"><p><code>pop(0)</code> 删掉第一个元素后，后面 n−1 个元素都要往前挪一格，是 O(n)；<code>pop()</code> 删末尾，什么都不用挪，是 O(1)。两端都要快速进出时，用 <code>collections.deque</code>（双端队列，C++ 为 <code>std::deque</code>），它的两端操作都是 O(1)。</p></div></details>
+</section>
+
+<section class="sec">
+<h2>不可变序列：tuple 与 str</h2>
+<div class="key"><code>tuple</code> 和 <code>str</code> 创建后不能修改。不可变带来两个好处：可以放心共享（没人能改它），可以作为字典的键和集合的元素（哈希值不会变）。所有序列都支持统一的<b>切片</b>语法 <code>s[start:stop:step]</code>。</div>
+<pre data-lang="py">
+point = (3, 4)          # 元组：一组固定的、意义不同的值
+x, y = point            # 解包
+name = "Ada"
+name[0] = "a"           # TypeError：str 不可修改
+name = "a" + name[1:]   # 只能生成新字符串
+</pre>
+<p>元组常用来表示“一条记录”：一个点的坐标、一个学生的（姓名，分数）、函数返回的多个值 <code>return min_v, max_v</code>。列表则用来装“一批同类的东西”。</p>
+<h3>切片</h3>
+<p>切片取出序列的一部分，规则是<b>左闭右开</b>：<code>s[a:b]</code> 包含下标 a，不含下标 b，长度正好是 b − a。省略 a 表示从头，省略 b 表示到尾，step 为负则倒着取。在下面输入不同的切片试试：</p>
+<div class="viz" id="viz-slice">
+  <p class="viz-title">切片演练场</p>
+  <p class="viz-hint">修改 start、stop、step（可以留空或写负数）。上方是正下标，下方是负下标。</p>
+</div>
+<p>左闭右开看起来别扭，其实处处方便：<code>s[:k]</code> 和 <code>s[k:]</code> 恰好把序列分成不重叠的两段；<code>range(a, b)</code> 也是同一约定；C++ 的迭代器区间 <code>[begin, end)</code> 同样如此。切片总是<b>复制</b>出一个新序列（对列表来说是浅拷贝，第 4 章细讲）。</p>
+<h3>字符串常用操作</h3>
+<table>
+  <thead><tr><th>操作</th><th>Python</th><th>C++ (std::string)</th></tr></thead>
+  <tbody>
+    <tr><td>拼接</td><td><code>a + b</code>；大量拼接用 <code>"".join(parts)</code></td><td><code>a + b</code>、<code>a += b</code></td></tr>
+    <tr><td>查找</td><td><code>s.find("ab")</code>、<code>"ab" in s</code></td><td><code>s.find("ab")</code>，找不到返回 <code>npos</code></td></tr>
+    <tr><td>切分/合并</td><td><code>s.split(",")</code>、<code>",".join(xs)</code></td><td>无内置 split，用 stringstream</td></tr>
+    <tr><td>格式化</td><td><code>f"{x:.2f}"</code></td><td><code>std::format("{:.2f}", x)</code>（C++20）</td></tr>
+  </tbody>
+</table>
+<div class="warn">在循环里用 <code>s += piece</code> 拼接大量字符串，在 Python 中每次都要创建新字符串并复制已有内容，总代价可达 O(n²)。先把片段放进列表，最后 <code>"".join(parts)</code> 一次拼好。</div>
+</section>
+
+<section class="sec">
+<h2>映射：dict 与 map</h2>
+<div class="key"><b>映射</b>按“键”找“值”。Python 的 <code>dict</code> 和 C++ 的 <code>unordered_map</code> 是<b>哈希表</b>，平均 O(1) 查找；C++ 的 <code>std::map</code> 是<b>平衡二叉搜索树</b>，O(log n) 查找，但键始终有序。</div>
+<div class="code-pair">
+<pre data-lang="py">
+ages = {"Ann": 20, "Bob": 22}
+ages["Cid"] = 19              # 新增
+print(ages["Ann"])            # 20
+print(ages.get("Dan", -1))    # 不存在时返回默认值
+for name, age in ages.items():
+    print(name, age)
+# 统计词频
+count = {}
+for w in words:
+    count[w] = count.get(w, 0) + 1
+</pre>
+<pre data-lang="cpp">
+std::unordered_map&lt;std::string, int&gt; ages
+    = {{"Ann", 20}, {"Bob", 22}};
+ages["Cid"] = 19;
+std::cout &lt;&lt; ages["Ann"];
+if (auto it = ages.find("Dan"); it != ages.end())
+    std::cout &lt;&lt; it-&gt;second;
+for (const auto&amp; [name, age] : ages)
+    std::cout &lt;&lt; name &lt;&lt; age;
+std::unordered_map&lt;std::string, int&gt; count;
+for (const auto&amp; w : words) count[w]++;
+</pre>
+</div>
+<p>哈希表的原理（「数据结构与算法」第 2 章详述）：用<b>哈希函数</b>把键算成一个整数，再对数组长度取余得到“桶”的位置，直接去那个桶里找。所以查找时间与字典大小无关。</p>
+<div class="viz" id="viz-hash">
+  <p class="viz-title">dict 查找的直觉</p>
+  <p class="viz-hint">输入一个名字，看它被哈希到哪个桶。（这里用一个简化的哈希函数演示；Python 真实的哈希函数更复杂，且对字符串每次运行会随机化。）</p>
+</div>
+<p>由此得到两条规则：</p>
+<ul>
+  <li><b>键必须可哈希</b>：哈希值在键的生命期内不能变，所以 list、dict 这类可变对象不能当键；tuple、str、int 可以。</li>
+  <li><b>访问不存在的键</b>：Python <code>d[k]</code> 抛 <code>KeyError</code>；C++ <code>m[k]</code> 会<b>悄悄插入</b>一个默认值（0 或空串）。只想查询时，C++ 用 <code>find</code> 或 <code>contains</code>（C++20）。</li>
+</ul>
+<p>Python 3.7 起 dict 保持<b>插入顺序</b>；C++ <code>unordered_map</code> 的遍历顺序则没有任何保证，需要按键有序时改用 <code>std::map</code>。</p>
+</section>
+
+<section class="sec">
+<h2>集合：只关心“有没有”</h2>
+<div class="key"><code>set</code> 是只有键没有值的哈希表：自动<b>去重</b>，成员判断 <code>x in s</code> 平均 O(1)，并支持数学上的并、交、差运算。对一个列表做 <code>x in lst</code> 则要逐个比较，是 O(n)。</div>
+<div class="viz" id="viz-set">
+  <p class="viz-title">集合运算</p>
+  <p class="viz-hint">A = 选了 Python 课的学生，B = 选了 C++ 课的学生。点击运算，结果区域会高亮。</p>
+</div>
+<pre data-lang="py">
+seen = set()
+for x in data:
+    if x in seen:        # O(1)；若 seen 是 list 则是 O(n)，整体从 O(n) 变成 O(n²)
+        print("重复:", x)
+    seen.add(x)
+unique = list(dict.fromkeys(data))   # 去重并保持原顺序
+</pre>
+<p>C++ 对应 <code>std::unordered_set</code>（哈希）与 <code>std::set</code>（有序树）。一个常见的性能问题就是在大循环里对 list 做 in 判断：10 万个元素的列表，查 10 万次就是 100 亿次比较；换成 set 只需 10 万次哈希。</p>
+</section>
+
+<section class="sec">
+<h2>迭代：for 循环背后的协议</h2>
+<div class="key">for 循环不关心容器是什么，只要求它能给出一个<b>迭代器</b>——一个可以反复调用 <code>next()</code> 取下一个元素、取完时发出信号的对象。<b>生成器</b>是最方便的迭代器：用 <code>yield</code> 按需产出值，不必把所有结果先存起来。</div>
+<p><code>for x in obj:</code> 实际上等价于：</p>
+<pre data-lang="py">
+it = iter(obj)              # 向容器要一个迭代器
+while True:
+    try:
+        x = next(it)        # 取下一个
+    except StopIteration:   # 取完了
+        break
+    ...                     # 循环体
+</pre>
+<p>list、dict、str、文件、range 都实现了这个协议，所以都能用 for 遍历。C++ 的对应物是 <code>begin()</code>/<code>end()</code> 一对迭代器，range-for <code>for (auto x : v)</code> 会被展开成用它们的循环。</p>
+<h3>生成器：惰性求值</h3>
+<pre data-lang="py">
+def read_scores(lines):
+    for line in lines:
+        line = line.strip()
+        if line:                 # 跳过空行
+            yield int(line)      # 产出一个值，然后在这里“暂停”
+
+def passed(scores):
+    for s in scores:
+        if s >= 60:
+            yield s
+
+total = sum(passed(read_scores(open("scores.txt"))))
+</pre>
+<p>函数体里有 <code>yield</code> 的函数，调用时并不执行，而是返回一个生成器对象；每次对它调用 next，函数就从上次暂停的地方运行到下一个 yield。三个阶段串起来时，数据是被最后的 <code>sum</code> 一个一个“拉”过来的：</p>
+<div class="viz" id="viz-gen">
+  <p class="viz-title">生成器流水线：按需拉取</p>
+  <p class="viz-hint">sum 每要一个数，请求就沿流水线向左传；只有被请求时才读下一行。任何时刻内存里只有一个元素在流动。</p>
+</div>
+<p>这意味着即使文件有 100 GB，内存占用也几乎不变。PyTorch 的 DataLoader、逐行读大文件、无穷序列，都依赖这种惰性。代价是生成器只能遍历<b>一次</b>，用完即空。</p>
+</section>
+
+<section class="sec">
+<h2>常用写法：推导式、enumerate、zip、sorted</h2>
+<div class="key">Python 为常见的循环模式提供了简洁写法。它们不是语法糖的炫技，而是让意图一眼可见：<b>推导式</b>表示“由旧序列生成新序列”，<b>enumerate</b> 同时拿下标和值，<b>zip</b> 并行遍历，<b>sorted(key=)</b> 按指定依据排序。</div>
+<table>
+  <thead><tr><th>想做的事</th><th>啰嗦写法</th><th>惯用写法</th></tr></thead>
+  <tbody>
+    <tr><td>生成新列表</td><td><code>r = []</code><br><code>for x in xs: r.append(x*x)</code></td><td><code>[x*x for x in xs]</code></td></tr>
+    <tr><td>过滤</td><td>循环里加 if</td><td><code>[x for x in xs if x &gt; 0]</code></td></tr>
+    <tr><td>生成字典 / 集合</td><td>循环 + 赋值</td><td><code>{w: len(w) for w in words}</code>、<code>{x % 7 for x in xs}</code></td></tr>
+    <tr><td>要下标</td><td><code>for i in range(len(xs)): xs[i]</code></td><td><code>for i, x in enumerate(xs)</code></td></tr>
+    <tr><td>并行遍历两个序列</td><td><code>for i in range(n): a[i], b[i]</code></td><td><code>for x, y in zip(a, b)</code></td></tr>
+    <tr><td>按某字段排序</td><td>自己写比较</td><td><code>sorted(people, key=lambda p: p.age)</code></td></tr>
+    <tr><td>是否全部 / 存在满足</td><td>循环 + 标志变量</td><td><code>all(x &gt; 0 for x in xs)</code>、<code>any(...)</code></td></tr>
+    <tr><td>计数</td><td>dict + get</td><td><code>collections.Counter(words).most_common(3)</code></td></tr>
+  </tbody>
+</table>
+<p>注意 <code>[x*x for x in xs]</code> 立即生成整个列表；把方括号换成圆括号 <code>(x*x for x in xs)</code> 就是<b>生成器表达式</b>，按需产出。所以 <code>sum(x*x for x in xs)</code> 不会创建中间列表。</p>
+<p>C++ 的对应工具在 <code>&lt;algorithm&gt;</code> 和 C++20 的 <code>&lt;ranges&gt;</code> 里：<code>std::transform</code>、<code>std::copy_if</code>、<code>std::sort</code>、<code>std::all_of</code> 等，用迭代器区间描述操作范围。</p>
+</section>
+
+<section class="sec">
+<h2>怎样选容器</h2>
+<div class="key">选容器时问两个问题：<b>怎样找元素</b>（按位置？按键？只问在不在？）和<b>哪种操作最频繁</b>（末尾增删？两端增删？需要有序？）。答案直接决定容器。</div>
+<div class="viz" id="viz-choose">
+  <p class="viz-title">选择容器的决策树</p>
+  <p class="viz-hint">从左往右回答问题。</p>
+</div>
+<table>
+  <thead><tr><th>容器</th><th>按下标</th><th>查找 x</th><th>末尾增删</th><th>开头/中间插入</th><th>有序</th></tr></thead>
+  <tbody>
+    <tr><td><code>list</code> / <code>vector</code></td><td>O(1)</td><td>O(n)</td><td>均摊 O(1)</td><td>O(n)</td><td>按插入位置</td></tr>
+    <tr><td><code>deque</code></td><td>O(1)</td><td>O(n)</td><td>O(1)</td><td>开头 O(1)，中间 O(n)</td><td>按插入位置</td></tr>
+    <tr><td><code>dict</code> / <code>unordered_map</code></td><td>—</td><td>按键平均 O(1)</td><td colspan="2">插入、删除平均 O(1)</td><td>Python 保持插入序；C++ 无序</td></tr>
+    <tr><td><code>set</code> / <code>unordered_set</code></td><td>—</td><td>平均 O(1)</td><td colspan="2">平均 O(1)</td><td>无序</td></tr>
+    <tr><td><code>std::map</code> / <code>std::set</code></td><td>—</td><td>O(log n)</td><td colspan="2">O(log n)</td><td>按键有序</td></tr>
+  </tbody>
+</table>
+<p class="small muted">Python 标准库没有有序映射；需要时用 <code>sortedcontainers</code> 第三方包，或在需要时 <code>sorted(d)</code>。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>动态数组</b>list / vector：连续存储，下标 O(1)，末尾追加均摊 O(1)，中间插入 O(n)。扩容时容量翻倍。</div>
+  <div><b>不可变序列</b>tuple / str 可共享、可哈希。切片左闭右开，总是生成新序列。</div>
+  <div><b>映射</b>dict / unordered_map 是哈希表，O(1) 查找；std::map 是有序树，O(log n)。键必须可哈希。</div>
+  <div><b>集合</b>去重 + O(1) 成员判断 + 并交差。大循环里的 in 判断要用 set 不用 list。</div>
+  <div><b>迭代协议</b>iter / next / StopIteration；C++ 为 begin / end。生成器用 yield 按需产出，只能遍历一次。</div>
+  <div><b>惯用写法</b>推导式、enumerate、zip、sorted(key=)、any/all、Counter，让意图一眼可见。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>设 <code>s = "computer"</code>，写出：<code>s[2:5]</code>、<code>s[-3:]</code>、<code>s[::2]</code>、<code>s[::-1]</code>、<code>s[5:2]</code>。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div><code>"mpu"</code>、<code>"ter"</code>、<code>"cmue"</code>、<code>"retupmoc"</code>、<code>""</code>（step 为正时 start ≥ stop 得到空串，不会报错）。</div></details></li>
+  <li><p>给定单词列表，输出出现次数最多的 3 个词及次数，分别用“dict 手动计数”和 <code>Counter</code> 实现。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="py">
+count = {}
+for w in words:
+    count[w] = count.get(w, 0) + 1
+top3 = sorted(count.items(), key=lambda kv: kv[1], reverse=True)[:3]
+
+from collections import Counter
+top3 = Counter(words).most_common(3)
+</pre></div></details></li>
+  <li><p>两个列表 a、b 各有 10 万个整数，要找出所有同时出现在两者中的数。写出 O(n²) 和 O(n) 两种做法，并实际计时比较。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="py">
+slow = [x for x in a if x in b]          # 每次 in 扫描整个 b：O(n·m)
+sb = set(b)
+fast = [x for x in a if x in sb]         # 每次 in 是 O(1)：O(n+m)
+both = set(a) & set(b)                   # 只要结果集合时最简洁
+</pre>10 万规模下，慢的版本可能需要几十秒到几分钟，快的不到 0.1 秒。</div></details></li>
+  <li><p>写一个生成器 <code>chunks(it, n)</code>：把任意可迭代对象按每 n 个一组切成列表依次产出，最后不足 n 个的也要产出。例如 <code>list(chunks(range(7), 3))</code> 得 <code>[[0,1,2],[3,4,5],[6]]</code>。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="py">
+def chunks(iterable, n):
+    batch = []
+    for x in iterable:
+        batch.append(x)
+        if len(batch) == n:
+            yield batch
+            batch = []
+    if batch:              # 别忘了最后不满的一批
+        yield batch
+</pre>这就是数据加载器“分批”的核心逻辑。最后一个 if 是最容易漏掉的边界。</div></details></li>
+  <li><p>为什么 <code>d = {[1, 2]: "x"}</code> 会报错，而 <code>d = {(1, 2): "x"}</code> 可以？如果 Python 允许列表作键，会出什么问题？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>键存放在由哈希值决定的桶里。若键是列表，存入后有人修改了这个列表，它的哈希值就变了；之后用同样内容去查，会去另一个桶找，永远找不到原来那条记录，而原记录也无法删除。所以字典要求键不可变（严格说是“可哈希且哈希值不变”）。元组本身不可变，只要它包含的元素也都可哈希，就能作键。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/sequences.py">sequences.py</a> <span class="muted">— 列表、元组、字符串与切片</span></li>
+  <li><a href="代码示例/mapping.py">mapping.py</a> <span class="muted">— dict 与 set</span></li>
+  <li><a href="代码示例/generators.py">generators.py</a> <span class="muted">— 迭代器与生成器</span></li>
+  <li><a href="代码示例/cpp_containers.cpp">cpp_containers.cpp</a> <span class="muted">— vector、map、unordered_map 与标准算法</span></li>
+  <li><b>教材</b> <span class="muted">— 《Think Python》第 8–12 章（字符串、列表、字典、元组）；《C++ 程序设计原理与实践》第 20–21 章（STL 容器与算法）。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 200,
+    nodes: [
+      { s: 1, x: 90, y: 45, t: "list / vector", w: 140 },
+      { s: 2, x: 90, y: 155, t: "tuple / str", w: 140 },
+      { s: 3, x: 300, y: 45, t: "dict / map", w: 140 },
+      { s: 4, x: 300, y: 155, t: "set", w: 140 },
+      { s: 5, x: 520, y: 100, t: "迭代与生成器", w: 150 },
+      { s: 6, x: 720, y: 45, t: "常用写法", w: 140 },
+      { s: 7, x: 720, y: 155, t: "怎样选容器", w: 140, cls: "accent" }
+    ],
+    edges: [{ a: 1, b: 2, label: "不可变", lx: 30, ly: 0 }, { a: 3, b: 4, label: "只要键", lx: 34, ly: 0 }, { a: 1, b: 5 }, { a: 3, b: 5 }, { a: 5, b: 6 }, { a: 1, b: 3, label: "按位置 vs 按键" }, { a: 6, b: 7 }]
+  });
+
+  /* 3.1 动态数组扩容 */
+  (function () {
+    const host = V.$("#viz-grow");
+    const svg = V.svg(host, 760, 210);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const steps = [];
+    let cap = 1, arr = [], copies = 0;
+    steps.push({ arr: [], cap: 1, old: null, text: "初始：容量 1，长度 0。", copies: 0 });
+    for (let v = 1; v <= 9; v++) {
+      if (arr.length === cap) {
+        steps.push({ arr: arr.slice(), cap, old: null, full: true, text: `要追加 <b>${v * 10}</b>，但容量 ${cap} 已满。`, copies });
+        const oldArr = arr.slice(), oldCap = cap;
+        cap *= 2; copies += arr.length;
+        steps.push({ arr: arr.slice(), cap, old: { arr: oldArr, cap: oldCap }, text: `申请一块容量 <b>${cap}</b> 的新内存，把 ${arr.length} 个旧元素<b>逐个复制</b>过去，释放旧内存。累计复制 ${copies} 次。`, copies });
+      }
+      arr.push(v * 10);
+      steps.push({ arr: arr.slice(), cap, old: null, hl: arr.length - 1, text: `append(${v * 10})：直接放进下一个空位。长度 ${arr.length}，容量 ${cap}。`, copies });
+    }
+    steps[steps.length - 1].text += ` 共追加 9 个元素，搬家时复制了 ${copies} 次——平均每次 append 不到 2 次复制。`;
+    V.stepper(host, { steps, auto: 900, render(s) {
+      V.clear(svg);
+      const cw = 44;
+      if (s.old) {
+        V.text(svg, 10, 30, "旧内存", "sm mute", "start");
+        V.drawArray(svg, V.range(s.old.cap).map(i => s.old.arr[i] ?? ""), { x: 80, y: 12, w: cw, h: 36, cls: i => i < s.old.arr.length ? "dim" : "dim", index: false });
+        V.arrow(svg, 80 + s.old.cap * cw / 2, 52, 80 + s.old.cap * cw / 2, 92, { cls: "hl", label: "复制", lx: 24, ly: 0 });
+      }
+      V.text(svg, 10, 118, "当前", "sm b", "start");
+      V.drawArray(svg, V.range(s.cap).map(i => s.arr[i] ?? ""), { x: 80, y: 100, w: cw, h: 40,
+        cls: i => i === s.hl ? "hl" : i < s.arr.length ? (s.old ? "ok" : "accent") : "ghost" });
+      V.text(svg, 80, 180, `长度 size = ${s.arr.length}　容量 capacity = ${s.cap}　累计复制 = ${s.copies}`, "sm mono", "start");
+      if (s.full) V.text(svg, 80 + s.cap * cw + 16, 120, "已满！", "bad", "start");
+    } });
+  })();
+
+  /* 3.2 切片演练场 */
+  (function () {
+    const host = V.$("#viz-slice");
+    const S = "PYTHON";
+    const row = V.controls(host);
+    host.insertBefore(row, host.querySelector(".viz-hint").nextSibling);
+    const vals = { a: "1", b: "4", c: "" };
+    const svg = V.svg(host, 560, 150);
+    host.insertBefore(svg, row.nextSibling);
+    const out = V.h("div", { class: "viz-out mono" });
+    host.appendChild(out);
+    const parse = v => v.trim() === "" ? null : parseInt(v, 10);
+    function slice() {
+      const n = S.length; let [a, b, c] = [parse(vals.a), parse(vals.b), parse(vals.c)];
+      if (c === 0) return { err: "ValueError: slice step cannot be zero" };
+      if ([vals.a, vals.b, vals.c].some(v => v.trim() !== "" && isNaN(parseInt(v, 10)))) return { err: "请输入整数或留空" };
+      c = c == null ? 1 : c;
+      const norm = (x, def, lo, hi) => x == null ? def : x < 0 ? Math.max(x + n, lo) : Math.min(x, hi);
+      if (c > 0) { a = norm(a, 0, 0, n); b = norm(b, n, 0, n); }
+      else { a = norm(a, n - 1, -1, n - 1); b = b == null ? -1 : norm(b, -1, -1, n - 1); }
+      const idx = [];
+      for (let i = a; c > 0 ? i < b : i > b; i += c) idx.push(i);
+      return { idx };
+    }
+    function draw() {
+      V.clear(svg);
+      const r = slice();
+      const set = new Set(r.idx || []);
+      const x0 = 100;
+      V.drawArray(svg, S.split(""), { x: x0, y: 40, w: 56, h: 46, cls: i => set.has(i) ? "hl" : "", index: false, textCls: "b" });
+      S.split("").forEach((_, i) => { V.text(svg, x0 + i * 56 + 28, 24, i, "sm mono acc"); V.text(svg, x0 + i * 56 + 28, 102, i - S.length, "sm mono mute"); });
+      V.text(svg, 40, 24, "正下标", "xs mute"); V.text(svg, 40, 102, "负下标", "xs mute");
+      if (r.idx) r.idx.forEach((i, k) => V.text(svg, x0 + i * 56 + 28, 128, "#" + (k + 1), "xs hl"));
+      const expr = `s[${vals.a}:${vals.b}${vals.c !== "" ? ":" + vals.c : ""}]`;
+      out.textContent = r.err ? `${expr} → ${r.err}` : `s = "${S}"\n${expr} → "${r.idx.map(i => S[i]).join("")}"   （取下标 ${r.idx.join(", ") || "无"}）`;
+    }
+    V.input(row, "start", vals.a, v => { vals.a = v; draw(); }, { size: 3 });
+    V.input(row, "stop", vals.b, v => { vals.b = v; draw(); }, { size: 3 });
+    V.input(row, "step", vals.c, v => { vals.c = v; draw(); }, { size: 3 });
+    const presets = [["1", "4", ""], ["", "3", ""], ["-3", "", ""], ["", "", "2"], ["", "", "-1"], ["4", "1", "-1"]];
+    presets.forEach(p => V.button(row, `[${p[0]}:${p[1]}${p[2] ? ":" + p[2] : ""}]`, () => { [vals.a, vals.b, vals.c] = p; row.querySelectorAll("input").forEach((inp, k) => inp.value = p[k]); draw(); }));
+    draw();
+  })();
+
+  /* 3.3 哈希直觉 */
+  (function () {
+    const host = V.$("#viz-hash");
+    const row = V.controls(host);
+    host.insertBefore(row, host.querySelector(".viz-hint").nextSibling);
+    const svg = V.svg(host, 760, 230);
+    host.insertBefore(svg, row.nextSibling);
+    const txt = V.stepText(host);
+    const N = 8;
+    const hash = s => [...s].reduce((h, ch) => (h * 31 + ch.codePointAt(0)) >>> 0, 7);
+    const stored = { Ann: 20, Bob: 22, Cid: 19, Eve: 25 };
+    let key = "Bob";
+    function draw() {
+      V.clear(svg);
+      const buckets = V.range(N).map(() => []);
+      Object.keys(stored).forEach(k => buckets[hash(k) % N].push(k));
+      const h = hash(key), b = h % N;
+      V.box(svg, 20, 90, 120, 46, { label: `"${key}"`, sub: "键", cls: "info", labelCls: "mono b" });
+      V.box(svg, 200, 90, 150, 46, { label: "hash(键)", sub: String(h), cls: "accent" });
+      V.box(svg, 390, 90, 90, 46, { label: "% " + N, sub: "= " + b, cls: "accent" });
+      V.arrow(svg, 142, 113, 198, 113); V.arrow(svg, 352, 113, 388, 113);
+      V.text(svg, 640, 6, "桶数组", "xs mute");
+      buckets.forEach((items, i) => {
+        const y = 14 + i * 26;
+        V.rect(svg, 540, y, 34, 22, i === b ? "hl" : "fill", 4);
+        V.text(svg, 557, y + 11, i, "xs mono");
+        items.forEach((k, j) => { V.rect(svg, 584 + j * 88, y, 82, 22, k === key ? "ok" : "", 4); V.text(svg, 625 + j * 88, y + 11, `${k}: ${stored[k]}`, "xs mono"); });
+      });
+      V.arrow(svg, 482, 113, 538, 25 + b * 26, { cls: "hl" });
+      const hitHere = buckets[b].includes(key);
+      txt.innerHTML = `hash("${key}") = ${h}，${h} % ${N} = <b>${b}</b>，直接去 ${b} 号桶找` + (hitHere ? `，在桶里比较键找到了 <b>${key}: ${stored[key]}</b>。` : (buckets[b].length ? `；桶里有 ${buckets[b].join("、")}，但都不是 "${key}"，所以 <b>不存在</b>（KeyError）。` : "；桶是空的，所以 <b>不存在</b>（KeyError）。")) + " 无论字典有多大，都只需要算一次哈希、看一个桶。";
+    }
+    V.input(row, "查找键", key, v => { key = v || " "; draw(); }, { size: 8 });
+    draw();
+  })();
+
+  /* 3.4 集合运算 */
+  (function () {
+    const host = V.$("#viz-set");
+    const row = V.controls(host);
+    host.insertBefore(row, host.querySelector(".viz-hint").nextSibling);
+    const svg = V.svg(host, 600, 250);
+    host.insertBefore(svg, row.nextSibling);
+    const out = V.h("div", { class: "viz-out mono" });
+    host.appendChild(out);
+    const A = ["Ann", "Bob", "Cid", "Dan"], B = ["Cid", "Dan", "Eve"];
+    const ops = {
+      "|": { name: "并集 A | B", f: x => A.includes(x) || B.includes(x), region: ["a", "ab", "b"] },
+      "&": { name: "交集 A & B", f: x => A.includes(x) && B.includes(x), region: ["ab"] },
+      "-": { name: "差集 A - B", f: x => A.includes(x) && !B.includes(x), region: ["a"] },
+      "^": { name: "对称差 A ^ B", f: x => A.includes(x) !== B.includes(x), region: ["a", "b"] }
+    };
+    function draw(op) {
+      V.clear(svg);
+      const o = ops[op];
+      const defs = V.s("defs", {}, svg);
+      const cpA = V.s("clipPath", { id: "cpA" + op }, defs); V.s("circle", { cx: 230, cy: 125, r: 105 }, cpA);
+      const cpB = V.s("clipPath", { id: "cpB" + op }, defs); V.s("circle", { cx: 370, cy: 125, r: 105 }, cpB);
+      // 背景
+      const fillA = o.region.includes("a"), fillB = o.region.includes("b"), fillAB = o.region.includes("ab");
+      V.s("circle", { cx: 230, cy: 125, r: 105, style: `fill:${fillA ? "var(--hl-soft)" : "var(--surface)"}` }, svg);
+      V.s("circle", { cx: 370, cy: 125, r: 105, style: `fill:${fillB ? "var(--hl-soft)" : "var(--surface)"}` }, svg);
+      V.s("circle", { cx: 370, cy: 125, r: 105, "clip-path": `url(#cpA${op})`, style: `fill:${fillAB ? "var(--hl-soft)" : "var(--surface)"}` }, svg);
+      V.s("circle", { cx: 230, cy: 125, r: 105, cls: "v-line", style: "stroke-width:2;stroke:var(--blue)" }, svg);
+      V.s("circle", { cx: 370, cy: 125, r: 105, cls: "v-line", style: "stroke-width:2;stroke:var(--violet)" }, svg);
+      V.text(svg, 170, 22, "A：Python 课", "sm b blue"); V.text(svg, 430, 22, "B：C++ 课", "sm b violet");
+      const pos = { Ann: [180, 95], Bob: [190, 160], Cid: [300, 95], Dan: [300, 160], Eve: [420, 125] };
+      Object.entries(pos).forEach(([n, [x, y]]) => V.text(svg, x, y, n, o.f(n) ? "b hl" : "mute"));
+      const res = [...new Set([...A, ...B])].filter(o.f);
+      out.textContent = `${o.name} = {${res.map(x => "'" + x + "'").join(", ")}}`;
+    }
+    V.seg(row, Object.keys(ops).map(k => [k, ops[k].name]), "&", draw);
+    draw("&");
+  })();
+
+  /* 3.5 生成器流水线 */
+  (function () {
+    const host = V.$("#viz-gen");
+    const svg = V.svg(host, 780, 200);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const lines = ["72", "", "45", "88"];
+    const steps = [];
+    let total = 0, lineNo = 0;
+    const st = (active, msg, flow, text) => steps.push({ active, msg, flow, total, lineNo, text });
+    st([], null, null, "流水线刚建好：<code>sum(passed(read_scores(file)))</code>。三个生成器都还没开始执行，文件一行都没读。");
+    // 模拟拉取
+    while (true) {
+      st(["sum", "passed"], "next()", "req2", "sum 需要下一个数，向 passed 要（调用 next）。");
+      let got = null;
+      while (true) {
+        st(["passed", "read"], "next()", "req1", "passed 需要下一个分数，向 read_scores 要。");
+        let v = null;
+        while (lineNo < lines.length) {
+          const ln = lines[lineNo++];
+          if (ln) { v = +ln; st(["read", "file"], `"${ln}"`, "read", `read_scores 读入第 ${lineNo} 行 "${ln}"，转为整数后 <b>yield ${ln}</b>。`); break; }
+          st(["read", "file"], '""', "read", `read_scores 读入第 ${lineNo} 行，是空行，跳过，继续读。`);
+        }
+        if (v == null) { st(["read"], "StopIteration", "end1", "文件读完，read_scores 结束，发出 StopIteration。"); break; }
+        if (v >= 60) { got = v; st(["passed"], String(v), "y1", `passed 收到 ${v}，满足 ≥ 60，<b>yield ${v}</b> 交给 sum。`); break; }
+        st(["passed"], String(v), "y1", `passed 收到 ${v}，不及格，丢弃，再向上游要。`);
+      }
+      if (got == null) { st(["sum"], "StopIteration", "end2", `passed 也结束了。sum 得到最终结果 <b>${total}</b>。全程内存中最多只有一个分数在流动。`); break; }
+      total += got;
+      st(["sum"], String(got), "y2", `sum 累加 ${got}，当前和 = <b>${total}</b>。`);
+    }
+    const boxes = { file: [60, "scores.txt", "文件"], read: [250, "read_scores", "生成器"], passed: [450, "passed", "生成器"], sum: [660, "sum", "消费者"] };
+    V.stepper(host, { steps, auto: 1000, render(s) {
+      V.clear(svg);
+      Object.entries(boxes).forEach(([k, [x, label, sub]]) => V.box(svg, x - 70, 60, 140, 56, { label, sub, cls: s.active.includes(k) ? "hl" : (k === "file" ? "fill" : "") }));
+      [[130, 178], [320, 378], [520, 588]].forEach(([a, b]) => { V.line(svg, a + 2, 88, b, 88, "thin"); });
+      const pos = { req2: [589, 520, "←"], req1: [379, 322, "←"], read: [131, 178, "→"], y1: [322, 378, "→"], y2: [520, 588, "→"], end1: [322, 378, "→"], end2: [520, 588, "→"] };
+      if (s.flow) {
+        const [a, b] = pos[s.flow];
+        V.arrow(svg, a, 88, b, 88, { cls: s.flow.startsWith("req") ? "blue" : s.flow.startsWith("end") ? "bad" : "hl" });
+        V.text(svg, (a + b) / 2, 70, s.msg, "sm mono b " + (s.flow.startsWith("req") ? "blue" : s.flow.startsWith("end") ? "bad" : "hl"));
+      }
+      V.text(svg, 60, 150, `已读到第 ${s.lineNo} 行 / 共 ${lines.length} 行`, "sm mute");
+      V.text(svg, 660, 150, `当前和 = ${s.total}`, "sm b");
+      V.text(svg, 390, 185, "文件内容：72 ／（空行）／ 45 ／ 88", "xs mute");
+    } });
+  })();
+
+  /* 3.7 决策树 */
+  V.diagram("#viz-choose", { w: 820, h: 280,
+    nodes: [
+      { id: "q1", x: 110, y: 140, w: 170, h: 56, label: "怎样找元素？", cls: "accent" },
+      { id: "pos", x: 330, y: 50, w: 150, h: 46, label: "按位置（下标）", cls: "" },
+      { id: "key", x: 330, y: 140, w: 150, h: 46, label: "按键找值", cls: "" },
+      { id: "in", x: 330, y: 230, w: 150, h: 46, label: "只问在不在", cls: "" },
+      { id: "q2", x: 530, y: 50, w: 150, h: 46, label: "两端都要增删？", cls: "accent" },
+      { id: "list", x: 720, y: 22, w: 160, h: 38, label: "list / vector", cls: "ok", labelCls: "mono b" },
+      { id: "deque", x: 720, y: 78, w: 160, h: 38, label: "deque", cls: "ok", labelCls: "mono b" },
+      { id: "q3", x: 530, y: 185, w: 150, h: 46, label: "需要按键有序？", cls: "accent" },
+      { id: "dict", x: 720, y: 150, w: 160, h: 38, label: "dict / unordered_map", cls: "ok", labelCls: "mono b sm" },
+      { id: "map", x: 720, y: 200, w: 160, h: 38, label: "std::map / std::set", cls: "ok", labelCls: "mono b sm" },
+      { id: "set", x: 720, y: 252, w: 160, h: 38, label: "set / unordered_set", cls: "ok", labelCls: "mono b sm" }
+    ],
+    edges: [{ a: "q1", b: "pos" }, { a: "q1", b: "key" }, { a: "q1", b: "in" }, { a: "pos", b: "q2" }, { a: "q2", b: "list", label: "否", ly: -8 }, { a: "q2", b: "deque", label: "是", ly: 12 },
+      { a: "key", b: "q3" }, { a: "in", b: "q3" }, { a: "q3", b: "dict", label: "否", ly: -8 }, { a: "q3", b: "map", label: "是", ly: 10 }, { a: "q3", b: "set", label: "否（只要键）", ly: 16, lx: -10 }]
+  });
+});
+</script>
+</body>
+</html>

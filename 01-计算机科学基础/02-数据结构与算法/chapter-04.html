@@ -1,0 +1,560 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 4 章 树与优先队列 · 数据结构与算法 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="02" data-chapter="4">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">数据结构与算法 · 第 4 章</p>
+  <h1>树与优先队列</h1>
+  <p class="lead">文件夹、网页 DOM、公司组织架构、数据库索引——层次结构无处不在。树让查找、插入、删除都能在 O(log n) 内完成，前提是它足够“矮”。这一章讨论怎样遍历树、怎样让树保持平衡，以及一种只关心最值的特殊树：堆。</p>
+  <p class="question"><b>核心问题</b>怎样组织数据，使得插入、删除、查找、取最值都能在 O(log n) 内完成？</p>
+  <div class="chips"><span class="chip">约 110 分钟</span><span class="chip">8 节</span><span class="chip">交互：遍历 · BST · AVL · 堆 · 前缀树 · B 树</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>树与二叉树</h2>
+<div class="key"><b>树</b>由节点和连接它们的边组成，没有环，任意两个节点之间恰好有一条路径。最顶上的节点是<b>根</b>，没有孩子的节点是<b>叶子</b>。每个节点最多有两个孩子的树叫<b>二叉树</b>。</div>
+<div class="viz" id="viz-terms">
+  <p class="viz-title">树的术语</p>
+  <p class="viz-hint">点击任意节点，查看它的深度、高度和子树。</p>
+</div>
+<ul>
+  <li><b>深度</b>：从根到该节点经过的边数。根的深度为 0。</li>
+  <li><b>高度</b>：从该节点到最远叶子的边数。整棵树的高度 = 根的高度。</li>
+  <li><b>子树</b>：一个节点和它的全部后代组成的树。树的定义是递归的：一棵树 = 根 + 若干棵子树。</li>
+</ul>
+<p>高度决定了树上大多数操作的代价。n 个节点的二叉树，高度最小约为 log₂n（每层都填满，<b>完全二叉树</b>），最大为 n − 1（退化成一条链）。这一章的核心任务，就是让树保持“矮胖”。</p>
+<pre data-lang="py">
+class TreeNode:
+    def __init__(self, val, left=None, right=None):
+        self.val, self.left, self.right = val, left, right
+</pre>
+</section>
+
+<section class="sec">
+<h2>遍历：四种访问顺序</h2>
+<div class="key">遍历就是按某种顺序访问每个节点恰好一次。<b>前序</b>（根 → 左 → 右）、<b>中序</b>（左 → 根 → 右）、<b>后序</b>（左 → 右 → 根）都是深度优先，用递归（或栈）实现；<b>层序</b>一层一层访问，用队列实现。</div>
+<div class="viz" id="viz-trav">
+  <p class="viz-title">四种遍历</p>
+  <p class="viz-hint">节点旁的数字是访问次序。</p>
+</div>
+<div class="code-pair">
+<pre data-lang="py" data-title="深度优先（递归）">
+def inorder(node, out):
+    if node is None:
+        return
+    inorder(node.left, out)
+    out.append(node.val)       # 移到前面就是前序，
+    inorder(node.right, out)   # 移到最后就是后序
+</pre>
+<pre data-lang="py" data-title="层序（队列）">
+from collections import deque
+def level_order(root):
+    out, q = [], deque([root])
+    while q:
+        node = q.popleft()
+        out.append(node.val)
+        for c in (node.left, node.right):
+            if c: q.append(c)
+    return out
+</pre>
+</div>
+<p>不同的顺序适合不同的任务：<b>前序</b>先处理根，适合复制一棵树、打印目录结构；<b>后序</b>先处理孩子，适合计算目录总大小、释放整棵树（先删孩子再删自己）；<b>中序</b>对二叉搜索树会按从小到大的顺序输出（下一节）；<b>层序</b>适合按层处理、求最短步数。</p>
+</section>
+
+<section class="sec">
+<h2>二叉搜索树</h2>
+<div class="key"><b>二叉搜索树（BST）</b>满足：每个节点左子树中的值都小于它，右子树中的值都大于它。查找时和当前节点比较，小了往左、大了往右，每一步下降一层——代价是树的高度 <b>O(h)</b>。</div>
+<div class="viz" id="viz-bst">
+  <p class="viz-title">二叉搜索树</p>
+  <p class="viz-hint">输入数字后插入、查找或删除，橙色是比较路径。试试“插入 1–7 有序序列”，看看树会变成什么样子。</p>
+</div>
+<pre data-lang="py">
+def insert(node, x):
+    if node is None:
+        return TreeNode(x)
+    if x &lt; node.val:
+        node.left = insert(node.left, x)
+    elif x &gt; node.val:
+        node.right = insert(node.right, x)
+    return node
+</pre>
+<p><b>删除</b>分三种情况：叶子直接删；只有一个孩子，用孩子顶替；有两个孩子，找右子树中最小的节点（<b>中序后继</b>）替换它的值，再删除那个后继（后继最多只有一个右孩子，归结为前两种情况）。</p>
+<p>问题在于高度。随机顺序插入时，期望高度约 O(log n)；但若按<b>有序</b>顺序插入，每个新节点都比前一个大，全挂在右边，BST 退化成链表，所有操作变成 O(n)。而有序或近乎有序的数据在现实中非常常见。</p>
+</section>
+
+<section class="sec">
+<h2>平衡：旋转</h2>
+<div class="key"><b>平衡二叉搜索树</b>在插入删除后检查是否失衡，失衡就通过<b>旋转</b>调整形状，保证高度始终是 O(log n)。旋转只改几个指针，O(1)，而且不破坏 BST 的有序性质。</div>
+<div class="viz" id="viz-rot">
+  <p class="viz-title">右旋：把左孩子提上来</p>
+  <p class="viz-hint">A、B、C 代表任意子树。旋转前后中序都是 A x B y C，所以仍然是合法的 BST。</p>
+</div>
+<p><b>AVL 树</b>要求每个节点左右子树的高度差不超过 1。插入后沿路径向上检查，发现高度差为 2 时，根据新节点插在哪一侧，做一次单旋转或两次旋转（先左后右，或先右后左）。</p>
+<div class="viz" id="viz-avl">
+  <p class="viz-title">依次插入 1, 2, 3, …, 10：普通 BST vs AVL 树</p>
+  <p class="viz-hint">左边的普通 BST 退化成链；右边的 AVL 树通过旋转始终保持平衡。</p>
+</div>
+<p>实际中更常用的是<b>红黑树</b>：它的平衡条件更宽松（最长路径不超过最短路径的 2 倍），插入删除时需要的旋转更少。C++ 的 <code>std::map</code> / <code>std::set</code>、Java 的 TreeMap、Linux 内核的进程调度器都使用红黑树。Python 标准库没有平衡树，需要有序集合时可以用第三方库 <code>sortedcontainers</code>。</p>
+<div class="compare">
+  <div><h4>平衡树 vs 哈希表</h4><p>哈希表查找平均 O(1)，更快；但平衡树中的元素<b>有序</b>，支持范围查询（所有 10 到 20 之间的键）、找前驱后继、按顺序遍历，哈希表做不到。</p></div>
+  <div><h4>平衡树 vs 有序数组</h4><p>有序数组二分查找也是 O(log n)，而且更快更省内存；但插入删除要挪动元素，O(n)。数据很少变化时，有序数组是更好的选择。</p></div>
+</div>
+</section>
+
+<section class="sec">
+<h2>堆：装进数组的完全二叉树</h2>
+<div class="key"><b>二叉堆</b>是一棵完全二叉树，满足<b>堆序</b>：每个节点都不大于它的孩子（最小堆）。于是最小值永远在根上，O(1) 可得；插入和删除最小值通过“上浮”和“下沉”维护堆序，O(log n)。</div>
+<p>堆不需要指针：完全二叉树可以紧凑地存放在数组里，节点 i 的孩子是 2i + 1 和 2i + 2，父节点是 (i − 1) // 2。</p>
+<div class="viz" id="viz-heap">
+  <p class="viz-title">最小堆的插入（上浮）与删除最小值（下沉）</p>
+  <p class="viz-hint">上方是树的视图，下方是同一个堆在数组中的实际存放。橙色是正在比较或交换的节点。</p>
+</div>
+<div class="code-pair">
+<pre data-lang="py" data-title="插入：放末尾，上浮">
+def push(h, x):
+    h.append(x)
+    i = len(h) - 1
+    while i &gt; 0 and h[(i - 1) // 2] &gt; h[i]:
+        p = (i - 1) // 2
+        h[i], h[p] = h[p], h[i]
+        i = p
+</pre>
+<pre data-lang="py" data-title="删除最小：末尾补到根，下沉">
+def pop(h):
+    top, h[0] = h[0], h[-1]
+    h.pop()
+    i = 0
+    while True:
+        c = min((j for j in (2*i+1, 2*i+2) if j &lt; len(h)),
+                key=lambda j: h[j], default=None)
+        if c is None or h[i] &lt;= h[c]: break
+        h[i], h[c] = h[c], h[i]; i = c
+    return top
+</pre>
+</div>
+<p>注意堆只保证“父不大于子”，兄弟之间、不同子树之间没有顺序。它不支持高效的查找任意元素，但对“反复取最小值”这件事做到了最好。反复 pop n 次就得到有序序列——这就是<b>堆排序</b>，O(n log n) 且原地。</p>
+</section>
+
+<section class="sec">
+<h2>优先队列与 Top-K</h2>
+<div class="key"><b>优先队列</b>是“每次取出优先级最高的元素”的抽象数据类型，堆是它最常用的实现。Python 的 <code>heapq</code> 模块直接在 list 上提供最小堆操作；C++ 的 <code>std::priority_queue</code> 默认是最大堆。</div>
+<pre data-lang="py">
+import heapq
+tasks = []
+heapq.heappush(tasks, (2, "写报告"))      # (优先级, 任务)，元组按第一个元素比较
+heapq.heappush(tasks, (1, "修线上 bug"))
+heapq.heappush(tasks, (3, "整理邮件"))
+heapq.heappop(tasks)                      # → (1, '修线上 bug')
+</pre>
+<p><b>Top-K 问题</b>：从 n 个数（可能是无法全部放入内存的数据流）中找出最大的 k 个。全部排序要 O(n log n) 时间和 O(n) 空间。更好的办法是维护一个大小为 k 的<b>最小堆</b>，堆顶是“当前入选者中最小的”，新元素比堆顶大就替换掉它：</p>
+<div class="viz" id="viz-topk">
+  <p class="viz-title">数据流中的 Top-3</p>
+  <p class="viz-hint">堆中保存目前最大的 3 个数；堆顶（最左）是门槛——比它大才能进来。</p>
+</div>
+<pre data-lang="py">
+def top_k(stream, k):
+    h = []
+    for x in stream:
+        if len(h) &lt; k:
+            heapq.heappush(h, x)
+        elif x &gt; h[0]:
+            heapq.heapreplace(h, x)   # 弹出堆顶并压入 x，O(log k)
+    return sorted(h, reverse=True)
+</pre>
+<p>时间 O(n log k)，空间只需 O(k)。k 远小于 n 时（比如从 10 亿条日志中找访问量最高的 10 个 IP）优势巨大。优先队列还是 Dijkstra 最短路径算法（第 5 章）、操作系统调度、事件驱动模拟的核心。</p>
+</section>
+
+<section class="sec">
+<h2>前缀树</h2>
+<div class="key"><b>前缀树（Trie）</b>按字符逐层存放字符串：从根出发，每条边是一个字符，一条从根开始的路径就是一个前缀。查找长度为 m 的字符串只需 O(m)，与字典中有多少个词无关；天然支持“列出所有以某前缀开头的词”。</div>
+<div class="viz" id="viz-trie">
+  <p class="viz-title">前缀树</p>
+  <p class="viz-hint">输入前缀，高亮匹配路径并列出所有以它开头的单词。绿色节点表示“到这里是一个完整单词”。</p>
+</div>
+<pre data-lang="py">
+class Trie:
+    def __init__(self):
+        self.children, self.is_word = {}, False
+    def insert(self, word):
+        node = self
+        for ch in word:
+            node = node.children.setdefault(ch, Trie())
+        node.is_word = True
+    def starts_with(self, prefix):
+        node = self
+        for ch in prefix:
+            if ch not in node.children:
+                return None
+            node = node.children[ch]
+        return node                        # 以 prefix 开头的所有词都在这棵子树里
+</pre>
+<p>应用：输入法和搜索框的自动补全、拼写检查、路由器的最长前缀匹配（「计算机网络」第 4 章）。代价是内存：每个节点都要存一个子节点表。</p>
+</section>
+
+<section class="sec">
+<h2>B 树：为磁盘设计的多路树</h2>
+<div class="key"><b>B 树</b>是为磁盘设计的平衡搜索树：每个节点存放<b>很多个</b>有序的键（几百个），有很多个孩子。树因此非常矮——3–4 层就能容纳数十亿条记录，查找只需读 3–4 次磁盘。几乎所有数据库和文件系统的索引都是 B 树（准确地说是 B+ 树）。</div>
+<p>为什么不用二叉平衡树？读一次磁盘（或 SSD）要几十微秒到几毫秒，比访问内存慢上千倍，而且每次读取的最小单位是一整个<b>页</b>（通常 4–16 KB）。二叉树每个节点只存一个键，10 亿条记录需要约 30 层，就是 30 次磁盘读取；B 树把一个节点做成一页那么大，一次读入几百个键，在内存中二分查找后再下降一层。</p>
+<div class="viz" id="viz-btree">
+  <p class="viz-title">B 树中的查找（每个节点最多 3 个键）</p>
+  <p class="viz-hint">输入一个键。在每个节点内部比较，决定走哪个孩子。</p>
+</div>
+<p>插入时如果节点满了，就把它<b>分裂</b>成两半，中间的键上移到父节点；父节点满了继续向上分裂。树只在根分裂时长高，所以所有叶子始终在同一层，天然平衡。B+ 树把所有数据都放在叶子中、叶子之间用链表串起来，使范围查询只需找到起点再顺着叶子扫描。具体细节在「数据库系统」第 3 章展开。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>树</b>无环连通；深度、高度、子树。操作代价通常是 O(高度)。</div>
+  <div><b>遍历</b>前序、中序、后序（递归 / 栈）；层序（队列）。</div>
+  <div><b>BST</b>左小右大，查找 O(h)；有序插入会退化成链。</div>
+  <div><b>平衡</b>旋转 O(1) 且保持有序；AVL、红黑树保证 O(log n)。</div>
+  <div><b>堆</b>完全二叉树 + 堆序，存在数组里；取最值 O(1)，插入删除 O(log n)。</div>
+  <div><b>Top-K</b>大小为 k 的最小堆，O(n log k) 时间、O(k) 空间。</div>
+  <div><b>前缀树</b>按字符分层，查找 O(长度)；自动补全。</div>
+  <div><b>B 树</b>多路、矮胖，一个节点一页；数据库与文件系统索引。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>一棵二叉树的前序遍历为 A B D E C F，中序遍历为 D B E A C F。画出这棵树，并写出后序遍历。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>前序第一个 A 是根；在中序中 A 左边的 D B E 是左子树，右边的 C F 是右子树。左子树前序 B D E：根 B，中序 D B E → 左 D、右 E。右子树前序 C F：根 C，中序 C F → F 是右孩子。后序：D E B F C A。</div></details></li>
+  <li><p>写一个函数判断一棵二叉树是否是合法的 BST。注意：只检查每个节点与其左右孩子的关系是不够的，为什么？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>BST 要求<b>整棵</b>左子树都小于节点，而不只是左孩子。反例：根 5，左孩子 3，3 的右孩子 7——局部都满足，但 7 &gt; 5 却在 5 的左子树中。正确做法是递归时传递允许的取值范围：<pre data-lang="py">
+def valid(node, lo=float("-inf"), hi=float("inf")):
+    if node is None: return True
+    if not (lo &lt; node.val &lt; hi): return False
+    return valid(node.left, lo, node.val) and valid(node.right, node.val, hi)
+</pre>或者检查中序遍历是否严格递增。</div></details></li>
+  <li><p>把数组 [9, 4, 7, 1, 8, 2] 原地建成最小堆。从最后一个非叶节点开始，依次对每个节点执行下沉。写出每一步后的数组。为什么这样建堆是 O(n) 而不是 O(n log n)？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>最后一个非叶节点是下标 2（值 7）：孩子 2 → 交换得 [9,4,2,1,8,7]。下标 1（值 4）：孩子 1、8 中最小 1 → [9,1,2,4,8,7]。下标 0（值 9）：最小孩子 1 → [1,9,2,4,8,7]，继续下沉 9：孩子 4、8 → [1,4,2,9,8,7]。复杂度：一半节点是叶子不用动，四分之一只下沉 1 层，八分之一最多 2 层……总和 n·Σ k/2^(k+1) = O(n)。高度大的节点很少。</div></details></li>
+  <li><p>设计一个数据结构，支持不断加入数字，并随时 O(1) 给出当前所有数的中位数（加入操作 O(log n)）。<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>用两个堆：一个<b>最大堆</b>存较小的一半，一个<b>最小堆</b>存较大的一半，保持两者大小相差不超过 1。加入新数时放入合适的堆，再从多的一边把堆顶移到另一边以重新平衡。中位数就是较大堆的堆顶，或两个堆顶的平均值。Python 中最大堆可以存负数来模拟。</div></details></li>
+  <li><p>一棵 B 树每个节点最多有 500 个孩子。存放 10 亿个键大约需要几层？二叉平衡树呢？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>B 树：500³ = 1.25 × 10⁸，500⁴ ≈ 6 × 10¹⁰，所以约 4 层（实际节点不全满，但 4 层足够）。二叉树：log₂10⁹ ≈ 30 层。每层一次磁盘读取，差距约 7 倍；而且 B 树的根和第二层通常常驻内存，实际只需 1–2 次磁盘访问。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/tree_traversal.py">tree_traversal.py</a> <span class="muted">— 四种遍历</span></li>
+  <li><a href="代码示例/priority_queue.py">priority_queue.py</a> <span class="muted">— heapq 与优先队列</span></li>
+  <li><a href="代码示例/top_k.py">top_k.py</a> / <a href="代码示例/top_k.cpp">top_k.cpp</a> <span class="muted">— Top-K</span></li>
+  <li><a href="代码示例/batches.py">batches.py</a> <span class="muted">— 分批处理数据流，控制内存</span></li>
+  <li><b>延伸</b> <span class="muted">— 《算法》（Sedgewick）2.4 节优先队列、3.2–3.3 节二叉查找树与平衡查找树（以 2-3 树讲解红黑树，非常直观）；《算法导论》第 6、12、13、18 章。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 210,
+    groups: [{ x: 8, y: 10, w: 300, h: 190, label: "基础" }, { x: 320, y: 10, w: 280, h: 190, label: "有序：搜索树" }, { x: 612, y: 10, w: 240, h: 190, label: "特殊用途" }],
+    nodes: [
+      { s: 1, x: 85, y: 105, t: "树与二叉树", w: 130 },
+      { s: 2, x: 235, y: 105, t: "四种遍历", w: 120 },
+      { s: 3, x: 400, y: 65, t: "二叉搜索树", w: 130 },
+      { s: 4, x: 400, y: 155, t: "平衡：旋转", w: 130 },
+      { s: 8, x: 545, y: 155, t: "B 树", w: 90 },
+      { s: 5, x: 680, y: 65, t: "堆", w: 100 },
+      { s: 6, x: 790, y: 65, t: "Top-K", w: 90 },
+      { s: 7, x: 732, y: 155, t: "前缀树", w: 120 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3, label: "中序有序" }, { a: 3, b: 4, label: "会退化" }, { a: 4, b: 8, label: "多路" }, { a: 5, b: 6 }]
+  });
+
+  const clone = n => n ? { v: n.v, l: clone(n.l), r: clone(n.r), h: n.h } : null;
+
+  /* 4.1 术语 */
+  (function () {
+    const host = V.$("#viz-terms");
+    const T = { v: "A", l: { v: "B", l: { v: "D" }, r: { v: "E", l: { v: "H" }, r: { v: "I" } } }, r: { v: "C", r: { v: "F", r: { v: "G" } } } };
+    const svg = V.svg(host, 720, 290);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const height = n => n ? 1 + Math.max(height(n.l), height(n.r)) : -1;
+    const inSub = (root, x) => !!root && (root === x || inSub(root.l, x) || inSub(root.r, x));
+    let sel = null;
+    function draw() {
+      V.clear(svg);
+      const g = V.g(svg, { transform: "translate(120,20)" });
+      const R = V.drawTree(g, T, { dx: 62, dy: 66, r: 20, cls: n => sel && n === sel ? "hl" : sel && inSub(sel, n) ? "info" : !n.l && !n.r ? "ok" : "" });
+      R.L.nodes.forEach(n => { const c = V.circle(g, R.X(n), R.Y(n), 24, "v-click"); c.style.fill = "transparent"; c.style.stroke = "none"; c.style.cursor = "pointer"; c.addEventListener("click", () => { sel = n; draw(); }); });
+      V.text(g, R.X(T) + 44, R.Y(T) - 2, "← 根", "xs mute", "start");
+      for (let d = 0; d < 4; d++) V.text(svg, 40, 40 + d * 66, "深度 " + d, "xs mute mono");
+      if (!sel) out.innerHTML = "绿色是叶子（D、H、I、G）。整棵树高度为 3。点击一个节点试试。";
+      else out.innerHTML = `节点 <b>${sel.v}</b>：深度 ${sel._d}，高度 ${height(sel)}，子树（蓝色）共 ${R.L.nodes.filter(n => inSub(sel, n)).length} 个节点。${!sel.l && !sel.r ? "它是叶子。" : ""}`;
+    }
+    draw();
+  })();
+
+  /* 4.2 遍历 */
+  (function () {
+    const host = V.$("#viz-trav");
+    const row = V.controls(host);
+    const T = { v: "F", l: { v: "B", l: { v: "A" }, r: { v: "D", l: { v: "C" }, r: { v: "E" } } }, r: { v: "G", r: { v: "I", l: { v: "H" } } } };
+    const svg = V.svg(host, 720, 300);
+    let mode = "in", st;
+    const orders = {
+      pre: n => n ? [n].concat(orders.pre(n.l), orders.pre(n.r)) : [],
+      in: n => n ? orders.in(n.l).concat([n], orders.in(n.r)) : [],
+      post: n => n ? orders.post(n.l).concat(orders.post(n.r), [n]) : [],
+      level: n => { const out = [], q = [n]; while (q.length) { const x = q.shift(); out.push(x); [x.l, x.r].forEach(c => c && q.push(c)); } return out; }
+    };
+    const names = { pre: "前序：根 → 左 → 右", in: "中序：左 → 根 → 右", post: "后序：左 → 右 → 根", level: "层序：逐层从左到右" };
+    V.seg(row, [["pre", "前序"], ["in", "中序"], ["post", "后序"], ["level", "层序"]], mode, v => { mode = v; st.setSteps(mk()); });
+    function mk() {
+      const ord = orders[mode](T);
+      return [{ k: 0, ord, text: names[mode] }].concat(ord.map((n, i) => ({ k: i + 1, ord, text: `访问 <b>${n.v}</b>。` + (i === ord.length - 1 ? ` 完成：${ord.map(x => x.v).join(" ")}` + (mode === "in" ? "（这棵树是 BST，中序恰好是字母顺序）" : "") : "") })));
+    }
+    st = V.stepper(host, { steps: mk(), auto: 800, render(s) {
+      V.clear(svg);
+      const g = V.g(svg, { transform: "translate(150,16)" });
+      const idx = new Map(s.ord.slice(0, s.k).map((n, i) => [n, i + 1]));
+      const R = V.drawTree(g, T, { dx: 50, dy: 60, r: 18, cls: n => idx.get(n) === s.k ? "hl" : idx.has(n) ? "ok" : "" });
+      R.L.nodes.forEach(n => { if (idx.has(n)) V.text(g, R.X(n) + 22, R.Y(n) - 18, idx.get(n), "xs b acc", "start"); });
+      V.text(svg, 20, 280, "输出：", "sm b mute", "start");
+      s.ord.slice(0, s.k).forEach((n, i) => V.box(svg, 66 + i * 36, 266, 30, 28, { label: n.v, cls: i === s.k - 1 ? "hl" : "ok", labelCls: "b mono sm" }));
+    } });
+  })();
+
+  /* 4.3 BST */
+  (function () {
+    const host = V.$("#viz-bst");
+    const row = V.controls(host);
+    let root = null, path = [], found = null, msg = "";
+    const inp = V.input(row, "值：", "45", () => {}, { style: "width:4em;font-family:var(--mono)" });
+    const num = () => { const x = parseInt(inp.value); return isNaN(x) ? null : x; };
+    function ins(x) { path = []; if (!root) { root = { v: x, l: null, r: null }; path = [root]; return true; } let n = root; for (;;) { path.push(n); if (x === n.v) return false; const k = x < n.v ? "l" : "r"; if (!n[k]) { n[k] = { v: x, l: null, r: null }; path.push(n[k]); return true; } n = n[k]; } }
+    function find(x) { path = []; let n = root; while (n) { path.push(n); if (x === n.v) return n; n = x < n.v ? n.l : n.r; } return null; }
+    function del(n, x) {
+      if (!n) return null;
+      if (x < n.v) { n.l = del(n.l, x); return n; }
+      if (x > n.v) { n.r = del(n.r, x); return n; }
+      if (!n.l) return n.r; if (!n.r) return n.l;
+      let s = n.r; while (s.l) s = s.l;
+      n.v = s.v; n.r = del(n.r, s.v); return n;
+    }
+    const height = n => n ? 1 + Math.max(height(n.l), height(n.r)) : 0;
+    const count = n => n ? 1 + count(n.l) + count(n.r) : 0;
+    V.button(row, "插入", () => { const x = num(); if (x == null) return; const ok = ins(x); found = null; msg = ok ? `插入 ${x}：比较路径 ${path.slice(0, -1).map(n => n.v).join(" → ") || "（空树）"}，挂在末端。` : `${x} 已存在。`; draw(); }, "primary");
+    V.button(row, "查找", () => { const x = num(); if (x == null) return; found = find(x); msg = found ? `找到 ${x}，比较了 ${path.length} 次。` : `${x} 不存在：沿 ${path.map(n => n.v).join(" → ")} 走到了空位置。`; draw(); });
+    V.button(row, "删除", () => { const x = num(); if (x == null) return; const n = find(x); if (!n) { msg = `${x} 不存在。`; } else { const two = n.l && n.r; let succ = null; if (two) { succ = n.r; while (succ.l) succ = succ.l; } root = del(root, x); msg = two ? `${x} 有两个孩子：用右子树的最小值 ${succ.v}（中序后继）替换它，再删除原来的 ${succ.v}。` : `删除 ${x}：${n.l || n.r ? "用唯一的孩子顶替" : "它是叶子，直接删除"}。`; } path = []; found = null; draw(); });
+    V.button(row, "随机建树", () => { root = null; const vs = V.range(1, 100).sort(() => Math.random() - 0.5).slice(0, 12); vs.forEach(ins); path = []; found = null; msg = `随机插入 ${vs.join(", ")}。`; draw(); });
+    V.button(row, "插入 1–7 有序序列", () => { root = null; V.range(1, 8).forEach(ins); path = []; found = null; msg = "按 1, 2, …, 7 的顺序插入：每个都比前一个大，全挂在右边——退化成链表，高度 = n。"; draw(); });
+    const svg = V.svg(host, 760, 330);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    [50, 30, 70, 20, 40, 60, 80, 35].forEach(ins); path = [];
+    function draw() {
+      V.clear(svg);
+      if (!root) { V.text(svg, 380, 150, "空树", "mute"); out.innerHTML = msg; return; }
+      const L = V.layoutBinary(root);
+      const dx = Math.min(56, 720 / L.width), dy = Math.min(62, 300 / L.depth);
+      const g = V.g(svg, { transform: `translate(${(760 - L.width * dx) / 2},10)` });
+      V.drawTree(g, root, { dx, dy, r: 17, cls: n => found === n ? "ok" : path.includes(n) ? "hl" : "", edgeCls: (p, c) => path.includes(p) && path.includes(c) ? "hl" : "" });
+      out.innerHTML = (msg ? msg + "<br>" : "") + `<span class="muted">节点数 ${count(root)}，高度 ${height(root) - 1}（最矮可能为 ${Math.floor(Math.log2(count(root)))}）</span>`;
+    }
+    draw();
+  })();
+
+  /* 4.4 旋转 */
+  (function () {
+    const host = V.$("#viz-rot");
+    const row = V.controls(host);
+    const svg = V.svg(host, 680, 230);
+    let after = false;
+    V.seg(row, [[false, "旋转前"], [true, "右旋后"]], after, v => { after = v; draw(); });
+    const tri = (x, y, label, cls) => { V.path(svg, `M${x},${y} L${x - 30},${y + 52} L${x + 30},${y + 52} Z`, "dash"); V.text(svg, x, y + 34, label, "b " + (cls || "")); };
+    function draw() {
+      V.clear(svg);
+      const node = (x, y, v, cls) => { V.circle(svg, x, y, 22, cls); V.text(svg, x, y, v, "b mono"); };
+      const edge = (x1, y1, x2, y2, cls) => V.line(svg, x1, y1, x2, y2, cls || "");
+      if (!after) {
+        edge(340, 40, 260, 100); edge(340, 40, 440, 120); edge(260, 100, 200, 160); edge(260, 100, 320, 160, "hl");
+        node(340, 40, "y", ""); node(260, 100, "x", "info"); tri(200, 160, "A"); tri(320, 160, "B", "hl"); tri(440, 120, "C");
+        V.text(svg, 560, 80, "左子树太高", "sm bad b");
+      } else {
+        edge(340, 40, 240, 120); edge(340, 40, 420, 100); edge(420, 100, 360, 160, "hl"); edge(420, 100, 480, 160);
+        node(340, 40, "x", "info"); node(420, 100, "y", ""); tri(240, 120, "A"); tri(360, 160, "B", "hl"); tri(480, 160, "C");
+        V.text(svg, 580, 80, "x 成为新根\nB 换了父节点", "sm ok b");
+      }
+      V.text(svg, 340, 222, "中序：A  x  B  y  C", "sm mono mute");
+    }
+    draw();
+  })();
+
+  /* 4.4 BST vs AVL */
+  (function () {
+    const host = V.$("#viz-avl");
+    const svg = V.svg(host, 780, 330);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const H = n => n ? n.h : 0, up = n => { n.h = 1 + Math.max(H(n.l), H(n.r)); };
+    const rotR = y => { const x = y.l; y.l = x.r; x.r = y; up(y); up(x); return x; };
+    const rotL = x => { const y = x.r; x.r = y.l; y.l = x; up(x); up(y); return y; };
+    function avl(n, v, log) {
+      if (!n) return { v, l: null, r: null, h: 1 };
+      if (v < n.v) n.l = avl(n.l, v, log); else n.r = avl(n.r, v, log);
+      up(n);
+      const b = H(n.l) - H(n.r);
+      if (b > 1 && v < n.l.v) { log.push(`在 ${n.v} 处右旋`); return rotR(n); }
+      if (b < -1 && v > n.r.v) { log.push(`在 ${n.v} 处左旋`); return rotL(n); }
+      if (b > 1) { log.push(`先在 ${n.l.v} 处左旋，再在 ${n.v} 处右旋`); n.l = rotL(n.l); return rotR(n); }
+      if (b < -1) { log.push(`先在 ${n.r.v} 处右旋，再在 ${n.v} 处左旋`); n.r = rotR(n.r); return rotL(n); }
+      return n;
+    }
+    function bst(n, v) { if (!n) return { v, l: null, r: null }; if (v < n.v) n.l = bst(n.l, v); else n.r = bst(n.r, v); return n; }
+    let A = null, B = null;
+    const steps = [{ A: null, B: null, text: "两棵空树。" }];
+    for (let v = 1; v <= 10; v++) {
+      const log = []; B = bst(B, v); A = avl(A, v, log);
+      steps.push({ A: clone(A), B: clone(B), last: v, text: `插入 ${v}。` + (log.length ? `AVL 失衡，<b>${log.join("；")}</b>。` : "AVL 无需调整。") + ` 高度：普通 BST ${v - 1}，AVL ${A.h - 1}。` });
+    }
+    V.stepper(host, { steps, auto: 1300, start: steps.length - 1, render(s) {
+      V.clear(svg);
+      V.text(svg, 150, 14, "普通 BST", "sm b");
+      V.text(svg, 560, 14, "AVL 树", "sm b");
+      V.line(svg, 330, 20, 330, 320, "thin dash");
+      if (s.B) { const g = V.g(svg, { transform: "translate(20,28)" }); V.drawTree(g, s.B, { dx: 29, dy: 29, r: 12, cls: n => n.v === s.last ? "hl" : "", textCls: "xs" }); }
+      if (s.A) { const L = V.layoutBinary(s.A); const g = V.g(svg, { transform: `translate(${560 - L.width * 21},40)` }); V.drawTree(g, s.A, { dx: 42, dy: 60, r: 17, cls: n => n.v === s.last ? "hl" : "" }); }
+    } });
+  })();
+
+  /* 4.5 堆 */
+  (function () {
+    const host = V.$("#viz-heap");
+    const svg = V.svg(host, 720, 300);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const h = [], steps = [{ h: [], text: "空的最小堆。将依次插入 5, 3, 8, 1, 9, 2，然后删除两次最小值。" }];
+    const snap = (o) => steps.push(Object.assign({ h: h.slice() }, o));
+    [5, 3, 8, 1, 9, 2].forEach(x => {
+      h.push(x); let i = h.length - 1;
+      snap({ hl: [i], text: `push(${x})：放在数组末尾（下标 ${i}），即树的最后一个位置。` });
+      while (i > 0) {
+        const p = (i - 1) >> 1;
+        if (h[p] > h[i]) { [h[p], h[i]] = [h[i], h[p]]; snap({ hl: [p, i], text: `${h[p]} 比父节点 ${h[i]} 小，交换（上浮）。` }); i = p; }
+        else { snap({ hl: [p, i], ok: true, text: `${h[i]} ≥ 父节点 ${h[p]}，停止。` }); break; }
+      }
+    });
+    for (let k = 0; k < 2; k++) {
+      const top = h[0];
+      h[0] = h[h.length - 1]; h.pop();
+      snap({ hl: [0], text: `pop()：取出堆顶 ${top}。把最后一个元素 ${h[0]} 移到根。` });
+      let i = 0;
+      for (;;) {
+        const l = 2 * i + 1, r = l + 1; let c = -1;
+        if (l < h.length) c = l; if (r < h.length && h[r] < h[l]) c = r;
+        if (c < 0 || h[i] <= h[c]) { snap({ hl: [i], ok: true, text: c < 0 ? "已到叶子，停止。" : `${h[i]} ≤ 较小的孩子 ${h[c]}，停止。` }); break; }
+        [h[i], h[c]] = [h[c], h[i]]; snap({ hl: [i, c], text: `与较小的孩子交换（下沉）：${h[i]} ↔ ${h[c]}。` }); i = c;
+      }
+    }
+    V.stepper(host, { steps, auto: 1000, start: 1, render(s) {
+      V.clear(svg);
+      const pos = i => { const d = Math.floor(Math.log2(i + 1)), k = i - (2 ** d - 1); return [360 + (k + 0.5) * 560 / 2 ** d - 280, 30 + d * 62]; };
+      s.h.forEach((v, i) => { if (i) { const [x1, y1] = pos((i - 1) >> 1), [x2, y2] = pos(i); V.line(svg, x1, y1 + 18, x2, y2 - 18, ""); } });
+      s.h.forEach((v, i) => { const [x, y] = pos(i); V.circle(svg, x, y, 18, (s.hl || []).includes(i) ? (s.ok ? "ok" : "hl") : ""); V.text(svg, x, y, v, "b mono"); V.text(svg, x + 22, y - 14, i, "xs mute mono", "start"); });
+      V.text(svg, 60, 250, "数组", "xs b mute");
+      V.drawArray(svg, s.h, { x: 90, y: 232, w: 44, h: 36, gap: 4, cls: i => (s.hl || []).includes(i) ? (s.ok ? "ok" : "hl") : "" });
+    } });
+  })();
+
+  /* 4.6 Top-K */
+  (function () {
+    const host = V.$("#viz-topk");
+    const svg = V.svg(host, 720, 160);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const S = [12, 4, 31, 7, 25, 18, 40, 3, 29, 15], K = 3;
+    const h = [], steps = [{ i: -1, h: [], text: "堆为空。" }];
+    S.forEach((x, i) => {
+      let t;
+      if (h.length < K) { h.push(x); h.sort((a, b) => a - b); t = `${x}：堆未满，直接加入。`; }
+      else if (x > h[0]) { t = `${x} &gt; 门槛 ${h[0]}：替换掉 ${h[0]}。`; h[0] = x; h.sort((a, b) => a - b); }
+      else t = `${x} ≤ 门槛 ${h[0]}：不可能进入前 3，丢弃。`;
+      steps.push({ i, h: h.slice(), text: t });
+    });
+    steps[steps.length - 1].text += ` 结束：最大的 3 个是 <b>${h.slice().reverse().join(", ")}</b>。`;
+    V.stepper(host, { steps, auto: 900, render(s) {
+      V.clear(svg);
+      V.text(svg, 20, 30, "数据流", "xs b mute", "start");
+      V.drawArray(svg, S, { x: 80, y: 12, w: 50, h: 36, gap: 6, index: false, cls: i => i === s.i ? "hl" : i < s.i ? "dim" : "" });
+      V.text(svg, 20, 118, "堆（k=3）", "xs b mute", "start");
+      V.drawArray(svg, s.h.concat(Array(K - s.h.length).fill("")), { x: 100, y: 100, w: 60, h: 40, gap: 8, index: false, cls: i => i < s.h.length ? (i === 0 ? "violet" : "ok") : "ghost" });
+      if (s.h.length) V.text(svg, 130, 152, "↑ 堆顶 = 门槛", "xs violet b");
+    } });
+  })();
+
+  /* 4.7 前缀树 */
+  (function () {
+    const host = V.$("#viz-trie");
+    const row = V.controls(host);
+    let words = ["car", "cart", "care", "cat", "dog", "do", "dot"];
+    let prefix = "ca";
+    V.input(row, "前缀：", prefix, v => { prefix = v.trim().toLowerCase(); draw(); }, { style: "width:6em;font-family:var(--mono)" });
+    const addInp = V.input(row, "新单词：", "", () => {}, { style: "width:6em;font-family:var(--mono)" });
+    V.button(row, "插入", () => { const w = addInp.value.trim().toLowerCase(); if (/^[a-z]{1,8}$/.test(w) && !words.includes(w) && words.length < 14) { words.push(w); addInp.value = ""; draw(); } });
+    const svg = V.svg(host, 760, 300);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function build() {
+      const root = { v: "", c: [], end: false, path: "" };
+      words.forEach(w => { let n = root; for (const ch of w) { let k = n.c.find(x => x.v === ch); if (!k) { k = { v: ch, c: [], end: false, path: n.path + ch }; n.c.push(k); n.c.sort((a, b) => a.v < b.v ? -1 : 1); } n = k; } n.end = true; });
+      return root;
+    }
+    function draw() {
+      const root = build();
+      V.clear(svg);
+      const L = V.layoutTree(root);
+      const dx = Math.min(60, 720 / L.width), dy = 52;
+      const g = V.g(svg, { transform: `translate(${(760 - L.width * dx) / 2},12)` });
+      const match = n => prefix && prefix.startsWith(n.path) && n.path.length > 0;
+      const under = n => prefix && n.path.startsWith(prefix) && n.path.length > prefix.length;
+      V.drawTree(g, root, { binary: false, dx, dy, r: 16, cls: n => n.path === "" ? "dim" : match(n) ? "hl" : under(n) ? (n.end ? "ok" : "info") : n.end ? "ok" : "", label: n => n.v || "·", edgeCls: (p, c) => match(c) ? "hl" : "" });
+      const ok = prefix ? words.filter(w => w.startsWith(prefix)).sort() : [];
+      out.innerHTML = prefix ? `以 “${prefix}” 开头：${ok.length ? "<b>" + ok.join(", ") + "</b>" : "没有"}。查找前缀只走了 ${prefix.length} 步，与词典大小无关。` : "输入一个前缀。";
+    }
+    draw();
+  })();
+
+  /* 4.8 B 树 */
+  (function () {
+    const host = V.$("#viz-btree");
+    const row = V.controls(host);
+    const T = { k: [30, 60], c: [{ k: [10, 20], c: [{ k: [2, 5, 8] }, { k: [12, 15] }, { k: [22, 27] }] }, { k: [40, 50], c: [{ k: [33, 36] }, { k: [42, 47] }, { k: [53, 55, 58] }] }, { k: [70, 85], c: [{ k: [62, 66] }, { k: [72, 78, 81] }, { k: [88, 95] }] }] };
+    let key = 47;
+    V.input(row, "查找键：", String(key), v => { const x = parseInt(v); if (!isNaN(x)) { key = x; draw(); } }, { style: "width:4em;font-family:var(--mono)" });
+    const svg = V.svg(host, 780, 250);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function draw() {
+      V.clear(svg);
+      const path = [], log = []; let n = T, found = false;
+      while (n) { path.push(n); let i = 0; while (i < n.k.length && key > n.k[i]) i++; if (n.k[i] === key) { found = true; log.push(`节点 [${n.k.join(", ")}] 中找到 ${key}`); break; } log.push(`[${n.k.join(", ")}]：${i === 0 ? `${key} &lt; ${n.k[0]}` : i === n.k.length ? `${key} &gt; ${n.k[i - 1]}` : `${n.k[i - 1]} &lt; ${key} &lt; ${n.k[i]}`}，走第 ${i + 1} 个孩子`); n = n.c ? n.c[i] : null; }
+      const cw = 30;
+      const drawNode = (nd, cx, y) => { const w = nd.k.length * cw; const on = path.includes(nd); nd.k.forEach((k, i) => V.box(svg, cx - w / 2 + i * cw, y, cw, 30, { label: k, cls: on ? (found && k === key && nd === path[path.length - 1] ? "ok" : "hl") : "", labelCls: "mono sm b", rx: 3 })); return w; };
+      drawNode(T, 390, 14);
+      T.c.forEach((c, i) => {
+        const cx = 130 + i * 260;
+        V.line(svg, 390 - T.k.length * cw / 2 + i * cw, 46, cx, 96, path.includes(c) ? "hl" : "thin");
+        drawNode(c, cx, 96);
+        c.c.forEach((d, j) => { const dx = cx - 85 + j * 85; V.line(svg, cx - c.k.length * cw / 2 + j * cw, 128, dx, 180, path.includes(d) ? "hl" : "thin"); drawNode(d, dx, 180); });
+      });
+      out.innerHTML = log.join("<br>") + (found ? "" : `<br>到达叶子仍未找到：<b>${key} 不存在</b>。`) + `<br><span class="muted">读取了 ${path.length} 个节点（= ${path.length} 次磁盘读取）。</span>`;
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

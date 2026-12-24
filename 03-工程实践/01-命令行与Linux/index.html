@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>命令行与 Linux · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="01">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">课程 01 · 工具</p>
+  <h1>命令行与 Linux</h1>
+  <p class="lead">训练模型的服务器上没有图形界面，只有一个终端。这门课从“按下回车以后发生了什么”讲起：shell 怎样找到程序、把一行字切成参数、接上输入输出；再看程序跑起来以后的样子：进程、信号、环境变量，以及怎样在远程机器上让训练一直跑下去；最后把零散的命令写成可靠的脚本，让它出错时及时停下、不留下坏数据、重跑一次就能恢复。每个实验都在本机真实运行过，页面上的输出就是运行结果。</p>
+</header>
+
+<h2 id="map">课程地图</h2>
+<p>第 1 章讲一条命令：从输入到退出码。第 2 章讲命令变成的进程：它和别的进程怎样交流、怎样被停下、怎样搬到远程机器上。第 3 章把命令组织成脚本，处理各种失败。三章用到的进程、文件、虚拟内存，都是操作系统课里讲过的东西，这里换成从命令行看过去的角度。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">从一条命令到一个可靠的脚本</p>
+  <p class="viz-hint">点击方框进入对应章节；虚线框是相关的其他课程。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>会写简单的 Python 程序，知道文件和目录是什么。第 2 章讲进程和信号时，<a href="../../01-计算机科学基础/04-操作系统/index.html">操作系统</a>课的进程、虚拟内存两章是很好的背景，但不是必需的。没有用过命令行也可以从第 1 章开始。</p></div>
+  <div><h4>学习环境</h4><p>所有实验都在 Windows 的 Git Bash 里运行（bash 5.3、OpenSSH 10.3），Linux 和 macOS 的终端里同样能跑。少数几处 Windows 的行为和 Linux 服务器不同：chmod 在 NTFS 上不起作用、没有 tmux 和 SIGHUP、venv 里的 python.exe 是个启动器、杀毒软件会短暂占住刚写完的文件。页面上都照实标了出来，并说明 Linux 上是什么样。</p></div>
+  <div><h4>学习方法</h4><p>演示脚本（shell_basics.sh、strict_mode.sh、名字里带 demo 的、atomic_write.py 等）都在临时目录里做实验，结束时自动清理；fake_train.py、train_cli.py、run_experiment.sh 和两个 prepare 脚本会在当前目录写文件，最好在一个空目录里运行。先读页面上的输出，猜一猜改一个地方会怎样，再改了运行一遍。命令行的东西靠手熟，看十遍不如敲一遍。</p></div>
+</div>
+
+<h2 id="code">配套代码</h2>
+<p>都在本课程的 <a href="代码示例/">代码示例/</a> 目录下。shell 脚本用 <code>bash 文件名.sh</code> 运行，Python 脚本用 <code>python 文件名.py</code> 运行。</p>
+<table>
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="代码示例/shell_basics.sh">shell_basics.sh</a></td><td>1</td><td>第 1 章全部实验：找程序、参数切分、重定向、管道、退出码、权限</td></tr>
+    <tr><td><a href="代码示例/show_argv.py">show_argv.py</a></td><td>1</td><td>打印收到的参数，用来看 shell 到底传了什么</td></tr>
+    <tr><td><a href="代码示例/noisy.py">noisy.py</a></td><td>1</td><td>往标准输出和标准错误各写一行</td></tr>
+    <tr><td><a href="代码示例/make_log.py">make_log.py</a></td><td>1</td><td>生成模拟的训练日志 train.log</td></tr>
+    <tr><td><a href="代码示例/perms.py">perms.py</a></td><td>1</td><td>八进制权限和 rwx 字母的对应</td></tr>
+    <tr><td><a href="代码示例/proc_demo.py">proc_demo.py</a></td><td>2</td><td>进程与退出码、优雅停止与强行结束、环境变量与工作目录、显存</td></tr>
+    <tr><td><a href="代码示例/fake_train.py">fake_train.py</a></td><td>2</td><td>假装在训练的程序：每 25 步存检查点，收到信号时优雅停止，再次运行时接着跑</td></tr>
+    <tr><td><a href="代码示例/ssh_keys.sh">ssh_keys.sh</a></td><td>2</td><td>生成一对 SSH 密钥、解析配置文件，不连接任何服务器</td></tr>
+    <tr><td><a href="代码示例/strict_mode.sh">strict_mode.sh</a></td><td>3</td><td>默认行为与 set -e、pipefail、set -u，以及 set -e 的例外</td></tr>
+    <tr><td><a href="代码示例/train_cli.py">train_cli.py</a></td><td>3</td><td>用 argparse 定义参数；默认值、配置文件、环境变量、命令行按优先级合并</td></tr>
+    <tr><td><a href="代码示例/run_experiment.sh">run_experiment.sh</a></td><td>3</td><td>一个完整的实验脚本：时间戳目录、严格模式、getopts、日志与现场记录</td></tr>
+    <tr><td><a href="代码示例/cli_demo.sh">cli_demo.sh</a></td><td>3</td><td>把 train_cli.py 和 run_experiment.sh 的各种用法跑一遍，包括失败的情况</td></tr>
+    <tr><td><a href="代码示例/atomic_write.py">atomic_write.py</a></td><td>3</td><td>在随机时刻杀掉正在保存检查点的进程：直接写、原子写、原子写加 fsync</td></tr>
+    <tr><td><a href="代码示例/prepare_naive.sh">prepare_naive.sh</a></td><td>3</td><td>数据准备的朴素写法，失败后重跑会出错或者悄悄重复</td></tr>
+    <tr><td><a href="代码示例/prepare.sh">prepare.sh</a></td><td>3</td><td>幂等写法：每一步可以重做，成功后打完成标记</td></tr>
+    <tr><td><a href="代码示例/idempotent_demo.sh">idempotent_demo.sh</a></td><td>3</td><td>三种写法各运行几次，第一次都在第 3 步失败</td></tr>
+    <tr><td><a href="代码示例/retry_backoff.py">retry_backoff.py</a></td><td>3</td><td>带指数退避和随机抖动的重试装饰器；100 个客户端同时重试的模拟</td></tr>
+  </tbody>
+</table>
+
+<h2 id="extras">学完之后</h2>
+<p>学完这门课，你应该能在一台陌生的 Linux 服务器上：用管道从几百 MB 的日志里找出想要的几行；把训练放进 tmux 或者交给 nohup，断线也不中断；用 SSH 密钥登录、用端口转发打开服务器上的 Jupyter；看懂 nvidia-smi；写一个出错就停、可以放心重跑的实验脚本。</p>
+<p>接下来是<a href="../02-Git与协作/index.html">Git 与协作</a>：把这些脚本和代码交给版本控制，多人一起改也不会乱。第 2 章的检查点和第 3 章的原子写入、重试，到了<a href="../05-训练规模化/index.html">训练规模化</a>会在更大的尺度上再出现：上千张卡的作业怎样排队、怎样在故障后接着训练。</p>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ch = n => "chapter-0" + n + ".html";
+  V.diagram("#course-map", { w: 880, h: 300,
+    nodes: [
+      { id: "os", x: 90, y: 150, w: 150, h: 60, label: "操作系统", sub: "进程 · 虚拟内存 · 文件", cls: "ghost", href: "../../01-计算机科学基础/04-操作系统/index.html" },
+      { id: "c1", x: 330, y: 62, w: 240, h: 66, label: "1 Shell 是怎样执行命令的", sub: "PATH · 引号 · 重定向 · 管道 · 退出码", href: ch(1), cls: "accent" },
+      { id: "c2", x: 330, y: 238, w: 240, h: 66, label: "2 进程、环境与远程", sub: "信号 · 环境变量 · tmux · SSH · 显存", href: ch(2), cls: "accent" },
+      { id: "c3", x: 600, y: 150, w: 220, h: 66, label: "3 写可靠的脚本", sub: "出错就停 · 原子写 · 幂等 · 重试", href: ch(3), cls: "accent" },
+      { id: "g", x: 810, y: 70, w: 120, h: 54, label: "02 Git 与协作", cls: "ghost", href: "../02-Git与协作/index.html" },
+      { id: "s", x: 810, y: 230, w: 120, h: 54, label: "05 训练规模化", sub: "调度 · 断点续训", cls: "ghost", href: "../05-训练规模化/index.html" }
+    ],
+    edges: [
+      { a: "os", b: "c1", dash: true }, { a: "os", b: "c2", dash: true },
+      { a: "c1", b: "c2", label: "进程" },
+      { a: "c1", b: "c3", label: "退出码", lx: 30, ly: -4 }, { a: "c2", b: "c3", label: "信号 · 检查点", lx: 58, ly: 18 },
+      { a: "c3", b: "g", dash: true }, { a: "c3", b: "s", dash: true }
+    ]
+  });
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 章 训练循环 · 训练、验证与复现 · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="03" data-chapter="1">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">训练、验证与复现 · 第 1 章</p>
+  <h1>训练循环</h1>
+  <p class="lead">阶段 02 准备好了全部零件。这一章把它们装成一个真正能用的训练程序：在 FashionMNIST（6 万张 28 × 28 的服装图片，10 个类别）上训练一个分类器，每个 epoch 在验证集上评估，记录曲线，最后看清模型在哪些类别上出错。再学会读训练曲线、在训练前做几个快速检查。</p>
+  <p class="question"><b>核心问题</b>一个完整、可靠的训练循环由哪些部分组成？</p>
+  <div class="chips"><span class="chip">约 90 分钟</span><span class="chip">6 节</span><span class="chip">交互：训练循环 · epoch 与 step · 真实训练曲线 · 混淆矩阵 · 阈值与精确率召回率 · 曲线图鉴</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>五步核心：前向、损失、清零、反向、更新</h2>
+<div class="key">不管模型多复杂，训练循环的核心都是同样五行：<b>前向</b>算出预测，<b>损失</b>衡量差距，<b>清零</b>旧梯度，<b>反向</b>求新梯度，<b>更新</b>参数。外面再套两层循环：遍历所有批次（一个 epoch），重复若干个 epoch。其余的代码都是围绕这五行的“记录”和“检查”。</div>
+<div class="viz" id="viz-loop">
+  <p class="viz-title">一步训练里发生了什么</p>
+  <p class="viz-hint">逐步播放。右边是每一步之后，参数、梯度、损失这几样东西的状态。</p>
+</div>
+<pre data-lang="py" data-title="train_loop.py（节选）">
+for epoch in range(15):
+    model.train()
+    for x, y in train_dl:
+        x, y = x.to(device), y.to(device)
+        logits = model(x)                 # 1 前向
+        loss = loss_fn(logits, y)         # 2 损失
+        opt.zero_grad()                   # 3 清零
+        loss.backward()                   # 4 反向
+        opt.step()                        # 5 更新
+        loss_sum += loss.item() * len(y)  # 记录：用 .item() 取出 Python 数
+    val_loss, val_acc = evaluate(val_dl)  # 每个 epoch 结束在验证集上评估
+</pre>
+<p>“清零”放在反向之前还是更新之后都可以，只要在下一次 <code>backward()</code> 之前就行；写在前向之前、损失之后的位置都很常见。数据和模型必须在同一个设备上，所以每批数据都要 <code>.to(device)</code>。</p>
+</section>
+
+<section class="sec">
+<h2>epoch、batch 与 step</h2>
+<div class="key"><b>batch</b>（批）是一次前向/反向用的那一小批样本；<b>step</b>（步）是一次参数更新，一个批对应一步；<b>epoch</b> 是把整个训练集完整过一遍。三者的关系：每个 epoch 的步数 = ⌈训练样本数 / 批大小⌉。</div>
+<div class="viz" id="viz-epoch">
+  <p class="viz-title">55,000 条训练数据被切成多少批</p>
+  <p class="viz-hint">拖动批大小，看每个 epoch 的步数和 15 个 epoch 的总更新次数怎样变化。</p>
+</div>
+<p>学习率调度器、日志频率、检查点，有的按 epoch 计、有的按 step 计，写代码时要分清。大模型训练常常只过一遍数据甚至不到一遍，这时就只说 step，不再说 epoch。</p>
+</section>
+
+<section class="sec">
+<h2>验证：在没见过的数据上评估</h2>
+<div class="key">训练损失下降只说明模型记住了训练数据。每个 epoch 结束时在<b>验证集</b>上评估一次，才知道它对没见过的数据怎样。评估时要 <code>model.eval()</code> 加 <code>torch.no_grad()</code>，评估完切回 <code>model.train()</code>。</div>
+<div class="viz" id="viz-curve">
+  <p class="viz-title">train_loop.py 的真实训练记录：15 个 epoch</p>
+  <p class="viz-hint">两层隐藏层的 MLP、Adam、学习率 1e-3、批大小 128，在本机 GPU 上每个 epoch 约 1.4 秒。切换查看损失和准确率。</p>
+</div>
+<pre data-lang="out" data-title="train_loop.py 的输出（节选）">
+设备 cuda；训练 55000 条，验证 5000 条，测试 10000 条；每个 epoch 430 步
+epoch  1  训练 损失 0.492 准确率 0.823  |  验证 损失 0.394 准确率 0.856  (4.1 s)
+epoch  4  训练 损失 0.290 准确率 0.893  |  验证 损失 0.314 准确率 0.884  (1.3 s)
+epoch 11  训练 损失 0.194 准确率 0.926  |  验证 损失 0.311 准确率 0.894  (1.3 s)
+epoch 15  训练 损失 0.155 准确率 0.942  |  验证 损失 0.327 准确率 0.897  (1.5 s)
+测试集：损失 0.382，准确率 0.883
+</pre>
+<p>第 1 个 epoch 的训练损失比验证损失还高：训练损失是整个 epoch 里边学边算的平均，前半段模型还很差；验证损失是 epoch 结束时用学完的模型算的。此后训练损失一路下降，验证损失在 0.31–0.36 之间徘徊：模型开始“记住”训练数据，而不是学到更多通用的规律（下一章的主题）。测试集只在最后评估一次，准确率 88.3%。</p>
+<div class="note" data-label="数字会变">在 GPU 上训练有少量不确定性，你运行得到的数字会和这里略有不同。第 3 章会讲怎样让结果可以完全复现。</div>
+</section>
+
+<section class="sec">
+<h2>分类指标：准确率之外</h2>
+<div class="key"><b>准确率</b>把所有错误一视同仁。<b>混淆矩阵</b>把错误拆开：第 i 行第 j 列是“真实是 i、被预测成 j”的数量。从中可以算出每个类别的<b>召回率</b>（真实是这类的，找出了多少）和<b>精确率</b>（预测是这类的，有多少真是）。</div>
+<div class="viz" id="viz-cm">
+  <p class="viz-title">验证集上的混淆矩阵（5000 张）</p>
+  <p class="viz-hint">颜色越深数量越多。对角线是预测正确的。悬停在格子上查看数量。</p>
+</div>
+<pre data-lang="out" data-title="train_loop.py 的输出（节选）">
+  T恤   召回率 0.814  精确率 0.876
+  套头衫  召回率 0.744  精确率 0.871
+  衬衫   召回率 0.826  精确率 0.677
+  裤子   召回率 0.976  精确率 0.998
+最常见的错误：把 T恤 认成 衬衫，75 次
+</pre>
+<p>错误几乎都集中在上半身的衣服之间：T 恤、套头衫、外套、衬衫在 28 × 28 的灰度图里确实很像。“衬衫”的精确率只有 0.677：模型说是衬衫的图片里，三分之一其实是别的衣服。这类信息准确率一个数字给不出来，却直接告诉你该往哪里改进（更多衬衫数据、更大的输入分辨率、卷积网络）。</p>
+<p>类别不平衡时，准确率更会骗人。假设 1000 个人里只有 50 个病人，一个永远回答“健康”的模型准确率是 95%，却一个病人都没找出来。这时要看召回率和精确率，二者常用它们的调和平均 <b>F1</b> 合成一个数。</p>
+<div class="viz" id="viz-thresh">
+  <p class="viz-title">二分类的阈值：召回率与精确率此消彼长</p>
+  <p class="viz-hint">模拟数据：950 个健康人（灰）、50 个病人（橙），模型给每个人打一个“患病分数”。分数超过阈值就判为患病。拖动阈值。</p>
+</div>
+</section>
+
+<section class="sec">
+<h2>读懂训练曲线</h2>
+<div class="key">训练曲线是训练过程的“心电图”。最需要看的是<b>训练损失和验证损失放在一起</b>：两者都高说明没学会（欠拟合、学习率不对）；训练损失低而验证损失高、而且差距越拉越大，说明在死记硬背（过拟合）；训练损失剧烈抖动或不降，多半是学习率太大。</div>
+<div class="viz" id="viz-zoo">
+  <p class="viz-title">训练曲线图鉴：每次只改一个设置，各训练 30 个 epoch</p>
+  <p class="viz-hint">数据来自 curve_zoo.py 的实际运行。实线是训练损失，虚线是验证损失。纵轴刻度固定为 0–2.4，方便比较。</p>
+</div>
+<pre data-lang="out" data-title="curve_zoo.py 的输出">
+基准       训练损失 0.485 → 0.072   验证损失 0.400 → 最低 0.325（第 4 个 epoch）→ 0.549
+过拟合      训练损失 1.106 → 0.016   验证损失 0.795 → 最低 0.498（第 6 个 epoch）→ 0.897
+学习率太大    训练损失 2.299 → 1.683   验证损失 0.967 → 最低 0.782（第 2 个 epoch）→ 1.629
+学习率太小    训练损失 2.266 → 0.667   验证损失 2.215 → 最低 0.670（第 30 个 epoch）→ 0.670
+</pre>
+<p>注意“基准”这一组：同样的设置，训练 15 个 epoch 时看起来还算正常，训练到 30 个 epoch，验证损失从第 4 个 epoch 的 0.325 涨到了 0.549。训练越久不一定越好；下一章的“早停”就是在验证损失最低时停下来。</p>
+</section>
+
+<section class="sec">
+<h2>常见故障与排查</h2>
+<div class="key">训练出问题时程序几乎从不报错，只是“学得不好”。与其训练几个小时后才发现，不如在开始前花一分钟做三个检查：<b>初始损失</b>是否约为 ln C；模型能否把<b>一个小批次背下来</b>；把数据和标签<b>画出来看一眼</b>。</div>
+<pre data-lang="out" data-title="debug_checks.py 的输出">
+检查 1  初始损失 2.309，ln(10) = 2.303
+检查 2  64 个样本，第 38 步损失降到 0.0099
+检查 3  正确的数据：最后损失 0.223，验证准确率 0.881
+        标签错位：  最后损失 2.303，验证准确率 0.108
+</pre>
+<p>检查 2 最有用：一个能正常工作的模型和训练循环，一定能在几十步内把 64 个样本的损失降到接近 0。如果做不到，问题在代码（没调 <code>step()</code>、梯度没传到参数、损失函数用错），而不在数据或超参数。检查 3 模拟了一个真实的 bug：图片和标签各自打乱，对应关系丢了。损失停在 ln 10，准确率 10.8% 等于随机猜。</p>
+<table>
+  <thead><tr><th>现象</th><th>常见原因</th><th>怎样确认</th></tr></thead>
+  <tbody>
+    <tr><td>损失一直是 ln C 附近</td><td>没有调用 step / backward；优化器拿的不是这个模型的参数；标签与输入错位；学习率为 0</td><td>过拟合一个批次；打印更新前后某个参数的值</td></tr>
+    <tr><td>损失变成 nan</td><td>学习率太大；对 0 取 log、除以 0；混合精度溢出（阶段 05）</td><td>降低学习率；<code>torch.autograd.set_detect_anomaly(True)</code> 定位</td></tr>
+    <tr><td>训练损失剧烈抖动、不降</td><td>学习率太大；批太小；数据没有归一化</td><td>学习率除以 10 再试</td></tr>
+    <tr><td>训练好、验证差且越来越差</td><td>过拟合；训练和验证的预处理不一致</td><td>看曲线；检查验证时是否用了 <code>model.eval()</code></td></tr>
+    <tr><td>验证结果每次评估都不一样</td><td>忘了 <code>model.eval()</code>（Dropout 还开着）；验证集做了随机增强</td><td>同一模型评估两次，结果应完全相同</td></tr>
+    <tr><td>显存一直上涨</td><td>累加了 loss 张量而不是 <code>loss.item()</code></td><td>阶段 01 第 3 章</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>五步核心</b>前向、损失、清零、反向、更新；外面套 epoch 和批两层循环。</div>
+  <div><b>epoch / step</b>每 epoch 步数 = ⌈样本数 / 批大小⌉；调度和日志要分清单位。</div>
+  <div><b>验证</b>每个 epoch 评估一次；eval() + no_grad()，评估后切回 train()。</div>
+  <div><b>指标</b>混淆矩阵拆开错误；召回率、精确率、F1；不平衡时别只看准确率。</div>
+  <div><b>训练曲线</b>训练与验证一起看：都高是欠拟合，差距拉大是过拟合，抖动是学习率大。</div>
+  <div><b>快速检查</b>初始损失 ≈ ln C；能过拟合一个批次；看一眼数据和标签。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>根据 <code>train_loop.py</code> 输出的混淆矩阵，“衬衫”的精确率 0.677 是怎样算出来的？为什么它比召回率 0.826 低这么多？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>精确率 = 混淆矩阵“衬衫”这一<b>列</b>的对角元素 ÷ 这一列的总和：被预测为衬衫的共 75 + 2 + 71 + 13 + 40 + 433 + 6 = 640 张，其中真是衬衫的 433 张，433 / 640 = 0.677。召回率按<b>行</b>算：真实是衬衫的 524 张里找出了 433 张。精确率低是因为很多 T 恤（75）、套头衫（71）、外套（40）被归到了衬衫：模型在拿不准时倾向于猜“衬衫”。</div></details></li>
+  <li><p>训练集 55,000 条，批大小从 128 改成 512，每个 epoch 有多少步？如果学习率不变，训练 15 个 epoch 的效果可能怎样变化？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>⌈55000 / 512⌉ = 108 步，只有原来的四分之一。总更新次数从 6450 减到 1620，在学习率不变的情况下，15 个 epoch 后模型通常训练得不如原来充分。一个常用的经验是“批大小乘 k，学习率也乘 k（或 √k）”，以保持每个 epoch 走过的“总距离”相近，大批量时再配合预热。</div></details></li>
+  <li><p>把 <code>evaluate()</code> 最后一行 <code>model.train()</code> 删掉，<code>train_loop.py</code> 的结果会变吗？如果模型里有 Dropout 呢？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>这个 MLP 里没有 Dropout 和 BatchNorm，train/eval 模式行为相同，结果不变（循环开头的 <code>model.train()</code> 也会切回来）。如果有 Dropout 且循环开头没有 <code>model.train()</code>，第 2 个 epoch 起训练时 Dropout 就被关掉了，正则化失效，过拟合会更严重。这类 bug 不报错，所以两处都写上是好习惯。</div></details></li>
+  <li><p>在“阈值”交互图里，把阈值调到召回率恰好为 100%，精确率是多少？在什么场景下你会选择这样的阈值？什么场景下宁可放过一些病人也要提高精确率？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>召回率 100% 要求阈值不高于所有病人中的最低分（约 0.342）。把滑块拖到 0.34：50 个病人全部找出，但判为患病的有 406 人，其中 356 个是健康人，精确率只有 12.3%，准确率也降到 64.4%。癌症初筛这类“漏诊代价远大于误诊”的场景会选高召回率：误判的人再做一次精确检查即可。反过来，垃圾邮件过滤、自动封号这类“误判代价大”的场景要求高精确率。选阈值是业务决策，不是模型决策；画出整条精确率-召回率曲线比只报一个数更有用。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/train_loop.py">train_loop.py</a> <span class="muted">— 完整训练循环：TensorDataset + DataLoader、验证、测试、混淆矩阵、召回率与精确率</span></li>
+  <li><a href="代码示例/curve_zoo.py">curve_zoo.py</a> <span class="muted">— 基准、数据太少、学习率太大、学习率太小四种训练曲线</span></li>
+  <li><a href="代码示例/debug_checks.py">debug_checks.py</a> <span class="muted">— 初始损失、过拟合一个批次、标签错位</span></li>
+  <li><a href="https://karpathy.github.io/2019/04/25/recipe/" target="_blank" rel="noopener">Andrej Karpathy：A Recipe for Training Neural Networks</a> <span class="muted">— 本节排查思路的出处，非常值得一读</span></li>
+  <li><a href="https://github.com/zalandoresearch/fashion-mnist" target="_blank" rel="noopener">Fashion-MNIST 数据集说明</a></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script src="../assets/pt.js"></script>
+<script>
+const TL = {"hist": {"train_loss": [0.4925, 0.3551, 0.3143, 0.2896, 0.2692, 0.2533, 0.2427, 0.2252, 0.2124, 0.205, 0.1938, 0.1789, 0.174, 0.1636, 0.155], "train_acc": [0.8232, 0.8694, 0.8828, 0.8926, 0.8992, 0.9053, 0.909, 0.9143, 0.9193, 0.9223, 0.9262, 0.9318, 0.9332, 0.9381, 0.9417], "val_loss": [0.394, 0.3582, 0.3402, 0.3139, 0.3193, 0.3195, 0.3192, 0.3119, 0.3336, 0.3237, 0.3108, 0.3237, 0.3282, 0.356, 0.327], "val_acc": [0.8558, 0.8636, 0.8766, 0.8842, 0.8822, 0.8804, 0.8814, 0.8858, 0.8858, 0.887, 0.8942, 0.8932, 0.8942, 0.8888, 0.8968]}, "cm": [[380, 1, 3, 7, 0, 0, 75, 0, 1, 0], [0, 483, 1, 9, 0, 0, 2, 0, 0, 0], [9, 0, 377, 4, 44, 0, 71, 0, 2, 0], [15, 0, 3, 497, 15, 0, 13, 0, 0, 0], [0, 0, 23, 7, 408, 0, 40, 0, 2, 0], [0, 0, 0, 0, 0, 493, 0, 5, 1, 9], [29, 0, 25, 9, 23, 0, 433, 0, 5, 0], [0, 0, 0, 0, 0, 8, 0, 472, 1, 17], [1, 0, 1, 0, 3, 1, 6, 3, 461, 0], [0, 0, 0, 0, 0, 4, 0, 18, 0, 480]]};
+const ZOO = {"基准": {"train": [0.4846, 0.352, 0.3094, 0.2847, 0.2653, 0.2505, 0.2334, 0.217, 0.2075, 0.1947, 0.1831, 0.1713, 0.1639, 0.1554, 0.1455, 0.1385, 0.1328, 0.1259, 0.1168, 0.11, 0.1083, 0.1022, 0.098, 0.0957, 0.0885, 0.0831, 0.0796, 0.0833, 0.0812, 0.072], "val": [0.4, 0.3716, 0.3452, 0.3248, 0.3472, 0.3354, 0.3285, 0.3276, 0.3647, 0.334, 0.3589, 0.3467, 0.3483, 0.3754, 0.3742, 0.3959, 0.4031, 0.41, 0.4211, 0.4647, 0.4721, 0.4716, 0.4587, 0.4593, 0.4501, 0.4698, 0.5325, 0.5204, 0.5339, 0.5493]}, "过拟合": {"train": [1.106, 0.6601, 0.4833, 0.3892, 0.3342, 0.3121, 0.2466, 0.2173, 0.2054, 0.1597, 0.1354, 0.119, 0.1342, 0.113, 0.1202, 0.0957, 0.0699, 0.1072, 0.1434, 0.0907, 0.0755, 0.0706, 0.0511, 0.0323, 0.0257, 0.0193, 0.0251, 0.0395, 0.017, 0.0157], "val": [0.7955, 0.601, 0.5188, 0.5215, 0.5493, 0.498, 0.5226, 0.5343, 0.5691, 0.5815, 0.5847, 0.613, 0.6409, 0.6866, 0.708, 0.631, 0.7375, 0.697, 0.6393, 0.7211, 0.8241, 0.7495, 0.7538, 0.771, 0.8535, 0.8291, 0.8479, 0.7898, 0.8472, 0.8974]}, "学习率太大": {"train": [2.299, 0.9144, 0.759, 0.8454, 1.0837, 1.362, 1.0348, 1.1573, 1.053, 1.2599, 1.5215, 1.6241, 1.5653, 2.6013, 1.9176, 1.7894, 1.7316, 1.9199, 1.8621, 1.7695, 1.7523, 1.7388, 1.773, 1.7561, 1.715, 1.7592, 1.7292, 1.72, 1.694, 1.6833], "val": [0.9673, 0.7822, 0.8168, 0.9617, 1.1022, 1.7261, 0.9672, 1.205, 1.7782, 1.1157, 1.6546, 1.5591, 1.5512, 2.3502, 1.822, 1.6877, 1.7573, 1.7167, 1.685, 1.7133, 1.7003, 1.6866, 1.7096, 1.7332, 1.6923, 1.6746, 1.6712, 1.7139, 1.6549, 1.6286]}, "学习率太小": {"train": [2.2659, 2.1636, 2.046, 1.9157, 1.7805, 1.649, 1.527, 1.4169, 1.3193, 1.2338, 1.1597, 1.0957, 1.0404, 0.9926, 0.9509, 0.9142, 0.8818, 0.8532, 0.8278, 0.8051, 0.7846, 0.7663, 0.7498, 0.7348, 0.721, 0.7084, 0.6968, 0.6861, 0.6763, 0.6671], "val": [2.2154, 2.1047, 1.9789, 1.8437, 1.7086, 1.5811, 1.465, 1.3618, 1.2711, 1.1921, 1.1239, 1.0654, 1.015, 0.9713, 0.9332, 0.8994, 0.8696, 0.8433, 0.8199, 0.7989, 0.7799, 0.7629, 0.7476, 0.7334, 0.7207, 0.709, 0.698, 0.6879, 0.6788, 0.67]}};
+V.ready(function () {
+  const top0 = row => { row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0"; return row; };
+  const CLS = ["T恤", "裤子", "套头衫", "连衣裙", "外套", "凉鞋", "衬衫", "运动鞋", "包", "短靴"];
+
+  V.chapterMap("#map", { w: 860, h: 230,
+    groups: [{ x: 8, y: 10, w: 400, h: 210, label: "跑起来" }, { x: 420, y: 10, w: 432, h: 210, label: "看明白" }],
+    nodes: [
+      { s: 1, x: 110, y: 70, t: "五步核心", w: 150, cls: "accent" },
+      { s: 2, x: 300, y: 70, t: "epoch 与 step", w: 160 },
+      { s: 3, x: 205, y: 165, t: "验证", w: 150, cls: "accent" },
+      { s: 4, x: 530, y: 70, t: "分类指标", w: 150 },
+      { s: 5, x: 530, y: 165, t: "训练曲线", w: 150 },
+      { s: 6, x: 740, y: 115, t: "故障排查", w: 160 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 1, b: 3 }, { a: 3, b: 4 }, { a: 3, b: 5 }, { a: 5, b: 6 }, { a: 4, b: 6, dash: true }]
+  });
+
+  /* 1 训练循环 */
+  (function () {
+    const host = V.$("#viz-loop");
+    const D = V.diagram(host, { w: 900, h: 260,
+      nodes: [
+        { id: "b", x: 90, y: 130, w: 130, h: 50, label: "取一批", sub: "x, y" },
+        { id: "f", x: 260, y: 50, w: 130, h: 50, label: "1 前向", sub: "logits = model(x)" },
+        { id: "l", x: 450, y: 50, w: 130, h: 50, label: "2 损失", sub: "loss_fn(logits, y)" },
+        { id: "z", x: 540, y: 130, w: 130, h: 50, label: "3 清零", sub: "opt.zero_grad()" },
+        { id: "k", x: 450, y: 210, w: 130, h: 50, label: "4 反向", sub: "loss.backward()" },
+        { id: "u", x: 260, y: 210, w: 130, h: 50, label: "5 更新", sub: "opt.step()" }
+      ],
+      edges: [{ a: "b", b: "f" }, { a: "f", b: "l" }, { a: "l", b: "z" }, { a: "z", b: "k" }, { a: "k", b: "u" }, { a: "u", b: "b", dash: true }]
+    });
+    const side = V.g(D.svg);
+    const ST = [
+      { on: "b", p: "θ", g: "None", L: "—", t: "从 DataLoader 取出一批 128 张图片和标签，搬到 GPU。" },
+      { on: "f", p: "θ", g: "None", L: "—", t: "前向：模型算出 (128, 10) 的 logits。同时 autograd 记下计算图。" },
+      { on: "l", p: "θ", g: "None", L: "0.41", t: "损失：交叉熵把 128 个样本的误差平均成一个数。" },
+      { on: "z", p: "θ", g: "None", L: "0.41", t: "清零：把上一步留下的梯度扔掉（设为 None），免得累加。" },
+      { on: "k", p: "θ", g: "∂L/∂θ", L: "0.41", t: "反向：沿计算图算出损失对每个参数的梯度，存进 .grad。计算图随即释放。" },
+      { on: "u", p: "θ − lr·Δ", g: "∂L/∂θ", L: "0.41", t: "更新：优化器按自己的规则（这里是 Adam）用梯度修改参数。然后回到第一步取下一批。" }
+    ];
+    V.stepper(host, { steps: ST.map(s => ({ ...s, text: s.t })), auto: 1600, render(st) {
+      Object.keys(D.nodes).forEach(id => D.set(id, id === st.on ? "hl" : null));
+      V.clear(side);
+      const x0 = 680;
+      V.text(side, x0, 40, "此时的状态", "sm b", "start");
+      [["参数", st.p], ["参数的 .grad", st.g], ["loss", st.L]].forEach(([k, v], i) => {
+        V.text(side, x0, 80 + i * 44, k, "xs mute", "start");
+        V.text(side, x0, 98 + i * 44, v, "sm b mono", "start");
+      });
+    } });
+  })();
+
+  /* 2 epoch / step */
+  (function () {
+    const host = V.$("#viz-epoch");
+    const row = top0(V.controls(host));
+    let bs = 128;
+    const opts = [16, 32, 64, 128, 256, 512, 1024, 2048];
+    V.seg(row, opts.map(v => [String(v), "批大小 " + v]), "128", v => { bs = +v; draw(); });
+    const svg = V.svg(host, 900, 150), out = V.stepText(host);
+    function draw() {
+      V.clear(svg); const g = V.g(svg);
+      const N = 55000, steps = Math.ceil(N / bs), W = 840;
+      V.text(g, 30, 18, "一个 epoch = 55,000 条，按批切开（每一小段是一批）", "sm b", "start");
+      const n = Math.min(steps, 220), w = W / steps;
+      if (steps <= 220) for (let k = 0; k < steps; k++) V.s("rect", { x: 30 + k * w, y: 32, width: Math.max(0.6, w - (w > 3 ? 1.5 : 0.3)), height: 36, rx: w > 6 ? 2 : 0, class: k === steps - 1 && N % bs ? "v-fill-2" : "v-fill-1" }, g);
+      else { V.s("rect", { x: 30, y: 32, width: W, height: 36, class: "v-fill-1", style: "opacity:.75" }, g); V.text(g, 30 + W / 2, 50, `${steps} 批，太细画不出来`, "sm b", "middle", { style: "fill:#fff" }); }
+      const last = N % bs;
+      V.text(g, 30, 92, `每个 epoch ${steps} 步` + (last ? `（最后一批只有 ${last} 条）` : ""), "sm mono", "start");
+      V.text(g, 30, 118, `15 个 epoch 共 ${(steps * 15).toLocaleString()} 次参数更新`, "sm mono", "start");
+      out.innerHTML = bs <= 32 ? "批很小：更新很频繁，但每次的梯度噪声大，GPU 也吃不饱，一个 epoch 反而更慢。" : bs >= 1024 ? "批很大：每次梯度很准、GPU 利用率高，但每个 epoch 只更新寥寥几次，通常要配合更大的学习率和预热。" : "中等批大小是常见的折中。本章用的就是 128。";
+    }
+    draw();
+  })();
+
+  /* 3 真实曲线 */
+  (function () {
+    const host = V.$("#viz-curve");
+    const row = top0(V.controls(host));
+    const box = V.h("div"); host.appendChild(box);
+    let C, k = "loss";
+    V.seg(row, [["loss", "损失"], ["acc", "准确率"]], k, v => { k = v; draw(); });
+    const ep = V.range(1, 16);
+    function draw() {
+      const H = TL.hist;
+      const ser = k === "loss" ? [{ name: "训练损失", slot: 1, pts: ep.map((e, i) => [e, H.train_loss[i]]), marks: ep.map((e, i) => [e, H.train_loss[i]]) }, { name: "验证损失", slot: 2, pts: ep.map((e, i) => [e, H.val_loss[i]]), marks: ep.map((e, i) => [e, H.val_loss[i]]) }]
+        : [{ name: "训练准确率", slot: 1, pts: ep.map((e, i) => [e, H.train_acc[i]]), marks: ep.map((e, i) => [e, H.train_acc[i]]) }, { name: "验证准确率", slot: 2, pts: ep.map((e, i) => [e, H.val_acc[i]]), marks: ep.map((e, i) => [e, H.val_acc[i]]) }];
+      V.clear(box); box.innerHTML = "";
+      C = V.chart(box, { w: 860, h: 290, x: { min: 1, max: 15, label: "epoch", ticks: [1, 3, 5, 7, 9, 11, 13, 15] },
+        y: k === "loss" ? { min: 0.1, max: 0.5, label: "交叉熵损失", ticks: [0.1, 0.2, 0.3, 0.4, 0.5], tipFmt: v => v.toFixed(3) } : { min: 0.8, max: 0.95, label: "准确率", ticks: [0.8, 0.85, 0.9, 0.95], tipFmt: v => (v * 100).toFixed(1) + "%" }, series: ser });
+    }
+    draw();
+  })();
+
+  /* 4 混淆矩阵 */
+  (function () {
+    const host = V.$("#viz-cm");
+    const cm = TL.cm, svg = V.svg(host, 760, 470), g = V.g(svg);
+    const x0 = 120, y0 = 70, c = 36;
+    const tip = V.h("div", { class: "v-tip" }); host.style.position = "relative"; host.appendChild(tip);
+    V.text(g, x0 + 5 * c, 18, "预测类别 →", "sm b");
+    V.text(g, 20, y0 + 5 * c, "真实类别 ↓", "sm b", "middle", { transform: `rotate(-90 20 ${y0 + 5 * c})` });
+    CLS.forEach((n, i) => { V.text(g, x0 + i * c + c / 2, y0 - 12, n, "xs", "middle", { transform: `rotate(-40 ${x0 + i * c + c / 2} ${y0 - 12})` }); V.text(g, x0 - 8, y0 + i * c + c / 2, n, "xs", "end"); });
+    const mx = 100;
+    cm.forEach((r, i) => r.forEach((v, j) => {
+      const t = i === j ? 0.35 + v / 500 * 0.6 : Math.min(1, v / mx);
+      const rect = PT.heatCell(g, x0 + j * c, y0 + i * c, c - 2, c - 2, i === j ? Math.min(1, v / 500) : t, i === j ? "--blue" : "--orange");
+      if (v > 0) V.text(g, x0 + j * c + c / 2 - 1, y0 + i * c + c / 2 - 1, v, "xs mono", "middle", { style: (i === j && v > 300) || (i !== j && v > 50) ? "fill:#fff" : "" });
+      rect.addEventListener("mouseenter", () => { tip.innerHTML = `真实 <b>${CLS[i]}</b>，预测 <b>${CLS[j]}</b>：${v} 张`; tip.style.left = (x0 + j * c) / 760 * svg.getBoundingClientRect().width + "px"; tip.style.top = ((y0 + i * c) / 470 * svg.getBoundingClientRect().height + 50) + "px"; tip.classList.add("show"); });
+      rect.addEventListener("mouseleave", () => tip.classList.remove("show"));
+    }));
+    V.text(g, 520, 120, "对角线（蓝）：预测正确", "xs", "start");
+    V.text(g, 520, 140, "非对角线（橙）：错误，越深越多", "xs", "start");
+    V.text(g, 520, 180, "上半身衣服互相混淆：", "xs b", "start");
+    V.text(g, 520, 198, "T恤 → 衬衫 75，套头衫 → 衬衫 71，", "xs", "start");
+    V.text(g, 520, 216, "套头衫 → 外套 44，外套 → 衬衫 40", "xs", "start");
+    V.text(g, 520, 256, "鞋子之间也有少量混淆：", "xs b", "start");
+    V.text(g, 520, 274, "运动鞋 → 短靴 17，短靴 → 运动鞋 18", "xs", "start");
+  })();
+
+  /* 4 阈值 */
+  (function () {
+    const host = V.$("#viz-thresh");
+    const row = top0(V.controls(host));
+    let seed = 7; const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+    const gauss = () => Math.sqrt(-2 * Math.log(rnd())) * Math.cos(2 * Math.PI * rnd());
+    const neg = V.range(950).map(() => V.clamp(0.3 + 0.13 * gauss(), 0.001, 0.999)), pos = V.range(50).map(() => V.clamp(0.66 + 0.13 * gauss(), 0.001, 0.999));
+    let th = 0.5;
+    V.slider(row, "阈值", 0.05, 0.95, th, 0.01, v => { th = +v; draw(); }, v => (+v).toFixed(2));
+    const svg = V.svg(host, 900, 270), out = V.stepText(host);
+    const bins = 30, hist = arr => { const h = Array(bins).fill(0); arr.forEach(v => h[Math.min(bins - 1, Math.floor(v * bins))]++); return h; };
+    const hn = hist(neg), hp = hist(pos);
+    function draw() {
+      V.clear(svg); const g = V.g(svg);
+      const x0 = 40, W = 520, base = 220, sx = v => x0 + v * W, mxN = Math.max(...hn);
+      hn.forEach((c, i) => V.s("rect", { x: sx(i / bins) + 1, y: base - c / mxN * 170, width: W / bins - 2, height: c / mxN * 170, style: "fill:var(--text-3);opacity:.55" }, g));
+      hp.forEach((c, i) => V.s("rect", { x: sx(i / bins) + 1, y: base - c / mxN * 170 * 6, width: W / bins - 2, height: c / mxN * 170 * 6, style: "fill:var(--orange);opacity:.85" }, g));
+      V.s("line", { x1: x0, x2: x0 + W, y1: base, y2: base, cls: "v-axis" }, g);
+      [0, 0.25, 0.5, 0.75, 1].forEach(v => V.text(g, sx(v), base + 14, v, "xs mono mute"));
+      V.text(g, x0 + W / 2, base + 34, "患病分数（病人的柱子放大了 6 倍，否则看不见）", "xs mute");
+      V.s("line", { x1: sx(th), x2: sx(th), y1: 30, y2: base, cls: "v-line hl" }, g);
+      V.text(g, sx(th) + 4, 30, "阈值 " + th.toFixed(2), "xs b hl", "start");
+      const TP = pos.filter(v => v >= th).length, FN = 50 - TP, FP = neg.filter(v => v >= th).length, TN = 950 - FP;
+      const P = TP + FP ? TP / (TP + FP) : 0, R = TP / 50, F1 = P + R ? 2 * P * R / (P + R) : 0, A = (TP + TN) / 1000;
+      const cx = 620, cy = 40, cw = 112;
+      V.text(g, cx + cw, cy - 18, "预测患病　　预测健康", "xs mute");
+      [["真实患病", TP, FN, "ok", "bad"], ["真实健康", FP, TN, "bad", "ok"]].forEach(([n, a, b, ca, cb], i) => {
+        V.text(g, cx - 6, cy + i * 56 + 26, n, "xs", "end");
+        V.rect(g, cx, cy + i * 56, cw - 4, 52, ca, 6); V.text(g, cx + cw / 2 - 2, cy + i * 56 + 26, a, "b mono");
+        V.rect(g, cx + cw, cy + i * 56, cw - 4, 52, cb, 6); V.text(g, cx + cw * 1.5 - 2, cy + i * 56 + 26, b, "b mono");
+      });
+      [["准确率", A], ["召回率", R], ["精确率", P], ["F1", F1]].forEach(([n, v], i) => { V.text(g, cx, 176 + i * 22, n, "sm", "start"); V.text(g, cx + 70, 176 + i * 22, (v * 100).toFixed(1) + "%", "sm b mono", "start"); });
+      out.innerHTML = `阈值 ${th.toFixed(2)}：找出了 ${TP} / 50 个病人（召回率 ${(R * 100).toFixed(0)}%），判为患病的 ${TP + FP} 人里有 ${TP} 个真病人（精确率 ${(P * 100).toFixed(0)}%）。准确率 ${(A * 100).toFixed(1)}%` + (A >= 0.95 && R < 0.5 ? "，看起来很高，却漏掉了大半病人。" : "。") + " 阈值调到 0.95 以上时，模型几乎总说“健康”，准确率接近 95%，召回率接近 0。";
+    }
+    draw();
+  })();
+
+  /* 5 曲线图鉴 */
+  (function () {
+    const host = V.$("#viz-zoo");
+    const row = top0(V.controls(host));
+    const box = V.h("div"); host.appendChild(box);
+    const NOTE = {
+      "基准": "全部 55,000 条数据。训练损失持续下降；验证损失在第 4 个 epoch 达到最低 0.325 后开始回升，到第 30 个 epoch 是 0.549：训练太久，开始过拟合。",
+      "过拟合": "只用 2,000 条训练数据、隐藏层加宽到 1024。训练损失降到 0.016，几乎把训练集背了下来；验证损失第 6 个 epoch 后一路上涨到 0.897。两条曲线之间的差距就是过拟合的程度。",
+      "学习率太大": "Adam 学习率 0.05（基准的 50 倍）。训练损失从 2.3 出发只降到 1.68，而且忽上忽下：每一步都迈过了头。",
+      "学习率太小": "学习率 1e-6（基准的千分之一）。两条曲线几乎重合、缓慢地往下走，30 个 epoch 后损失仍有 0.67，还远没学完。这是“欠拟合”的一种：不是模型不行，是还没训练够。"
+    };
+    let k = "基准";
+    V.seg(row, Object.keys(ZOO).map(n => [n, n]), k, v => { k = v; draw(); });
+    const out = V.stepText(host);
+    const ep = V.range(1, 31);
+    function draw() {
+      box.innerHTML = "";
+      const z = ZOO[k];
+      V.chart(box, { w: 860, h: 290, x: { min: 1, max: 30, label: "epoch", ticks: [1, 5, 10, 15, 20, 25, 30] }, y: { min: 0, max: 2.4, label: "损失", ticks: [0, 0.4, 0.8, 1.2, 1.6, 2.0, 2.4], tipFmt: v => v.toFixed(3) },
+        series: [{ name: "训练损失", slot: 1, pts: ep.map((e, i) => [e, z.train[i]]) }, { name: "验证损失", slot: 2, dash: true, pts: ep.map((e, i) => [e, z.val[i]]) }] });
+      out.innerHTML = `<b>${k}</b>：${NOTE[k]}`;
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 6 章 工程化：让程序可靠 · 程序设计 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="01" data-chapter="6">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">程序设计：Python 与 C++ · 第 6 章</p>
+  <h1>工程化：让程序可靠</h1>
+  <p class="lead">“在我电脑上能跑”和“可以交给别人用”之间，隔着一整套工程实践：代码怎样被构建、依赖怎样隔离、出错时怎样报告、怎样证明它是对的、坏了怎样定位、慢了怎样找原因。这一章把这些工具串成一条工作流。</p>
+  <p class="question"><b>核心问题</b>程序能跑通之后，怎样保证它正确、可维护、够快？</p>
+  <div class="chips"><span class="chip">约 80 分钟</span><span class="chip">7 节</span><span class="chip">交互：构建流水线 · 异常展开 · 二分定位 · 性能剖析</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>C++ 的构建：预处理、编译、链接</h2>
+<div class="key">一个 C++ 程序从源码到可执行文件要经过四步：<b>预处理</b>（展开 #include 和宏）→ <b>编译</b>（每个 .cpp 单独翻译成目标文件 .o）→ <b>链接</b>（把所有 .o 和库拼起来，填上跨文件的函数地址）。每一步会报不同的错，认出是哪一步的错，就知道往哪里找。</div>
+<p>大程序会拆成多个文件。约定是：<b>头文件</b>（.h）放<b>声明</b>——告诉编译器“有这么个函数，签名是这样”；<b>源文件</b>（.cpp）放<b>定义</b>——函数的具体实现。</p>
+<div class="code-pair">
+<pre data-lang="cpp" data-title="stats.h">
+#pragma once                     // 防止同一头文件被重复包含
+#include &lt;vector&gt;
+double average(const std::vector&lt;int&gt;&amp; xs);   // 声明
+</pre>
+<pre data-lang="cpp" data-title="stats.cpp">
+#include "stats.h"
+double average(const std::vector&lt;int&gt;&amp; xs) { // 定义
+    if (xs.empty()) return 0.0;
+    long long t = 0;
+    for (int x : xs) t += x;
+    return double(t) / xs.size();
+}
+</pre>
+</div>
+<pre data-lang="cpp" data-title="main.cpp">
+#include &lt;iostream&gt;
+#include "stats.h"                // 只需要知道声明，就能编译对 average 的调用
+int main() { std::cout &lt;&lt; average({90, 80, 70}) &lt;&lt; "\n"; }
+</pre>
+<pre data-lang="sh">
+g++ -std=c++17 -Wall -c stats.cpp -o stats.o     # 只编译，不链接
+g++ -std=c++17 -Wall -c main.cpp  -o main.o
+g++ main.o stats.o -o app                        # 链接
+</pre>
+<div class="viz" id="viz-build">
+  <p class="viz-title">构建流水线</p>
+  <p class="viz-hint">点击任意阶段，看它做什么、产出什么、典型错误长什么样。</p>
+</div>
+<p>“每个 .cpp 单独编译”带来了<b>增量构建</b>：只改了 stats.cpp，就只需重新编译它，再重新链接。项目大了，手敲命令不现实，于是有了构建系统：<b>Make</b> 根据文件修改时间决定重编哪些；<b>CMake</b> 描述项目结构，再生成 Make 或 Visual Studio 的工程文件，是 C++ 事实上的标准。</p>
+<details class="deep"><summary>声明与定义、ODR，以及为什么需要 #pragma once</summary><div class="body">
+<p>#include 就是“把那个文件的内容原样粘贴到这里”。如果 a.h 和 b.h 都 include 了 c.h，main.cpp 又 include 了 a.h 和 b.h，c.h 的内容就会出现两次，其中的类定义重复，编译失败。<code>#pragma once</code>（或传统的 <code>#ifndef X_H / #define X_H / #endif</code> 头文件保护）保证一个头文件在同一个 .cpp 里只展开一次。</p>
+<p><b>单一定义规则（ODR）</b>：一个函数可以声明很多次，但在整个程序中只能定义一次。如果把函数定义直接写在头文件里，而这个头文件被两个 .cpp 包含，链接时就会报 “multiple definition”。解决办法是在头文件里只放声明，或把函数标为 <code>inline</code>（类内定义的成员函数和模板默认就是 inline 的）。</p>
+</div></details>
+</section>
+
+<section class="sec">
+<h2>Python 的模块搜索与虚拟环境</h2>
+<div class="key"><code>import x</code> 时，Python 按 <code>sys.path</code> 列表里的目录依次寻找 x。第三方包装在解释器的 <code>site-packages</code> 目录。<b>虚拟环境</b>为每个项目创建独立的 site-packages，使不同项目可以使用不同版本的同一个包，互不干扰。</div>
+<div class="viz" id="viz-venv">
+  <p class="viz-title">没有虚拟环境 vs 有虚拟环境</p>
+  <p class="viz-hint">项目 A 需要 numpy 1.x，项目 B 需要 numpy 2.x。</p>
+</div>
+<pre data-lang="sh">
+python -m venv .venv                  # 在项目目录创建虚拟环境
+.venv\Scripts\activate                # Windows 激活（Linux/macOS：source .venv/bin/activate）
+pip install numpy==1.26.4             # 只装进这个项目的环境
+pip freeze &gt; requirements.txt         # 记录当前所有依赖的确切版本
+pip install -r requirements.txt       # 别人据此重建完全相同的环境
+</pre>
+<p>激活虚拟环境只是把 <code>.venv</code> 里的 python 和 pip 放到 PATH 最前面。不激活也可以直接用 <code>.venv\Scripts\python.exe</code> 运行。现代工具 <b>uv</b>、<b>Poetry</b> 把“建环境、装依赖、锁版本”合成一步，原理相同。</p>
+<div class="warn">“ModuleNotFoundError”最常见的原因：包装在了另一个 Python 里。用 <code>python -m pip install x</code> 代替 <code>pip install x</code>，保证 pip 属于你正在用的那个 python；用 <code>python -c "import sys; print(sys.executable)"</code> 确认是哪个解释器。</div>
+</section>
+
+<section class="sec">
+<h2>错误处理：异常与返回值</h2>
+<div class="key">函数无法完成承诺的事时，要把错误<b>报告</b>给调用者。<b>异常</b>会沿调用栈向上传播，直到遇到能处理它的 <code>try/except</code>（C++ 为 <code>try/catch</code>），中间经过的函数自动退出；没人处理就终止程序。另一种方式是用<b>返回值</b>表示失败（None、<code>std::optional</code>、错误码）。</div>
+<div class="viz" id="viz-unwind">
+  <p class="viz-title">异常沿调用栈展开</p>
+  <p class="viz-hint">load_config 读文件失败抛出异常；中间的 parse 不处理，异常继续向上，直到 main 的 except 接住。</p>
+</div>
+<pre data-lang="py">
+def load(path):
+    try:
+        f = open(path, encoding="utf-8")
+    except FileNotFoundError:          # 只捕获你预料到并知道怎样处理的异常
+        return None
+    try:
+        return f.read()
+    finally:                           # 无论成功、失败、return，finally 都会执行
+        f.close()                      # （实际中用 with 更简洁）
+</pre>
+<h3>什么时候用异常，什么时候用返回值</h3>
+<table>
+  <thead><tr><th>情形</th><th>建议</th><th>例子</th></tr></thead>
+  <tbody>
+    <tr><td>调用者违反了前置条件（程序 bug）</td><td>抛异常，或 assert，尽早失败</td><td>负数开平方、下标越界</td></tr>
+    <tr><td>外部环境的失败，无法在本层处理</td><td>抛异常，让能处理的上层决定</td><td>文件不存在、网络断开</td></tr>
+    <tr><td>“没有结果”是正常、常见的情况</td><td>返回 None / <code>std::optional</code></td><td>字典里查不到键、字符串里找不到子串</td></tr>
+  </tbody>
+</table>
+<div class="warn" data-label="易错 · 吞掉异常"><code>except: pass</code> 或 <code>except Exception: pass</code> 会把所有错误（包括你的 bug）悄悄吞掉，程序带着错误状态继续运行，最后在一个完全无关的地方出现奇怪结果。只捕获具体的异常类型；确实需要兜底时，至少把异常记录到日志里。</div>
+<p>C++ 的异常配合 RAII 才安全：栈展开时每个被退出的作用域里的局部对象都会被析构，文件、锁、内存都会被正确释放（第 4 章）。很多 C++ 项目（游戏、嵌入式）出于性能和可预测性的考虑禁用异常，改用 <code>std::optional</code>、<code>std::expected</code>（C++23）或错误码。</p>
+</section>
+
+<section class="sec">
+<h2>测试：把需求写成可执行的检查</h2>
+<div class="key"><b>测试</b>是一段调用你的代码、检查结果是否符合预期的程序。好的测试覆盖<b>正常情况、边界情况、错误情况</b>，能一键运行，失败时清楚指出哪里错了。有了测试，修改代码时才敢放手——测试会告诉你有没有改坏别的东西。</div>
+<pre data-lang="py" data-title="test_stats.py（pytest）">
+import pytest
+from stats import average
+
+def test_normal():
+    assert average([90, 80, 70]) == 80
+
+def test_single():
+    assert average([5]) == 5
+
+def test_empty_returns_zero():          # 边界：空输入
+    assert average([]) == 0
+
+def test_float_result():
+    assert average([1, 2]) == pytest.approx(1.5)   # 浮点数不用 ==
+
+def test_rejects_non_numbers():         # 错误情况
+    with pytest.raises(TypeError):
+        average(["a", "b"])
+</pre>
+<pre data-lang="out">
+$ pytest -q
+.....                                                       [100%]
+5 passed in 0.02s
+</pre>
+<p>pytest 会自动找到所有 <code>test_</code> 开头的函数并运行。设计测试用例的方法：</p>
+<ul>
+  <li><b>等价类</b>：把输入分成几类，每类挑一个代表（正常列表、单元素、空列表、非法元素）。</li>
+  <li><b>边界值</b>：bug 最爱躲在边界——0、1、最大值、刚好越界的值、空字符串。</li>
+  <li><b>回归测试</b>：每修复一个 bug，先写一个能重现它的测试，看它失败，再修复，看它通过。这个 bug 就永远不会悄悄回来。</li>
+</ul>
+<div class="compare">
+  <div><h4>单元测试</h4><p>测一个函数或类，不碰网络、数据库、文件。快（毫秒级），数量最多。</p></div>
+  <div><h4>集成测试</h4><p>测几个模块连起来是否能协作，比如真的写一次数据库再读出来。慢一些，数量少一些。</p></div>
+  <div><h4>端到端测试</h4><p>像用户一样操作整个系统。最接近真实，但最慢、最脆弱，只覆盖关键流程。</p></div>
+</div>
+</section>
+
+<section class="sec">
+<h2>调试：从现象定位原因</h2>
+<div class="key">调试是一个<b>缩小范围</b>的过程：先稳定复现，再提出假设、设计能推翻假设的实验。最有力的工具是<b>二分</b>——在输入、代码位置或版本历史上折半，每次排除一半可能性。</div>
+<ol>
+  <li><b>稳定复现</b>：找到一个能让 bug 必然出现的最小输入。不能复现的 bug 几乎无法修。</li>
+  <li><b>读错误信息</b>：traceback 的最后一行和它指向的位置（第 1 章）。</li>
+  <li><b>观察状态</b>：在可疑位置检查变量的实际值，和你以为的值对比。第一个“不一样”的地方，离 bug 就很近了。</li>
+  <li><b>二分</b>：代码太长就在中间打印状态，看错误发生在前半还是后半；输入太大就切一半试；不知道是哪次修改引入的，就在版本历史上二分（<code>git bisect</code>）。</li>
+</ol>
+<div class="viz" id="viz-bisect">
+  <p class="viz-title">二分定位：16 次提交里，是哪一次引入了 bug？</p>
+  <p class="viz-hint">已知第 1 次提交正常、第 16 次有 bug。每次测试中间那个版本，排除一半。</p>
+</div>
+<h3>调试器</h3>
+<p>print 调试简单直接，但每看一个变量就要改一次代码重跑。<b>调试器</b>可以让程序在指定行暂停，随意查看所有变量、一行一行执行：</p>
+<table>
+  <thead><tr><th>操作</th><th>pdb（Python）</th><th>gdb（C++）</th><th>VS Code</th></tr></thead>
+  <tbody>
+    <tr><td>在某行暂停</td><td>代码中写 <code>breakpoint()</code></td><td><code>break file.cpp:12</code></td><td>点击行号左侧</td></tr>
+    <tr><td>执行下一行（不进函数）</td><td><code>n</code></td><td><code>next</code></td><td>F10</td></tr>
+    <tr><td>进入函数</td><td><code>s</code></td><td><code>step</code></td><td>F11</td></tr>
+    <tr><td>继续运行到下一个断点</td><td><code>c</code></td><td><code>continue</code></td><td>F5</td></tr>
+    <tr><td>查看变量 / 调用栈</td><td><code>p x</code> / <code>w</code></td><td><code>print x</code> / <code>bt</code></td><td>左侧面板</td></tr>
+  </tbody>
+</table>
+<div class="tip">C++ 用调试器之前，编译时加 <code>-g</code>（生成调试信息）并用 <code>-O0</code>（关闭优化），否则变量可能被优化掉、执行顺序和源码对不上。</div>
+</section>
+
+<section class="sec">
+<h2>日志：给运行过程留下线索</h2>
+<div class="key"><b>日志</b>是程序运行时留下的结构化记录。和 print 相比，日志有<b>级别</b>（可以只看警告以上）、带时间和来源、可以写到文件，并且不用删就能上线。程序在服务器上出问题时，日志往往是唯一的线索。</div>
+<pre data-lang="py">
+import logging
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("grades")
+
+def load_scores(path):
+    log.info("读取 %s", path)
+    scores = []
+    for n, line in enumerate(open(path), 1):
+        try:
+            scores.append(int(line))
+        except ValueError:
+            log.warning("第 %d 行不是整数，已跳过: %r", n, line.strip())
+    log.debug("共读取 %d 个分数", len(scores))   # INFO 级别下不输出
+    return scores
+</pre>
+<pre data-lang="out">
+2026-12-23 10:15:02,118 INFO grades: 读取 scores.txt
+2026-12-23 10:15:02,119 WARNING grades: 第 3 行不是整数，已跳过: 'abc'
+</pre>
+<table>
+  <thead><tr><th>级别</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>DEBUG</code></td><td>开发时的详细内部状态</td></tr>
+    <tr><td><code>INFO</code></td><td>正常的关键事件：启动、读取了什么、完成了什么</td></tr>
+    <tr><td><code>WARNING</code></td><td>意外但能继续：跳过了坏数据、用了默认值</td></tr>
+    <tr><td><code>ERROR</code></td><td>某个操作失败了</td></tr>
+    <tr><td><code>CRITICAL</code></td><td>程序无法继续</td></tr>
+  </tbody>
+</table>
+<p>好日志的标准：只看日志就能回答“发生了什么、在处理哪条数据、为什么失败”。记录<b>上下文</b>（文件名、行号、ID），不要记录密码和个人隐私。</p>
+</section>
+
+<section class="sec">
+<h2>性能：先测量，再优化</h2>
+<div class="key">直觉对性能的判断常常是错的。优化之前先<b>测量</b>：用计时确认到底有多慢，用<b>剖析器</b>（profiler）找出时间花在哪里。通常 80% 的时间花在 20%（甚至更少）的代码上，只优化那一小块。算法层面的改进（O(n²) → O(n log n)）往往比任何微调都有效。</div>
+<pre data-lang="py">
+import timeit
+setup = "data = list(range(10000)); s = set(data)"
+print(timeit.timeit("9999 in data", setup, number=1000))   # 约 0.05 s
+print(timeit.timeit("9999 in s",    setup, number=1000))   # 约 0.00002 s
+</pre>
+<pre data-lang="sh">
+python -m cProfile -s cumtime report.py      # 按累计时间排序，列出每个函数的耗时
+</pre>
+<div class="viz" id="viz-prof">
+  <p class="viz-title">剖析结果：时间花在哪里</p>
+  <p class="viz-hint">一个生成成绩报告的程序（示意数据）。条的长度是该函数自身耗时占总时间的比例。</p>
+</div>
+<p>这份结果说明：花三天把 <code>format_row</code> 优化快一倍，总时间只减少 4%；而 <code>find_student</code> 在列表里线性查找，换成字典后可能省掉 70% 的时间。几条原则：</p>
+<ul>
+  <li><b>先保证正确</b>，有测试保护，再优化。</li>
+  <li>每次只改一处，改完重新测量，确认真的变快了。</li>
+  <li>测量要用真实规模的数据；小数据上的结论常常不成立。</li>
+  <li>Python 中最有效的优化顺序：换算法/数据结构 → 用内置函数和 NumPy 向量化 → 把热点改写成 C/C++ 扩展。</li>
+</ul>
+<p>为什么同样的算法 C++ 比 Python 快几十倍、为什么按行遍历二维数组比按列快——这些硬件层面的原因，在「计算机组成」第 4、5 章揭晓。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>C++ 构建</b>预处理 → 编译（每个 .cpp 独立）→ 链接。头文件放声明、源文件放定义；undefined reference 是链接错误。</div>
+  <div><b>Python 环境</b>import 按 sys.path 查找；每个项目一个虚拟环境，requirements.txt 记录版本。</div>
+  <div><b>错误处理</b>异常沿调用栈传播直到被捕获；只捕获能处理的具体异常；“没有结果”可用返回值表示。</div>
+  <div><b>测试</b>正常、边界、错误三类用例；单元测试为主；每个 bug 配一个回归测试。</div>
+  <div><b>调试</b>复现 → 读错误 → 观察状态 → 二分缩小范围。调试器：断点、单步、查看变量与调用栈。</div>
+  <div><b>日志</b>分级、带上下文、可持久化，是线上问题的主要线索。</div>
+  <div><b>性能</b>先测量后优化；剖析找热点；算法改进收益最大。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>下面三条错误信息分别出现在构建的哪个阶段？各自最可能的原因是什么？<br>① <code>fatal error: stats.h: No such file or directory</code><br>② <code>error: 'averge' was not declared in this scope</code><br>③ <code>undefined reference to `average(std::vector&lt;int&gt; const&amp;)'</code> <span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>① 预处理：#include 的文件找不到，检查文件名、路径或 <code>-I</code> 选项。② 编译：使用了未声明的名字，这里是拼写错误（averge）。③ 链接：有声明、调用通过了编译，但链接时找不到定义——通常是忘了把 stats.cpp（或 stats.o）加入链接命令，或者定义的签名和声明不一致。</div></details></li>
+  <li><p>为第 2 章练习中的 <code>clamp(x, lo, hi)</code> 写一组 pytest 测试，至少覆盖：在区间内、低于下界、高于上界、恰好等于两个边界、lo &gt; hi 时应抛出 ValueError。然后修改 clamp 使所有测试通过。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="py">
+import pytest
+def clamp(x, lo, hi):
+    if lo &gt; hi:
+        raise ValueError("lo 不能大于 hi")
+    return max(lo, min(x, hi))
+
+@pytest.mark.parametrize("x, expected", [(5, 5), (-1, 0), (11, 10), (0, 0), (10, 10)])
+def test_clamp(x, expected):
+    assert clamp(x, 0, 10) == expected
+
+def test_bad_range():
+    with pytest.raises(ValueError):
+        clamp(1, 10, 0)
+</pre><code>parametrize</code> 让一组相似用例共用一个测试函数，失败时会分别报告是哪一组参数。</div></details></li>
+  <li><p>有 1024 次提交，已知第一个正常、最后一个有 bug。用二分法最多需要测试几次才能找到引入 bug 的那次提交？如果每次测试要 5 分钟，逐个测试最坏要多久？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>二分：log₂1024 = 10 次，约 50 分钟。逐个测试最坏 1023 次，约 85 小时。这就是 O(log n) 和 O(n) 的差距，「数据结构与算法」第 3 章会再次见到它。</div></details></li>
+  <li><p>下面的函数有什么问题？请改写。<pre data-lang="py">
+def read_age(text):
+    try:
+        age = int(text)
+        result = 100 / (age - 30)
+    except:
+        return 0
+    return result
+</pre><span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>裸 <code>except:</code> 把 ValueError（非整数）、ZeroDivisionError（age 为 30）以及任何其他 bug（甚至 Ctrl+C 产生的 KeyboardInterrupt）都吞掉了，并且返回一个看起来正常的 0，调用者无法区分“结果是 0”和“出错了”。应只捕获预期的异常，并把它们区分开：<pre data-lang="py">
+def read_age(text):
+    try:
+        age = int(text)
+    except ValueError:
+        raise ValueError(f"年龄必须是整数: {text!r}") from None
+    if age == 30:
+        return None            # 或抛出更具体的异常，视需求而定
+    return 100 / (age - 30)
+</pre></div></details></li>
+  <li><p>用 <code>cProfile</code> 剖析下面的程序，找出最耗时的函数并优化，使总时间降低到原来的 1/10 以下。<pre data-lang="py">
+import random
+ids = [random.randrange(10**6) for _ in range(20000)]
+queries = [random.randrange(10**6) for _ in range(20000)]
+def count_hits(ids, queries):
+    return sum(1 for q in queries if q in ids)
+print(count_hits(ids, queries))
+</pre><span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>剖析会显示几乎所有时间都在生成器表达式里——<code>q in ids</code> 对列表是线性扫描，总共约 2 万 × 2 万 = 4 亿次比较。改为 <code>ids_set = set(ids)</code> 后再判断 <code>q in ids_set</code>，总工作量降为约 4 万次，速度提升数百倍。这里的提升来自数据结构的选择，与任何“技巧”无关。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/test_scores.py">test_scores.py</a> <span class="muted">— pytest 测试示例</span></li>
+  <li><a href="代码示例/score_logging.py">score_logging.py</a> <span class="muted">— logging 的配置与级别</span></li>
+  <li><a href="代码示例/typed_scores.py">typed_scores.py</a> <span class="muted">— 类型注解与静态检查</span></li>
+  <li><a href="代码示例/measure.py">measure.py</a>、<a href="代码示例/python_tools.py">python_tools.py</a> <span class="muted">— 计时与剖析</span></li>
+  <li><a href="代码示例/matrix.py">matrix.py</a> / <a href="代码示例/matrix.cpp">matrix.cpp</a>、<a href="代码示例/file_formats.py">file_formats.py</a> / <a href="代码示例/file_formats.cpp">file_formats.cpp</a> <span class="muted">— 综合练习：矩阵运算、JSON 与二进制文件</span></li>
+  <li><b>延伸</b> <span class="muted">— 本站「工程实践 / Linux 与 Shell」「Git 与协作」两门课；《程序员修炼之道》；pytest 官方文档。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 200,
+    groups: [{ x: 8, y: 10, w: 250, h: 180, label: "构建与环境" }, { x: 272, y: 10, w: 580, h: 180, label: "正确、可查、够快" }],
+    nodes: [
+      { s: 1, x: 133, y: 70, t: "C++ 构建与链接", w: 150 },
+      { s: 2, x: 133, y: 150, t: "Python 环境", w: 150 },
+      { s: 3, x: 370, y: 70, t: "错误处理", w: 120 },
+      { s: 4, x: 520, y: 70, t: "测试", w: 110 },
+      { s: 5, x: 520, y: 150, t: "调试", w: 110 },
+      { s: 6, x: 370, y: 150, t: "日志", w: 120 },
+      { s: 7, x: 740, y: 110, t: "性能测量", w: 130 }
+    ],
+    edges: [{ a: 3, b: 4 }, { a: 4, b: 5, label: "失败时" }, { a: 6, b: 5, label: "线索" }, { a: 4, b: 7, label: "保护优化" }]
+  });
+
+  /* 6.1 构建流水线 */
+  (function () {
+    const host = V.$("#viz-build");
+    const txt = V.stepText(host);
+    const info = {
+      pp: "<b>预处理</b>：处理所有 # 开头的指令。#include 被替换成头文件的全部内容，#define 宏被展开。输出仍是 C++ 源码（可用 <code>g++ -E</code> 查看，常常有几万行）。<br>典型错误：<code>fatal error: stats.h: No such file or directory</code>——头文件路径不对。",
+      cc: "<b>编译</b>：每个 .cpp（连同展开的头文件）<b>独立</b>翻译成机器码，得到目标文件 .o。此时 main.o 里对 average 的调用只是一个“待填的空”，因为 average 的代码在另一个文件里。<br>典型错误：语法错误、类型不匹配、<code>'x' was not declared in this scope</code>。",
+      ld: "<b>链接</b>：把所有 .o 和标准库拼成一个可执行文件，并把每个“待填的空”填上真实地址（符号解析）。<br>典型错误：<code>undefined reference to `average(...)'</code>——找到了声明却找不到定义（忘了编译/链接 stats.cpp）；<code>multiple definition of ...</code>——同一函数被定义了两次。",
+      run: "<b>运行</b>：操作系统把可执行文件加载进内存，从 main 开始执行。<br>此时出现的是运行时错误：段错误（访问非法内存）、未捕获的异常、错误的结果。"
+    };
+    const D = V.diagram(host, { w: 800, h: 250,
+      nodes: [
+        { id: "m", x: 70, y: 60, w: 110, h: 40, label: "main.cpp", cls: "info", labelCls: "mono b sm" },
+        { id: "h", x: 70, y: 125, w: 110, h: 40, label: "stats.h", cls: "violet", labelCls: "mono b sm" },
+        { id: "s", x: 70, y: 190, w: 110, h: 40, label: "stats.cpp", cls: "info", labelCls: "mono b sm" },
+        { id: "pp", x: 240, y: 125, w: 110, h: 170, label: "预处理", sub: "展开 #include", onclick: () => pick("pp") },
+        { id: "cc", x: 410, y: 125, w: 110, h: 170, label: "编译", sub: "每个文件单独", onclick: () => pick("cc") },
+        { id: "o1", x: 560, y: 70, w: 100, h: 40, label: "main.o", cls: "fill", labelCls: "mono b sm" },
+        { id: "o2", x: 560, y: 180, w: 100, h: 40, label: "stats.o", cls: "fill", labelCls: "mono b sm" },
+        { id: "ld", x: 680, y: 125, w: 80, h: 170, label: "链接", onclick: () => pick("ld") },
+        { id: "run", x: 680, y: 232, w: 120, h: 30, label: "app.exe ▶", cls: "ok", labelCls: "mono b sm", onclick: () => pick("run") }
+      ],
+      edges: [{ a: "m", b: "pp" }, { a: "h", b: "pp", dash: true, label: "被粘贴" }, { a: "s", b: "pp" }, { a: "pp", b: "cc" }, { a: "cc", b: "o1" }, { a: "cc", b: "o2" }, { a: "o1", b: "ld" }, { a: "o2", b: "ld" }]
+    });
+    function pick(k) { ["pp", "cc", "ld", "run"].forEach(id => D.set(id, id === k ? "hl" : (id === "run" ? "ok" : ""))); txt.innerHTML = info[k]; }
+    pick("cc");
+  })();
+
+  /* 6.2 虚拟环境 */
+  V.diagram("#viz-venv", { w: 800, h: 230,
+    groups: [{ x: 10, y: 20, w: 330, h: 200, label: "没有虚拟环境：共用一个 site-packages" }, { x: 360, y: 20, w: 430, h: 200, label: "每个项目一个虚拟环境" }],
+    nodes: [
+      { id: "A1", x: 90, y: 80, w: 110, h: 40, label: "项目 A", cls: "info" },
+      { id: "B1", x: 260, y: 80, w: 110, h: 40, label: "项目 B", cls: "info" },
+      { id: "sp", x: 175, y: 170, w: 230, h: 50, label: "site-packages", sub: "numpy 只能装一个版本 ✗", cls: "bad" },
+      { id: "A2", x: 470, y: 80, w: 110, h: 40, label: "项目 A", cls: "info" },
+      { id: "B2", x: 680, y: 80, w: 110, h: 40, label: "项目 B", cls: "info" },
+      { id: "va", x: 470, y: 170, w: 170, h: 50, label: "A/.venv", sub: "numpy 1.26", cls: "ok" },
+      { id: "vb", x: 680, y: 170, w: 170, h: 50, label: "B/.venv", sub: "numpy 2.1", cls: "ok" }
+    ],
+    edges: [{ a: "A1", b: "sp" }, { a: "B1", b: "sp" }, { a: "A2", b: "va" }, { a: "B2", b: "vb" }]
+  });
+
+  /* 6.3 异常展开 */
+  (function () {
+    const host = V.$("#viz-unwind");
+    const [L, R] = V.grid2(host, null, null, "1.1fr 0.9fr");
+    host.insertBefore(L.parentNode, host.querySelector(".viz-hint").nextSibling);
+    const cv = V.codeView(L, `def load_config(path):
+    with open(path) as f:       # 文件不存在
+        return f.read()
+
+def parse(path):
+    text = load_config(path)
+    return text.split("=")
+
+def main():
+    try:
+        cfg = parse("app.cfg")
+    except FileNotFoundError as e:
+        print("用默认配置:", e)
+        cfg = []
+    print("继续运行")`, "py");
+    const svg = V.svg(R, 300, 290);
+    const steps = [
+      { line: 11, stack: ["main"], text: "main 在 try 块里调用 parse。" },
+      { line: 6, stack: ["main", "parse"], text: "parse 调用 load_config。" },
+      { line: 2, stack: ["main", "parse", "load_config"], text: "open 失败，<b>抛出 FileNotFoundError</b>。" },
+      { line: 2, stack: ["main", "parse", "load_config"], exc: 2, text: "load_config 里没有 try 能处理它，函数<b>立即退出</b>（with 保证已打开的资源被关闭）。" },
+      { line: 6, stack: ["main", "parse"], exc: 1, text: "异常到达 parse 的第 6 行。parse 也没有处理，第 7 行<b>不会执行</b>，parse 也立即退出。" },
+      { line: 12, stack: ["main"], exc: 0, caught: true, text: "异常到达 main，被匹配的 <b>except FileNotFoundError</b> 接住。" },
+      { line: 13, stack: ["main"], text: "执行处理代码：打印提示、使用默认配置。" },
+      { line: 15, stack: ["main"], text: "异常已被处理，程序<b>正常继续</b>。若整条链上都没有 except，程序会终止并打印 traceback。" }
+    ];
+    V.stepper(host, { steps, auto: 1500, render(s) {
+      cv.hl(s.line, s.exc != null && !s.caught ? "bad" : s.caught ? "ok" : "hl");
+      V.clear(svg);
+      V.text(svg, 150, 14, "调用栈", "xs b mute");
+      s.stack.forEach((f, i) => {
+        const y = 240 - i * 62;
+        const cls = s.exc === i ? (s.caught ? "ok" : "bad") : i === s.stack.length - 1 && s.exc == null ? "hl" : "fill";
+        V.box(svg, 40, y, 220, 48, { label: f + "()", cls, labelCls: "mono b" });
+      });
+      if (s.exc != null) {
+        const y = 240 - s.exc * 62;
+        V.text(svg, 150, y - 12, s.caught ? "✓ 被 except 接住" : "↓ FileNotFoundError 向下传", s.caught ? "ok sm" : "bad sm");
+      }
+    } });
+  })();
+
+  /* 6.5 二分定位 */
+  (function () {
+    const host = V.$("#viz-bisect");
+    const svg = V.svg(host, 780, 150);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const BAD = 11, N = 16;
+    const steps = [];
+    let lo = 1, hi = 16; const tested = {};
+    steps.push({ lo, hi, tested: Object.assign({}, tested), mid: null, text: "已知 #1 正常（绿）、#16 有 bug（红）。bug 一定是在 #2 到 #16 之间的某次提交引入的。" });
+    tested[1] = "ok"; tested[16] = "bad";
+    while (hi - lo > 1) {
+      const mid = Math.floor((lo + hi) / 2);
+      const res = mid >= BAD ? "bad" : "ok";
+      tested[mid] = res;
+      if (res === "bad") hi = mid; else lo = mid;
+      steps.push({ lo, hi, tested: Object.assign({}, tested), mid, text: `测试 #${mid}：<b>${res === "bad" ? "有 bug" : "正常"}</b>，所以 bug 在 #${lo + 1}..#${hi} 之间。剩余候选 ${hi - lo} 个。` });
+    }
+    steps.push({ lo, hi, tested: Object.assign({}, tested), mid: hi, done: true, text: `找到了：<b>#${hi}</b> 引入了 bug（#${lo} 正常，#${hi} 有 bug）。只测试了 ${steps.length - 1} 次；逐个测试最坏要 15 次。用 <code>git bisect</code> 可以自动完成这个过程。` });
+    V.stepper(host, { steps, auto: 1300, render(s) {
+      V.clear(svg);
+      for (let i = 1; i <= N; i++) {
+        const x = 20 + (i - 1) * 47;
+        const inRange = i > s.lo && i <= s.hi;
+        const t = s.tested[i] || (i === 1 ? "ok" : i === 16 ? "bad" : null);
+        const cls = s.done && i === s.hi ? "hl" : t === "ok" ? "ok" : t === "bad" ? "bad" : inRange ? "" : "dim";
+        V.circle(svg, x + 20, 60, 18, cls);
+        V.text(svg, x + 20, 60, "#" + i, "xs mono b");
+        if (i < N) V.line(svg, x + 38, 60, x + 49, 60, "thin");
+        if (s.mid === i) V.text(svg, x + 20, 26, "▼ 测试", "xs hl");
+      }
+      const x1 = 20 + s.lo * 47, x2 = 20 + (s.hi - 1) * 47 + 40;
+      V.s("path", { d: `M${x1},96 v8 H${x2} v-8`, cls: "v-line acc" }, svg);
+      V.text(svg, (x1 + x2) / 2, 120, "候选范围", "xs acc");
+    } });
+  })();
+
+  /* 6.7 剖析结果 */
+  (function () {
+    const host = V.$("#viz-prof");
+    const data = [["find_student", 71, "在 list 里线性查找学生"], ["load_csv", 14, "读文件、解析"], ["compute_stats", 7, "求平均、排名"], ["format_row", 4, "格式化输出"], ["其他", 4, ""]];
+    const svg = V.svg(host, 720, 40 + data.length * 44);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const tip = V.h("div", { class: "v-tip" });
+    data.forEach(([name, pct, note], i) => {
+      const y = 16 + i * 44, w = pct / 100 * 440;
+      V.text(svg, 150, y + 14, name, "mono sm b", "end");
+      const r = V.s("rect", { x: 162, y, width: w, height: 28, rx: 4, cls: "v-bar " + (i === 0 ? "hl" : "blue") }, svg);
+      V.text(svg, 170 + w, y + 14, pct + "%", "sm b", "start");
+      if (note) V.text(svg, 215 + w, y + 14, note, "xs mute", "start");
+      V.s("title", { text: `${name}：${pct}% ${note}` }, r);
+    });
+    V.text(svg, 162, 20 + data.length * 44, "← 占总运行时间的比例（自身耗时）", "xs mute", "start");
+  })();
+});
+</script>
+</body>
+</html>

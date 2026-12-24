@@ -1,0 +1,638 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 4 章 虚拟内存 · 操作系统 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="04" data-chapter="4">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">操作系统 · 第 4 章</p>
+  <h1>虚拟内存</h1>
+  <p class="lead">每个进程都以为自己独占一大片从 0 开始的连续内存，而实际上几十个进程挤在同一块物理内存里，彼此看不见。这是操作系统的第二个“幻觉”：<b>内存虚拟化</b>。这一章从最朴素的方案讲起，一步步走到现代系统使用的分页、多级页表、TLB 和按需调页，最后看写时复制和内存映射文件这两项建立在其上的技术。</p>
+  <p class="question"><b>核心问题</b>怎样让每个进程拥有独立、巨大、受保护的地址空间，同时又高效地共享有限的物理内存？</p>
+  <div class="chips"><span class="chip">约 150 分钟</span><span class="chip">9 节</span><span class="chip">交互：地址空间 · 基址界限 · 分段 · 分页翻译 · 页表项权限 · 四级页表 · TLB 覆盖范围 · 缺页处理 · 页面置换 · 写时复制</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>地址空间</h2>
+<div class="key">程序看到的地址是<b>虚拟地址</b>，每个进程有自己独立的一套，叫<b>地址空间</b>。它的布局是约定好的：低处是代码和全局数据，往上是<b>堆</b>（malloc / Python 对象，向高地址增长），高处是<b>栈</b>（函数调用，向低地址增长），中间广阔的空白区放共享库和内存映射文件，最高处留给内核。程序发出的每个地址都要经过硬件（MMU）翻译成<b>物理地址</b>才能访问内存。</div>
+<div class="viz" id="viz-as">
+  <p class="viz-title">一个 64 位 Linux 进程的地址空间</p>
+  <p class="viz-hint">点按钮让进程做事，观察各区域怎样变化。图中只按比例示意，实际的空白区比这大得多。</p>
+</div>
+<p>虚拟内存要达成三个目标：<b>透明</b>（程序不用关心物理内存在哪）、<b>高效</b>（翻译要快，占用的额外内存要少）、<b>保护</b>（进程不能读写别人的内存，也不能碰内核）。下面几节看操作系统和硬件是如何一步步做到的。在 Linux 上可以用 <code>cat /proc/&lt;pid&gt;/maps</code> 看到任何进程真实的地址空间布局。</p>
+</section>
+
+<section class="sec">
+<h2>早期方案：基址界限与分段</h2>
+<div class="key">最简单的翻译方式是<b>基址 + 界限</b>：每个进程的地址空间整体放在物理内存的一段连续区域里，硬件用两个寄存器翻译——物理地址 = 基址 + 虚拟地址，并检查虚拟地址小于界限。<b>分段</b>把它推广为代码、堆、栈各一对基址界限，空白区域不再占物理内存。两者的共同问题是需要<b>连续</b>的物理空间，内存会被切成许多小空洞——<b>外部碎片</b>。</div>
+<div class="viz" id="viz-seg">
+  <p class="viz-title">从基址界限到分段，再到碎片</p>
+  <p class="viz-hint">切换方案；拖动虚拟地址，观察它被翻译到物理内存的哪里。</p>
+</div>
+<p>“段错误”（segmentation fault）这个名字就来自分段时代：访问的地址不在任何一个段里。今天的系统早已改用分页，但这个名字保留了下来，泛指非法内存访问。x86-64 在 64 位模式下基本关闭了分段，只留下 FS / GS 两个段寄存器用于线程局部存储。</p>
+</section>
+
+<section class="sec">
+<h2>分页</h2>
+<div class="key"><b>分页</b>把虚拟地址空间和物理内存都切成同样大小的小块：虚拟的叫<b>页</b>，物理的叫<b>页框</b>，通常为 4 KB。每个进程有一张<b>页表</b>，记录每个虚拟页放在哪个页框里。翻译时，虚拟地址拆成<b>虚拟页号</b>（VPN）和<b>页内偏移</b>两部分：用页号查页表得到页框号，再拼上原样不变的偏移。任何空闲页框都能用，外部碎片消失了。</div>
+<div class="viz" id="viz-page">
+  <p class="viz-title">8 KB 的地址空间，1 KB 一页</p>
+  <p class="viz-hint">拖动虚拟地址。13 位地址的高 3 位是页号，低 10 位是偏移。虚拟上相邻的页，在物理内存中可以相隔很远。</p>
+</div>
+<p>分页的代价是一点<b>内部碎片</b>：申请 5000 字节要占两页（8192 字节），最后一页有 3192 字节用不上（见 <code>fragmentation.py</code>）。平均每个区域浪费半页，相对于外部碎片这是很小的代价。<code>process_pages.py</code> 演示了同一个虚拟地址 4101 在两个进程中被翻译到不同的物理地址：这就是隔离。</p>
+</section>
+
+<section class="sec">
+<h2>页表项</h2>
+<div class="key">页表中的每一项（PTE）除了页框号，还有一组控制位，硬件在每次访问时检查它们：<b>P</b>（存在位，页是否在内存中）、<b>R/W</b>（可写）、<b>U/S</b>（用户态可访问）、<b>NX</b>（不可执行）；以及硬件自动设置、供操作系统读取的 <b>A</b>（被访问过）和 <b>D</b>（被写过，即“脏”）。检查不通过就触发<b>缺页异常</b>，交给内核处理。</div>
+<div class="viz" id="viz-pte">
+  <p class="viz-title">x86-64 的页表项（64 位）</p>
+  <p class="viz-hint">点击 P、R/W、U/S、NX 位切换它们，或选一个预设；再选一种访问，看硬件会放行还是报错。</p>
+</div>
+<p>这些位让分页同时承担了<b>保护</b>的职责：代码页只读且可执行，数据页可写但不可执行（防止把注入的数据当代码运行），内核页对用户态不可见。A 位和 D 位则服务于后面的页面置换：近期没被访问过的页适合换出，没被写过的页换出时不用写回磁盘。</p>
+</section>
+
+<section class="sec">
+<h2>多级页表</h2>
+<div class="key">一张平坦的页表必须为每个虚拟页都留一项，即使它没被使用：32 位地址空间、4 KB 页就是 2<sup>20</sup> 项 × 4 字节 = 4 MB，每个进程一份；64 位更是无法承受。<b>多级页表</b>把页表本身也分页，组织成一棵树：只有真正用到的部分才分配下级表。x86-64 使用<b>四级</b>页表，48 位虚拟地址拆成 4 个 9 位索引和 12 位偏移。</div>
+<div class="viz" id="viz-walk">
+  <p class="viz-title">四级页表的翻译过程（page walk）</p>
+  <p class="viz-hint">输入一个 48 位虚拟地址（十六进制），单步观察硬件如何逐级查表。图中各级表的物理地址为演示用的假设值。</p>
+</div>
+<p>多级页表用<b>时间换空间</b>：一个只用了几块内存的进程，只需要十几个 4 KB 的页表页，而不是 512 GB 的平坦表；代价是一次翻译要访问内存 4 次。每次访存之前先访存 4 次是无法接受的——所以需要下一节的 TLB。服务器 CPU 已开始支持五级页表（57 位地址），以容纳超过 128 TB 的地址空间。</p>
+</section>
+
+<section class="sec">
+<h2>TLB：翻译的缓存</h2>
+<div class="key"><b>TLB</b>（快表）是 MMU 中专门缓存“虚拟页号 → 页框号”的小型高速缓存。命中时翻译几乎不花时间；未命中时才走一遍页表，再把结果填入 TLB。程序的局部性使命中率通常高于 99%。TLB 很小（L1 约 64 项，L2 约 1500–2000 项），它能覆盖的内存——<b>TLB 覆盖范围</b> = 项数 × 页大小——往往比程序的工作集小得多。</div>
+<div class="viz" id="viz-tlb">
+  <p class="viz-title">TLB 能覆盖多少内存</p>
+  <p class="viz-hint">调整页大小、TLB 项数和程序的工作集大小。横轴为对数刻度。</p>
+</div>
+<p>当工作集远大于 TLB 覆盖范围、访问又比较随机时（大型哈希表、图计算、数据库缓冲池），TLB 未命中会成为瓶颈。解决方法是<b>大页</b>：一个 2 MB 的页占一个 TLB 项，覆盖范围扩大 512 倍。Linux 的透明大页（THP）会自动尝试使用，数据库和虚拟机常常显式配置大页。切换进程时 TLB 的内容不再有效，现代 CPU 给每项加上地址空间标识（PCID / ASID），避免每次切换都清空。TLB 的组织和翻译的细节见「计算机组成原理」第 5 章。</p>
+</section>
+
+<section class="sec">
+<h2>缺页与按需调页</h2>
+<div class="key">页表项的 P 位为 0 时访问会触发<b>缺页异常</b>。这不一定是错误：操作系统常常故意不把页放进内存，等第一次访问时才分配或从磁盘读入——这叫<b>按需调页</b>。程序启动时不必加载整个可执行文件，malloc 一大块内存也只是记下“这段地址合法”，真正触碰到某页时才分配页框。缺页分两类：不需要读磁盘的<b>次缺页</b>（minor，微秒级）和需要读磁盘的<b>主缺页</b>（major，毫秒级）。</div>
+<div class="viz" id="viz-fault">
+  <p class="viz-title">缺页异常的处理流程</p>
+  <p class="viz-hint">切换访问是否合法，单步观察。</p>
+</div>
+<div class="viz" id="viz-eat">
+  <p class="viz-title">缺页率的代价</p>
+  <p class="viz-hint">假设命中内存的访问耗时 100 ns，一次主缺页（从 SSD 读入）耗时 100 μs。拖动缺页率，看平均访存时间（双对数坐标）。</p>
+</div>
+<p>一千次访问中只要有一次主缺页，平均访存时间就会翻倍；如果交换区在机械硬盘上（一次约 8 ms），代价还要再高 80 倍。所以当所有进程的工作集之和超过物理内存时，系统会陷入<b>抖动</b>（thrashing）：大部分时间都在换入换出页面，CPU 利用率反而骤降。Linux 在内存耗尽时会启动 OOM killer 杀掉占用最多的进程；训练模型时“进程突然被 Killed”往往就是它。</p>
+</section>
+
+<section class="sec">
+<h2>页面置换</h2>
+<div class="key">缺页时如果没有空闲页框，就要选一个页<b>换出</b>。被换出的页如果是脏的，要先写回磁盘（交换区或原文件）。选择策略决定了缺页次数：<b>OPT</b> 换出将来最久不用的页，是理论最优但无法实现（需要预知未来）；<b>FIFO</b> 换出最早进入的页；<b>LRU</b> 换出最久没被使用的页，最接近 OPT；<b>Clock</b> 用 A 位近似 LRU，是实际系统的常见选择。</div>
+<div class="viz" id="viz-repl">
+  <p class="viz-title">页面置换模拟器</p>
+  <p class="viz-hint">输入访问序列（空格分隔），选择算法和页框数。橙色为缺页时调入的页，绿色为命中。下方图表比较三种算法在不同页框数下的缺页次数。</p>
+</div>
+<p>试试“Belady 异常”预设：在 FIFO 下，页框从 3 个增加到 4 个，缺页反而从 9 次变成 10 次。LRU 和 OPT 不会出现这种反常，因为它们具有“栈性质”：n 个页框中的页总是 n + 1 个页框中的页的子集。真正实现 LRU 需要每次访存都更新时间戳，开销太大，所以操作系统用 A 位做近似：Clock 算法的指针转一圈，跳过最近被访问过的页（并清除其 A 位），换出第一个 A 位为 0 的页。</p>
+</section>
+
+<section class="sec">
+<h2>写时复制与内存映射</h2>
+<div class="key"><b>写时复制</b>（copy-on-write）：fork 时不复制物理页，而是让父子进程的页表指向同一批页框，并都标为只读；任何一方写入时触发保护异常，内核这时才复制那一页。<b>内存映射文件</b>（mmap）：把文件的一部分直接映射进地址空间，读写内存就是读写文件，页面由缺页机制按需从文件读入，脏页由内核写回。这两项技术都把“分页 + 缺页异常”用在了翻译之外的地方。</div>
+<div class="viz" id="viz-cow">
+  <p class="viz-title">fork 之后的写时复制</p>
+  <p class="viz-hint">单步观察父子进程的页表与物理页框。箭头表示页表项指向的页框。</p>
+</div>
+<pre data-lang="python" data-title="mapped_file.py（节选）：通过 mmap 修改文件">
+with path.open('r+b') as stream:
+    with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_WRITE) as region:
+        region[1:3] = b'XY'   # 像操作 bytearray 一样写内存，实际写的是文件
+        region.flush()        # 把脏页写回文件
+# 文件内容从 b'abcd' 变为 b'aXYd'
+</pre>
+<p>mmap 在机器学习中很常见：<code>np.memmap</code>、safetensors 和 Hugging Face datasets 都用它打开远大于内存的数据或模型文件，只有真正访问到的部分才会被读入内存，多个进程映射同一文件还能共享物理页。写时复制也有一个著名的“坑”：PyTorch DataLoader 用 fork 创建工作进程后，即使子进程只<b>读</b> Python 列表中的对象，引用计数的更新也是写操作，会逐页触发复制，内存占用随时间不断增长（见练习 5）。<code>resource_budget.py</code> 演示了按内存预算估算工作进程数的方法。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>地址空间</b>每个进程独立的虚拟地址；代码、数据、堆 ↑、映射区、栈 ↓、内核。</div>
+  <div><b>基址界限 / 分段</b>需要连续物理空间，产生外部碎片；“段错误”一词的来源。</div>
+  <div><b>分页</b>固定大小的页与页框；地址 = 页号 + 偏移；只有少量内部碎片。</div>
+  <div><b>页表项</b>页框号 + P、R/W、U/S、NX 权限位 + 硬件设置的 A、D 位。</div>
+  <div><b>多级页表</b>只为用到的区域分配下级表；x86-64 四级，代价是一次翻译访存 4 次。</div>
+  <div><b>TLB</b>缓存翻译结果；覆盖范围 = 项数 × 页大小；大页成倍扩大覆盖范围。</div>
+  <div><b>缺页</b>按需调页；主缺页耗时毫秒级，缺页率稍高就会抖动。</div>
+  <div><b>置换</b>OPT 最优不可实现；LRU 接近最优；Clock 用 A 位近似；FIFO 有 Belady 异常。</div>
+  <div><b>写时复制 / mmap</b>fork 延迟复制；文件映射进内存，按需读入、共享页框。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>32 位虚拟地址，页大小 4 KB，页表项 4 字节。页内偏移占几位？一共有多少个虚拟页？一张平坦的页表多大？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>4 KB = 2<sup>12</sup>，偏移 12 位；页号 20 位，共 2<sup>20</sup> ≈ 100 万个虚拟页；页表 2<sup>20</sup> × 4 B = 4 MB。100 个进程就要 400 MB，这就是需要多级页表的原因。</div></details></li>
+  <li><p>页大小 4096 字节，进程 A 的页表把虚拟页 1 映射到页框 3，进程 B 的页表把虚拟页 1 映射到页框 8。虚拟地址 4101 在两个进程中分别对应哪个物理地址？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>4101 = 1 × 4096 + 5，页号 1、偏移 5。A：3 × 4096 + 5 = 12293；B：8 × 4096 + 5 = 32773。同一个虚拟地址在不同进程中指向不同的物理内存（与 <code>process_pages.py</code> 一致）。</div></details></li>
+  <li><p>访问序列 7 0 1 2 0 3 0 4 2 3 0 3 2，3 个页框，初始为空。分别用 FIFO、LRU、OPT 计算缺页次数（可以用上面的模拟器验证）。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>FIFO 10 次，LRU 9 次，OPT 7 次。前 4 次（7 0 1 2）三种算法都缺页；之后差异来自选择换出谁：例如第 6 个访问 3 时，FIFO 换出最早进入的 0，而 0 马上又被访问；LRU 换出最久未用的 1，OPT 换出将来最晚才用的 7（永不再用）。</div></details></li>
+  <li><p>某 CPU 的 L2 TLB 有 1536 项。使用 4 KB 页时 TLB 覆盖范围是多少？换成 2 MB 大页呢？一个需要随机访问 8 GB 哈希表的程序，哪种情况下 TLB 未命中会更少？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>4 KB：1536 × 4 KB = 6 MB；2 MB：1536 × 2 MB = 3 GB。8 GB 的随机访问在 4 KB 页下几乎每次都 TLB 未命中（6 MB / 8 GB ≈ 0.07% 命中），2 MB 页下约 3 / 8 ≈ 37% 命中，而且每次 page walk 也少走一级。大页显著减少 TLB 未命中。</div></details></li>
+  <li><p>用 fork 方式启动的 PyTorch DataLoader 工作进程只读取主进程中的一个包含 1000 万个 Python 对象的列表，从不修改它。为什么每个工作进程的内存占用仍会随时间逐渐增长，最终接近列表的完整大小？有什么解决办法？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>fork 后父子进程通过写时复制共享页框。但 CPython 读取一个对象时会修改它的引用计数（写入对象头部），于是对象所在的页被写入，触发复制。随着训练遍历整个数据集，几乎每页都会被复制一遍，每个工作进程最终各持有一份副本。解决办法：把数据存成 NumPy 数组 / Arrow 表等不含 Python 对象的连续缓冲区（没有逐对象的引用计数），或者用 mmap 打开数据文件，或者在 fork 前调用 <code>gc.freeze()</code> 减少垃圾回收造成的写入。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/process_pages.py">process_pages.py</a> <span class="muted">— 两个进程用各自的页表翻译同一个虚拟地址</span></li>
+  <li><a href="代码示例/fragmentation.py">fragmentation.py</a> <span class="muted">— 外部碎片（空闲总量够但不连续）与内部碎片（页内浪费）</span></li>
+  <li><a href="代码示例/page_replacement.py">page_replacement.py</a> <span class="muted">— 用 OrderedDict 实现 FIFO 与 LRU，统计缺页次数</span></li>
+  <li><a href="代码示例/fifo_anomaly.py">fifo_anomaly.py</a> <span class="muted">— Belady 异常：FIFO 增加页框后缺页反而更多</span></li>
+  <li><a href="代码示例/mapped_file.py">mapped_file.py</a> <span class="muted">— 用 mmap 把文件映射进内存并修改</span></li>
+  <li><a href="代码示例/resource_budget.py">resource_budget.py</a> <span class="muted">— 按内存预算估算数据加载工作进程数</span></li>
+  <li><a href="lab.html">试验台：从 0 到 1 造虚拟内存</a> <span class="muted">— 本课动手项目：同一串访存在七个版本的机器上运行，看每一层机制解决什么问题</span></li>
+  <li><b>延伸</b> <span class="muted">— OSTEP 第 13–23 章（地址空间、地址翻译、分段、空闲空间管理、分页、TLB、多级页表、交换、置换策略、VAX/VMS 与 Linux 虚拟内存）。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 300,
+    groups: [{ x: 8, y: 10, w: 200, h: 280, label: "问题" }, { x: 220, y: 10, w: 400, h: 280, label: "翻译机制" }, { x: 632, y: 10, w: 220, h: 280, label: "缺页及其应用" }],
+    nodes: [
+      { s: 1, x: 108, y: 62, t: "地址空间", w: 160 },
+      { s: 2, x: 320, y: 62, t: "基址界限与分段", w: 170 },
+      { s: 3, x: 320, y: 150, t: "分页", w: 170, cls: "accent" },
+      { s: 4, x: 520, y: 150, t: "页表项", w: 170 },
+      { s: 5, x: 320, y: 238, t: "多级页表", w: 170 },
+      { s: 6, x: 520, y: 62, t: "TLB", w: 170 },
+      { s: 7, x: 742, y: 62, t: "缺页与按需调页", w: 180 },
+      { s: 8, x: 742, y: 150, t: "页面置换", w: 180 },
+      { s: 9, x: 742, y: 238, t: "写时复制与 mmap", w: 180 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3, label: "碎片", lx: 22, ly: 0 }, { a: 3, b: 4 }, { a: 3, b: 5, label: "表太大", lx: 28, ly: 0 }, { a: 3, b: 6, label: "太慢" }, { a: 4, b: 7, label: "P = 0", ly: 14 }, { a: 7, b: 8 }, { a: 4, b: 9 }]
+  });
+
+  /* 4.1 地址空间 */
+  (function () {
+    const host = V.$("#viz-as");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 400);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let st;
+    function reset() { st = { heap: 24, stack: 30, maps: [["libc.so 等共享库", 30, "violet"]], msg: "进程刚启动：代码和数据从可执行文件映射进来，堆和栈都还很小，共享库被映射到中间的区域。" }; draw(); }
+    V.button(row, "malloc 一大块内存", () => { if (st.heap >= 54) { st.msg = "堆已经很大了（示意图到此为止）。glibc 对大块申请其实会改用 mmap 单独映射。"; } else { st.heap += 10; st.msg = "堆向高地址扩展（brk 系统调用移动堆顶）。新页面此时只是“合法”，第一次写入时才真正分配物理页框（见 4.7）。"; } draw(); }, "primary");
+    V.button(row, "深度递归调用", () => { if (st.stack >= 100) { st.msg = "栈已接近上限。Linux 默认栈上限 8 MB，超过就会栈溢出（Segmentation fault）。"; } else { st.stack += 24; st.msg = "每层调用压入一个栈帧，栈向低地址增长。栈下方有一页“保护页”，越界访问会立刻触发异常。"; } draw(); }, "primary");
+    V.button(row, "mmap 一个数据文件", () => { if (st.maps.length >= 2) { st.msg = "已经映射了数据文件。"; } else { st.maps.push(["data.bin 映射文件", 40, "yellow"]); st.msg = "文件被映射进中间区域：读写这段地址就是读写文件，页面在访问时按需从磁盘读入（见 4.9）。"; } draw(); }, "primary");
+    V.button(row, "⟲ 重来", reset);
+    function region(y, h, cls, label, note, addr) {
+      V.rect(svg, 250, y, 230, h, cls, 4);
+      V.text(svg, 365, y + h / 2, label, "sm b");
+      if (note) V.text(svg, 500, y + h / 2, note, "xs mute", "start");
+      if (addr) V.text(svg, 240, y + 2, addr, "xs mono mute", "end");
+    }
+    function draw() {
+      V.clear(svg);
+      region(10, 40, "fill", "内核空间", "所有进程共享，用户态访问会触发异常", "0xffff8000…");
+      region(62, st.stack, "info", "栈 ↓", "局部变量、返回地址；向低地址增长", "0x7ffc…");
+      let y = 175;
+      st.maps.forEach(([n, h, c]) => { region(y, h, c, n, "mmap 区：共享库、映射文件、大块分配", "0x7f…"); y += h + 6; });
+      const heapTop = 300 - st.heap;
+      region(heapTop, st.heap, "ok", "堆 ↑", "malloc / Python 对象；向高地址增长");
+      region(300, 26, "yellow", "数据", "全局变量、静态变量");
+      region(326, 34, "fill", "代码（只读）", "程序的机器指令", "0x5555…");
+      region(366, 24, "ghost", "未映射", "访问空指针会在这里触发段错误", "0x0");
+      // 空白区
+      [[62 + st.stack, 175], [y, heapTop]].forEach(([a, b]) => { if (b - a > 14) V.text(svg, 365, (a + b) / 2, "⋮ 未映射的空白 ⋮", "xs mute"); });
+      V.text(svg, 20, 20, "高地址", "xs b mute", "start"); V.text(svg, 20, 380, "低地址", "xs b mute", "start");
+      out.innerHTML = st.msg;
+    }
+    reset();
+  })();
+
+  /* 4.2 基址界限 / 分段 / 碎片 */
+  (function () {
+    const host = V.$("#viz-seg");
+    const row = V.controls(host);
+    const row2 = V.controls(host);
+    const svg = V.svg(host, 790, 280);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let mode = "base", va = 5;
+    V.seg(row, [["base", "基址 + 界限"], ["seg", "分段"], ["frag", "外部碎片"]], mode, v => { mode = v; row2.style.display = v === "frag" ? "none" : ""; draw(); });
+    V.slider(row2, "虚拟地址", 0, 19, va, 1, v => { va = v; draw(); }, v => v + " KB");
+    const VX = 60, VK = 40, PX = 60, PK = 10;
+    const segs = [["代码", 0, 2, 32, "fill"], ["堆", 4, 7, 40, "ok"], ["栈", 14, 16, 20, "info"]];
+    function axis(y, max, k, step, label) {
+      V.text(svg, VX - 10, y + 16, label, "xs b mute", "end");
+      for (let t = 0; t <= max; t += step) V.text(svg, VX + t * k, y + 42, t + "K", "xs mono mute");
+    }
+    function draw() {
+      V.clear(svg);
+      if (mode === "frag") {
+        const blocks = [["操作系统", 0, 8, "fill"], [null, 8, 12], ["进程 1", 12, 20, "info"], [null, 20, 23], ["进程 2", 23, 35, "violet"], [null, 35, 40], ["进程 3", 40, 64, "yellow"]];
+        V.text(svg, 395, 40, "物理内存 64 KB", "sm b");
+        blocks.forEach(([n, a, b, c]) => {
+          V.rect(svg, PX + a * PK, 70, (b - a) * PK, 50, n ? c : "hl", 4);
+          V.text(svg, PX + (a + b) / 2 * PK, 95, n || (b - a) + "K 空闲", "xs b");
+        });
+        for (let t = 0; t <= 64; t += 8) V.text(svg, PX + t * PK, 134, t + "K", "xs mono mute");
+        V.box(svg, 245, 170, 300, 56, { label: "新进程需要连续的 6 KB", sub: "空闲共 4 + 3 + 5 = 12 KB，但没有一块 ≥ 6 KB", cls: "bad", labelCls: "b sm", subCls: "xs" });
+        out.innerHTML = "进程来来去去之后，空闲空间被切成许多小块。总量足够，却放不下一个需要连续空间的请求——这就是<b>外部碎片</b>（与 <code>fragmentation.py</code> 的数字相同）。可以搬动进程把空洞合并（紧凑），但搬动代价很大。分页让每一页都可以放进任意空闲页框，从根本上解决了这个问题。";
+        return;
+      }
+      // 虚拟地址空间（0–16K）
+      V.text(svg, 395, 12, "进程的虚拟地址空间（16 KB）", "xs b mute");
+      if (mode === "base") V.rect(svg, VX, 24, 16 * VK, 34, "region", 4);
+      segs.forEach(([n, a, b, , c]) => { V.rect(svg, VX + a * VK, 24, (b - a) * VK, 34, c, 4); V.text(svg, VX + (a + b) / 2 * VK, 41, n, "xs b"); });
+      axis(18, 16, VK, 2, "虚拟");
+      // 物理内存（0–64K）
+      V.text(svg, PX - 10, 169, "物理", "xs b mute", "end");
+      V.rect(svg, PX, 152, 64 * PK, 34, "ghost", 4);
+      if (mode === "base") { V.rect(svg, PX + 32 * PK, 152, 16 * PK, 34, "region", 4); segs.forEach(([n, a, b, , c]) => { V.rect(svg, PX + (32 + a) * PK, 152, (b - a) * PK, 34, c, 4); }); V.text(svg, PX + 40 * PK, 202, "整块 16 KB 都要占用，包括堆和栈之间的空白", "xs mute"); }
+      else segs.forEach(([n, a, b, p, c]) => { V.rect(svg, PX + p * PK, 152, (b - a) * PK, 34, c, 4); V.text(svg, PX + (p + (b - a) / 2) * PK, 202, n, "xs b"); });
+      for (let t = 0; t <= 64; t += 8) V.text(svg, PX + t * PK, 228, t + "K", "xs mono mute");
+      // 当前地址
+      const vx = VX + Math.min(va, 16.4) * VK;
+      V.line(svg, vx, 20, vx, 62, "hl"); V.text(svg, vx, 72 + 0, "VA = " + va + "K", "xs b");
+      let pa = null, msg;
+      if (mode === "base") {
+        if (va < 16) { pa = 32 + va; msg = `物理地址 = 基址 32K + 虚拟地址 ${va}K = <b>${pa}K</b>，并检查 ${va}K &lt; 界限 16K ✓`; }
+        else msg = `虚拟地址 ${va}K ≥ 界限 16K：<b>越界</b>，硬件触发异常，进程被终止。`;
+        if (va >= 7 && va < 14 && va < 16) msg += "<br>注意：这个地址落在堆和栈之间的空白处，没有被使用，却也占着物理内存。";
+      } else {
+        const sg = segs.find(([, a, b]) => va >= a && va < b);
+        if (sg) { pa = sg[3] + va - sg[1]; msg = `地址落在“${sg[0]}”段：物理地址 = 段基址 ${sg[3]}K + 段内偏移 ${va - sg[1]}K = <b>${pa}K</b>`; }
+        else msg = `地址 ${va}K 不属于任何段：<b>段错误</b>（segmentation fault）。空白区域不再占用物理内存。`;
+      }
+      if (pa != null) V.arrow(svg, vx, 62, PX + pa * PK, 150, { cls: "hl" });
+      else V.text(svg, vx, 100, "✗", "b");
+      out.innerHTML = msg;
+    }
+    draw();
+  })();
+
+  /* 4.3 分页翻译 */
+  (function () {
+    const host = V.$("#viz-page");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 400);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const PT = [3, 7, null, null, 12, null, null, 9];
+    const ROLE = ["代码", "代码", "", "", "堆", "", "", "栈"];
+    let va = 4101 % 8192;
+    V.slider(row, "虚拟地址", 0, 8191, va, 1, v => { va = v; draw(); }, v => v + "（0x" + v.toString(16).padStart(4, "0") + "）");
+    function draw() {
+      V.clear(svg);
+      const vpn = va >> 10, off = va & 1023, pfn = PT[vpn];
+      // 位分解
+      const bits = va.toString(2).padStart(13, "0");
+      V.text(svg, 132, 26, "虚拟地址", "xs b mute", "end");
+      [...bits].forEach((b, i) => { V.rect(svg, 140 + i * 26, 12, 24, 28, i < 3 ? "violet" : "info", 3); V.text(svg, 152 + i * 26, 26, b, "sm mono b"); });
+      V.text(svg, 140 + 1.5 * 26, 52, "页号 " + vpn, "xs b"); V.text(svg, 140 + 8 * 26, 52, "偏移 " + off, "xs b");
+      // 虚拟页
+      V.text(svg, 105, 84, "虚拟页", "xs b mute");
+      PT.forEach((p, i) => {
+        const y = 96 + i * 36;
+        V.rect(svg, 40, y, 130, 30, i === vpn ? "hl" : p == null ? "ghost" : "info", 4);
+        V.text(svg, 105, y + 15, "页 " + i + (ROLE[i] ? "　" + ROLE[i] : ""), "xs b");
+        // 页表
+        V.rect(svg, 270, y, 120, 30, i === vpn ? "hl" : p == null ? "ghost" : "", 4);
+        V.text(svg, 330, y + 15, p == null ? "无效" : "→ 页框 " + p, "xs " + (p == null ? "mute" : "b"));
+        V.line(svg, 172, y + 15, 268, y + 15, i === vpn ? "hl" : "thin");
+      });
+      V.text(svg, 330, 84, "页表", "xs b mute");
+      // 物理页框
+      V.text(svg, 660, 84, "物理页框", "xs b mute");
+      for (let f = 0; f < 16; f++) {
+        const y = 96 + f * 18;
+        const owner = PT.indexOf(f);
+        V.rect(svg, 600, y, 120, 15, f === pfn ? "hl" : owner >= 0 ? "info" : "fill", 3);
+        V.text(svg, 660, y + 7.5, "页框 " + f + (owner >= 0 ? "　← 页 " + owner : ""), "xs" + (owner >= 0 ? " b" : " mute"));
+      }
+      PT.forEach((p, i) => { if (p == null) return; const y = 96 + i * 36 + 15; V.arrow(svg, 392, y, 598, 96 + p * 18 + 7.5, { cls: i === vpn ? "hl" : "thin" }); });
+      out.innerHTML = pfn == null ? `页号 ${vpn} 在页表中无效：这一页没有映射。硬件触发<b>缺页异常</b>，内核发现地址不合法，向进程发送 SIGSEGV。` :
+        `页号 ${vpn} → 页框 ${pfn}；偏移 ${off} 原样保留。物理地址 = ${pfn} × 1024 + ${off} = <b>${pfn * 1024 + off}</b>（0x${(pfn * 1024 + off).toString(16)}）。`;
+    }
+    draw();
+  })();
+
+  /* 4.4 页表项 */
+  (function () {
+    const host = V.$("#viz-pte");
+    const row = V.controls(host);
+    const row2 = V.controls(host);
+    const svg = V.svg(host, 790, 150);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let B = { P: 1, RW: 1, US: 1, NX: 1, A: 0, D: 0 }, op = "uread";
+    const presets = { "代码页": { P: 1, RW: 0, US: 1, NX: 0 }, "堆 / 数据页": { P: 1, RW: 1, US: 1, NX: 1 }, "内核页": { P: 1, RW: 1, US: 0, NX: 1 }, "已换出的页": { P: 0, RW: 1, US: 1, NX: 1 }, "fork 后的共享页": { P: 1, RW: 0, US: 1, NX: 1 } };
+    Object.keys(presets).forEach(k => V.button(row, k, () => { Object.assign(B, presets[k], { A: 0, D: 0 }); draw(); }));
+    V.seg(row2, [["uread", "用户态读"], ["uwrite", "用户态写"], ["uexec", "用户态执行"], ["kwrite", "内核态写"]], op, v => { op = v; B.A = 0; B.D = 0; draw(); });
+    const F = [["NX", "63", 1, "NX"], [null, "62–52", 1.6], ["物理页框号 PFN", "51–12", 5.4], [null, "11–7", 1.4], ["D", "6", 1, "D"], ["A", "5", 1, "A"], [null, "4–3", 1], ["U/S", "2", 1, "US"], ["R/W", "1", 1, "RW"], ["P", "0", 1, "P"]];
+    function draw() {
+      V.clear(svg);
+      const unit = 740 / F.reduce((a, f) => a + f[2], 0);
+      let x = 25;
+      F.forEach(([n, bits, w, key]) => {
+        const W = w * unit;
+        const on = key ? B[key] : null;
+        const r = V.rect(svg, x, 24, W - 3, 50, key ? (on ? "info" : "ghost") : n ? "violet" : "fill", 4);
+        V.text(svg, x + W / 2, 42, n || "…", "xs b");
+        V.text(svg, x + W / 2, 60, key ? "= " + on : "", "sm mono b");
+        V.text(svg, x + W / 2, 14, bits, "xs mono mute");
+        if (key && key !== "A" && key !== "D") { r.style.cursor = "pointer"; r.addEventListener("click", () => { B[key] ^= 1; B.A = 0; B.D = 0; draw(); }); }
+        x += W;
+      });
+      // 判定
+      const user = op[0] === "u", write = op === "uwrite" || op === "kwrite", exec = op === "uexec";
+      let res, ok = false;
+      if (!B.P) res = "<b>缺页异常（页不存在）</b>：P = 0。内核检查这个地址是否合法——合法（例如页被换出或尚未分配）就把页调入内存、设置 P = 1，再重新执行这条指令；不合法则发送 SIGSEGV。";
+      else if (user && !B.US) res = "<b>保护异常</b>：U/S = 0 表示这是内核页，用户态不能访问。进程收到 SIGSEGV。这正是用户程序无法偷看内核内存的原因。";
+      else if (write && !B.RW) res = "<b>保护异常（写只读页）</b>：R/W = 0。内核会查看原因：如果是写时复制的共享页，就复制一份并改为可写（见 4.9）；如果是代码等真正只读的页，进程收到 SIGSEGV。";
+      else if (exec && B.NX) res = "<b>保护异常（不可执行）</b>：NX = 1。数据页不能当作代码执行，这挡住了大量“向缓冲区注入代码再跳过去执行”的攻击。";
+      else { ok = true; B.A = 1; if (write) B.D = 1; res = "<b>访问成功</b>。硬件同时把 A 位置 1" + (write ? "，并因为是写操作把 D 位置 1（这一页变脏了，换出时必须写回）" : "") + "。"; }
+      V.text(svg, 395, 104, ok ? "✓ 允许访问" : "✗ 触发异常，交给内核处理", "sm b");
+      V.text(svg, 395, 130, "点击蓝色 / 虚线的位可以切换；A、D 位由硬件设置", "xs mute");
+      // A/D 更新后重画数值
+      let x2 = 25; const unit2 = unit;
+      F.forEach(([n, bits, w, key]) => { if (key === "A" || key === "D") { V.rect(svg, x2, 24, w * unit2 - 3, 50, B[key] ? "hl" : "ghost", 4); V.text(svg, x2 + w * unit2 / 2, 42, n, "xs b"); V.text(svg, x2 + w * unit2 / 2, 60, "= " + B[key], "sm mono b"); } x2 += w * unit2; });
+      out.innerHTML = res;
+    }
+    draw();
+  })();
+
+  /* 4.5 四级页表 */
+  (function () {
+    const host = V.$("#viz-walk");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 330);
+    let txt = "0x7f3a1c2d5e48", A = null;
+    const inp = V.input(row, "虚拟地址", txt, v => { txt = v; rebuild(); }, { style: "width:180px;font-family:var(--mono)" });
+    const L = [["PML4", "violet"], ["PDPT", "info"], ["PD", "yellow"], ["PT", "ok"]];
+    function parse() {
+      try { const v = BigInt(txt.trim()); if (v < 0n || v >= (1n << 48n)) return null; return v; } catch (e) { return null; }
+    }
+    function steps() {
+      const v = parse();
+      if (v == null) return [{ bad: true, text: "请输入一个小于 2<sup>48</sup> 的十六进制地址，例如 0x7f3a1c2d5e48。" }];
+      const idx = [39n, 30n, 21n, 12n].map(s => Number((v >> s) & 511n)), off = Number(v & 4095n);
+      const fake = (k) => 0x1000 + ((idx[k] * 37 + k * 211) % 0x800);   // 演示用的下级表页框号
+      const pfn = 0x2a000 + (idx[3] * 13 + idx[2]) % 0x1000;
+      const base = { v, idx, off, fake, pfn };
+      const S = [Object.assign({ k: -1, text: `48 位地址被拆成 5 段：4 个 9 位索引（各能选 512 项中的一项）和 12 位页内偏移。` }, base)];
+      L.forEach(([n], k) => S.push(Object.assign({ k, text: k === 0 ? `CR3 寄存器保存着当前进程顶级页表（PML4）的物理地址。用第一个索引 ${idx[0]} 取出第 ${idx[0]} 项，它指向下一级表 PDPT 所在的页框。` : k < 3 ? `用索引 ${idx[k]} 在 ${n} 中取出第 ${idx[k]} 项，得到下一级表的页框号。每一级都是一次内存访问。` : `最后一级 PT 的第 ${idx[3]} 项就是普通的页表项：它给出数据所在的页框号 0x${pfn.toString(16)}，还有 P、R/W 等权限位。` }, base)));
+      S.push(Object.assign({ k: 4, text: `物理地址 = 页框号 0x${pfn.toString(16)} × 4096 + 偏移 0x${off.toString(16)} = <b>0x${(BigInt(pfn) * 4096n + BigInt(off)).toString(16)}</b>。一共访问了 4 次内存才找到它——所以翻译结果要缓存在 TLB 里。` }, base));
+      return S;
+    }
+    const st = V.stepper(host, { steps: steps(), auto: 1500, render(S) {
+      V.clear(svg);
+      if (S.bad) { V.text(svg, 395, 150, "地址无效", "sm b"); return; }
+      // 位字段
+      const fw = [9, 9, 9, 9, 12], cls = ["violet", "info", "yellow", "ok", "fill"], names = ["PML4 索引", "PDPT 索引", "PD 索引", "PT 索引", "页内偏移"];
+      const vals = S.idx.concat([S.off]);
+      let x = 60;
+      fw.forEach((w, i) => {
+        const W = w * 12.5;
+        V.rect(svg, x, 12, W - 3, 40, S.k === i || (S.k === -1) || (S.k === 4 && i === 4) ? cls[i] : "ghost", 4);
+        V.text(svg, x + W / 2, 24, names[i], "xs b"); V.text(svg, x + W / 2, 40, i < 4 ? vals[i] : "0x" + vals[i].toString(16), "sm mono b");
+        x += W;
+      });
+      V.text(svg, 50, 32, "地址", "xs b mute", "end");
+      // 各级表
+      const tx = k => 40 + k * 150, ty = 100, th = 190;
+      V.box(svg, 0, ty + 70, 30, 40, { label: "CR3", cls: S.k === 0 ? "hl" : "fill", labelCls: "xs b" });
+      L.forEach(([n, c], k) => {
+        const X = tx(k) + 20;
+        V.rect(svg, X, ty, 110, th, S.k >= k ? "" : "ghost", 6);
+        V.text(svg, X + 55, ty - 10, n + (k === 0 ? "" : "（页框 0x" + S.fake(k - 1).toString(16) + "）"), "xs b");
+        const ey = ty + 6 + (S.idx[k] / 511) * (th - 22);
+        if (S.k >= k) { V.rect(svg, X + 4, ey, 102, 14, S.k === k ? "hl" : c, 3); V.text(svg, X + 55, ey + 7, "第 " + S.idx[k] + " 项", "xs b"); }
+        V.text(svg, X + 55, ty + th + 14, "512 项 × 8 B = 4 KB", "xs mute");
+        if (S.k > k) { const nx = tx(k + 1) + 20; V.arrow(svg, X + 106, ey + 7, nx - 2, ty + 10, { cls: "thin" }); }
+        if (k === 0 && S.k >= 0) V.arrow(svg, 30, ty + 90, X - 2, ty + 10, { cls: S.k === 0 ? "hl" : "thin" });
+      });
+      // 数据页
+      const DX = tx(4) + 20;
+      V.rect(svg, DX, ty, 110, th, S.k >= 4 ? "info" : "ghost", 6);
+      V.text(svg, DX + 55, ty - 10, "数据页（页框 0x" + S.pfn.toString(16) + "）", "xs b");
+      if (S.k >= 3) { const ey = ty + 6 + (S.idx[3] / 511) * (th - 22); V.arrow(svg, tx(3) + 126, ey + 7, DX - 2, ty + 10, { cls: S.k >= 4 ? "hl" : "thin" }); }
+      if (S.k >= 4) { const oy = ty + 6 + (S.off / 4095) * (th - 22); V.rect(svg, DX + 4, oy, 102, 14, "hl", 3); V.text(svg, DX + 55, oy + 7, "偏移 0x" + S.off.toString(16), "xs b"); }
+    } });
+    function rebuild() { st.setSteps(steps(), 0); }
+  })();
+
+  /* 4.6 TLB 覆盖范围 */
+  (function () {
+    const host = V.$("#viz-tlb");
+    const row = V.controls(host);
+    const row2 = V.controls(host);
+    const svg = V.svg(host, 790, 170);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let pg = 12, ent = 11, ws = 13;  // 2^pg 字节页，2^ent 项（约 1536 用 2048 近似），工作集 2^ws MB… 用对数
+    V.seg(row, [["12", "4 KB 页"], ["21", "2 MB 大页"], ["30", "1 GB 大页"]], "12", v => { pg = +v; draw(); });
+    V.slider(row2, "TLB 项数", 4, 12, ent, 1, v => { ent = v; draw(); }, v => String(2 ** v));
+    V.slider(row2, "工作集", 0, 16, ws, 1, v => { ws = v; draw(); }, v => fmt(2 ** v * 2 ** 20));
+    function fmt(b) { const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; while (b >= 1024 && i < 4) { b /= 1024; i++; } return (+b.toPrecision(3)) + " " + u[i]; }
+    const lo = 14, hi = 44, X0 = 120, X1 = 740, fx = e => X0 + (e - lo) / (hi - lo) * (X1 - X0);
+    function draw() {
+      V.clear(svg);
+      const reachE = ent + pg, wsE = ws + 20;
+      for (let e = 16; e <= hi; e += 4) { V.line(svg, fx(e), 20, fx(e), 120, "v-grid"); V.text(svg, fx(e), 136, fmt(2 ** e), "xs mono mute"); }
+      V.text(svg, X0 - 10, 46, "TLB 覆盖范围", "xs b", "end"); V.rect(svg, X0, 32, fx(reachE) - X0, 28, "info", 4); V.text(svg, fx(reachE) + 6, 46, fmt(2 ** reachE), "xs b", "start");
+      V.text(svg, X0 - 10, 90, "工作集", "xs b", "end"); V.rect(svg, X0, 76, fx(wsE) - X0, 28, "violet", 4); V.text(svg, fx(wsE) + 6, 90, fmt(2 ** wsE), "xs b", "start");
+      V.text(svg, 430, 160, "横轴为对数刻度：每一格是 16 倍", "xs mute");
+      const ratio = 2 ** (reachE - wsE);
+      out.innerHTML = `${2 ** ent} 项 × ${fmt(2 ** pg)} = TLB 覆盖范围 <b>${fmt(2 ** reachE)}</b>。` + (ratio >= 1 ? "工作集完全在覆盖范围内：只要预热完成，几乎所有翻译都命中 TLB。" : `工作集是覆盖范围的 ${(1 / ratio).toLocaleString()} 倍。如果访问在工作集中随机分布，TLB 命中率只有约 <b>${(ratio * 100).toPrecision(2)}%</b>，大部分访存都要先走一遍页表。试试换成大页。`);
+    }
+    draw();
+  })();
+
+  /* 4.7 缺页流程 */
+  (function () {
+    const host = V.$("#viz-fault");
+    const row = V.controls(host);
+    const D = V.diagram(host, { w: 790, h: 300,
+      nodes: [
+        { id: "a", x: 90, y: 50, w: 140, label: "CPU 访问地址" },
+        { id: "b", x: 270, y: 50, w: 140, label: "TLB 未命中" },
+        { id: "c", x: 450, y: 50, w: 150, label: "查页表：P = 0" },
+        { id: "d", x: 660, y: 50, w: 170, label: "缺页异常 → 内核" },
+        { id: "e", x: 660, y: 150, w: 170, label: "地址合法吗？", sub: "查进程的内存区域表" },
+        { id: "f", x: 430, y: 150, w: 180, label: "非法：发送 SIGSEGV", sub: "进程通常被终止" },
+        { id: "g", x: 660, y: 250, w: 170, label: "找一个空闲页框", sub: "没有就先置换（4.8）" },
+        { id: "h", x: 450, y: 250, w: 170, label: "从磁盘读入页面", sub: "进程阻塞，CPU 去做别的" },
+        { id: "i", x: 270, y: 250, w: 140, label: "更新页表项", sub: "P = 1，填入页框号" },
+        { id: "j", x: 90, y: 250, w: 140, label: "重新执行", sub: "这次访问成功" }
+      ],
+      edges: [{ a: "a", b: "b" }, { a: "b", b: "c" }, { a: "c", b: "d" }, { a: "d", b: "e" }, { a: "e", b: "f", label: "否" }, { a: "e", b: "g", label: "是", lx: 14, ly: 0 }, { a: "g", b: "h" }, { a: "h", b: "i" }, { a: "i", b: "j" }, { a: "j", b: "a", dash: true }]
+    });
+    const legal = [
+      { on: ["a"], text: "程序访问一个地址，比如第一次读取 mmap 进来的文件内容，或第一次写入刚 malloc 的内存。" },
+      { on: ["b", "c"], text: "TLB 中没有这一页的翻译，硬件查页表，发现 P = 0：页不在内存中。" },
+      { on: ["d"], text: "硬件触发缺页异常：保存现场，切换到内核态，跳到内核的缺页处理程序。" },
+      { on: ["e"], text: "内核查看进程的内存区域记录：这个地址属于某个合法区域（文件映射、堆、栈……），只是还没有调入。" },
+      { on: ["g"], text: "分配一个空闲页框。如果内存已满，先按置换策略选一页换出（脏页还要先写回）。" },
+      { on: ["h"], text: "如果页的内容在磁盘上（文件或交换区），发起磁盘读并让进程<b>阻塞</b>；调度器运行其他进程。新分配的匿名内存则直接清零，无需读盘（次缺页）。" },
+      { on: ["i"], text: "I/O 完成后，内核更新页表项：填入页框号，设置 P = 1，进程回到就绪队列。" },
+      { on: ["j", "a"], text: "从异常返回时，CPU <b>重新执行</b>刚才那条出错的指令。这一次翻译成功，程序完全感觉不到中间发生过什么。" }
+    ];
+    const illegal = legal.slice(0, 3).concat([
+      { on: ["e"], text: "内核查看进程的内存区域记录：这个地址不属于任何合法区域（例如空指针、数组越界很远、已释放的内存）。" },
+      { on: ["f"], text: "内核向进程发送 SIGSEGV 信号。默认处理是终止进程并打印 “Segmentation fault”。Python 中通常是 C 扩展出错导致的。" }
+    ]);
+    const st = V.stepper(host, { steps: legal, auto: 1500, render(S) { ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"].forEach(id => D.set(id, S.on.includes(id) ? (id === "f" ? "bad" : "hl") : null)); } });
+    V.seg(row, [["ok", "合法访问（页未调入）"], ["bad", "非法地址"]], "ok", v => st.setSteps(v === "ok" ? legal : illegal));
+  })();
+
+  /* 4.7 EAT 图 */
+  (function () {
+    const host = V.$("#viz-eat");
+    const row = V.controls(host);
+    let e = -4;
+    const sup = { "-": "⁻", "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴", "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹" };
+    const pw = v => "10" + String(Math.round(Math.log10(v))).split("").map(c => sup[c]).join("");
+    const nsf = v => v >= 1e6 ? (v / 1e6).toPrecision(3) + " ms" : v >= 1000 ? +(v / 1000).toPrecision(3) + " μs" : +v.toPrecision(3) + " ns";
+    const f = p => (1 - p) * 100 + p * 1e5;
+    const opts = { w: 760, h: 280, x: { min: 1e-7, max: 1e-2, log: true, label: "缺页率（每次访存发生主缺页的概率）", name: "缺页率", fmt: pw, tipFmt: v => v.toExponential(1) }, y: { min: 100, max: 1e4, log: true, label: "平均访存时间", fmt: nsf, tipFmt: nsf }, vlines: [] };
+    V.slider(row, "缺页率", -7, -2, e, 0.5, v => { e = v; upd(); }, v => (10 ** v).toExponential(1));
+    const ch = V.chart(host, opts);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function upd() {
+      const p = 10 ** e;
+      opts.vlines = [{ x: p, label: "当前", cls: "hl" }];
+      ch.update([{ name: "平均访存时间", slot: 1, pts: V.sample(f, 1e-7, 1e-2, 100, true), marks: [[p, f(p)]] }]);
+      out.innerHTML = `缺页率 ${p.toExponential(1)}：平均访存时间 = ${nsf(f(p))}，是无缺页时的 <b>${(f(p) / 100).toPrecision(3)}</b> 倍。` + (f(p) / 100 > 1.1 ? "要让性能下降不超过 10%，缺页率必须低于约 10⁻⁴，即每一万次访存最多一次主缺页。" : "");
+    }
+    upd();
+  })();
+
+  /* 4.8 页面置换 */
+  (function () {
+    const host = V.$("#viz-repl");
+    const row = V.controls(host);
+    const row2 = V.controls(host);
+    const svg = V.svg(host, 790, 260);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let refsTxt = "7 0 1 2 0 3 0 4 2 3 0 3 2", cap = 3, alg = "lru";
+    const inp = V.input(row, "访问序列", refsTxt, v => { refsTxt = v; draw(); }, { style: "width:260px;font-family:var(--mono)" });
+    const sl = V.slider(row, "页框数", 1, 6, cap, 1, v => { cap = v; draw(); });
+    const algSeg = V.seg(row2, [["fifo", "FIFO"], ["lru", "LRU"], ["clock", "Clock"], ["opt", "OPT"]], alg, v => { alg = v; draw(); });
+    const preset = (t, c, a) => { inp.value = refsTxt = t; sl.value = c; sl.dispatchEvent(new Event("input")); if (a) [...algSeg.children].find(b => b.textContent.toLowerCase() === a).click(); draw(); };
+    V.button(row2, "练习 3 的序列", () => preset("7 0 1 2 0 3 0 4 2 3 0 3 2", 3));
+    V.button(row2, "Belady 异常（FIFO，试试 3 和 4 个页框）", () => preset("1 2 3 4 1 2 5 1 2 3 4 5", 3, "fifo"));
+    V.button(row2, "循环扫描（LRU 的最坏情况）", () => preset("1 2 3 4 1 2 3 4 1 2 3 4", 3, "lru"));
+    function sim(refs, cap, alg) {
+      const slots = Array(cap).fill(null), meta = Array(cap).fill(0), rb = Array(cap).fill(0); let hand = 0, faults = 0; const cols = [];
+      refs.forEach((p, t) => {
+        let k = slots.indexOf(p); const hit = k >= 0; let vic = null;
+        if (hit) { if (alg === "lru") meta[k] = t; if (alg === "clock") rb[k] = 1; }
+        else {
+          faults++;
+          k = slots.indexOf(null);
+          if (k < 0) {
+            if (alg === "fifo" || alg === "lru") k = meta.indexOf(Math.min(...meta));
+            else if (alg === "opt") { let best = -1; slots.forEach((q, i) => { let nx = refs.indexOf(q, t + 1); if (nx < 0) nx = Infinity; if (nx > best) { best = nx; k = i; } }); }
+            else { while (rb[hand]) { rb[hand] = 0; hand = (hand + 1) % cap; } k = hand; hand = (hand + 1) % cap; }
+            vic = slots[k];
+          }
+          slots[k] = p; meta[k] = t; rb[k] = 1;
+        }
+        cols.push({ p, slots: slots.slice(), hit, k, vic, rb: rb.slice(), hand });
+      });
+      return { cols, faults };
+    }
+    const chartHost = V.h("div", {}); host.appendChild(chartHost);
+    const ch = V.chart(chartHost, { w: 760, h: 240, x: { min: 1, max: 7, label: "页框数", name: "页框数", ticks: [1, 2, 3, 4, 5, 6, 7], fmt: v => v }, y: { min: 0, max: 12, label: "缺页次数", fmt: v => Math.round(v) }, margin: { r: 70 } });
+    function draw() {
+      const refs = refsTxt.trim().split(/[\s,]+/).filter(Boolean).slice(0, 20);
+      V.clear(svg);
+      if (!refs.length) { out.innerHTML = "请输入访问序列。"; return; }
+      const R = sim(refs, cap, alg);
+      const cw = Math.min(34, 640 / refs.length), x0 = 110, y0 = 40, rh = 30;
+      svg.setAttribute("viewBox", `0 0 790 ${y0 + cap * rh + 60}`);
+      V.text(svg, x0 - 10, 22, "访问", "xs b mute", "end");
+      for (let r = 0; r < cap; r++) V.text(svg, x0 - 10, y0 + r * rh + 13, "页框 " + r, "xs b mute", "end");
+      R.cols.forEach((c, t) => {
+        const x = x0 + t * cw;
+        V.text(svg, x + cw / 2, 22, c.p, "sm mono b");
+        c.slots.forEach((q, r) => {
+          const cls = r === c.k ? (c.hit ? "ok" : "hl") : q == null ? "ghost" : "";
+          V.rect(svg, x + 1, y0 + r * rh, cw - 2, rh - 4, cls, 3);
+          if (q != null) V.text(svg, x + cw / 2, y0 + r * rh + 13, q, "xs mono" + (r === c.k ? " b" : ""));
+          if (alg === "clock" && q != null) V.text(svg, x + cw - 4, y0 + r * rh + 21, c.rb[r], "xs mute", "end");
+        });
+        V.text(svg, x + cw / 2, y0 + cap * rh + 10, c.hit ? "✓" : "✗", "xs " + (c.hit ? "mute" : "b"));
+      });
+      V.text(svg, x0 - 10, y0 + cap * rh + 10, "缺页", "xs b mute", "end");
+      V.text(svg, x0, y0 + cap * rh + 36, `${alg.toUpperCase()}，${cap} 个页框：缺页 ${R.faults} 次 / ${refs.length} 次访问` + (alg === "clock" ? "（格子右下角的小数字是 A 位）" : ""), "sm b", "start");
+      const fr = n => ["fifo", "lru", "opt"].map(a => sim(refs, n, a).faults);
+      const step = refs.length <= 12 ? 2 : 4, top = Math.ceil(Math.max(4, refs.length) / step) * step;
+      ch.rescale(null, { max: top, ticks: V.range(top / step + 1).map(i => i * step) });
+      const tab = V.range(1, 8).map(n => [n].concat(fr(n)));
+      ch.update([{ name: "FIFO", slot: 1, pts: tab.map(r => [r[0], r[1]]) }, { name: "LRU", slot: 2, pts: tab.map(r => [r[0], r[2]]) }, { name: "OPT", slot: 3, pts: tab.map(r => [r[0], r[3]]) }]);
+      const all = ["fifo", "lru", "clock", "opt"].map(a => a.toUpperCase() + " " + sim(refs, cap, a).faults).join("　");
+      let anomaly = "";
+      for (let n = 1; n < 7; n++) if (fr(n + 1)[0] > fr(n)[0]) anomaly = `<br><b>Belady 异常</b>：FIFO 用 ${n} 个页框缺页 ${fr(n)[0]} 次，用 ${n + 1} 个反而缺页 ${fr(n + 1)[0]} 次。`;
+      out.innerHTML = `${cap} 个页框时各算法的缺页次数：${all}。` + anomaly;
+    }
+    draw();
+  })();
+
+  /* 4.9 写时复制 */
+  (function () {
+    const host = V.$("#viz-cow");
+    const svg = V.svg(host, 790, 270);
+    const pages = ["代码", "数据", "栈"];
+    const steps = [
+      { P: [[5, "R"], [8, "RW"], [12, "RW"]], C: null, frames: { 5: 1, 8: 1, 12: 1 }, text: "fork 之前：父进程的三个页分别在页框 5、8、12。代码页只读，数据页和栈页可写。" },
+      { P: [[5, "R"], [8, "R·COW"], [12, "R·COW"]], C: [[5, "R"], [8, "R·COW"], [12, "R·COW"]], frames: { 5: 2, 8: 2, 12: 2 }, hl: "fork", text: "fork：内核为子进程<b>复制页表</b>（而不是复制页面），两边指向同一批页框，并把原本可写的页都改为<b>只读</b>、标记为写时复制。每个页框的引用计数变为 2。" },
+      { P: [[5, "R"], [8, "R·COW"], [12, "R·COW"]], C: [[5, "R"], [8, "R·COW"], [12, "R·COW"]], frames: { 5: 2, 8: 2, 12: 2 }, hl: "c1", text: "子进程读取数据页：只读页可以正常读，不触发任何异常，依然共享。" },
+      { P: [[5, "R"], [8, "R·COW"], [12, "R·COW"]], C: [[5, "R"], [8, "R·COW"], [12, "R·COW"]], frames: { 5: 2, 8: 2, 12: 2 }, hl: "c2", fault: true, text: "子进程写栈页：页表项是只读的，硬件触发<b>保护异常</b>。内核发现这是写时复制页，而不是真正的非法写入。" },
+      { P: [[5, "R"], [8, "R·COW"], [12, "RW"]], C: [[5, "R"], [8, "R·COW"], [14, "RW"]], frames: { 5: 2, 8: 2, 12: 1, 14: 1 }, hl: "c2", copy: true, text: "内核分配新页框 14，把页框 12 的内容复制过去，让子进程的栈页指向 14 并恢复可写，然后重新执行写指令。页框 12 只剩父进程在用，也可以恢复为可写。" },
+      { P: [[5, "R"], [8, "R·COW"], [12, "RW"]], C: [[20, "R"], [21, "RW"], [22, "RW"]], frames: { 5: 1, 8: 1, 12: 1, 20: 1, 21: 1, 22: 1 }, exec: true, text: "如果子进程接着调用 exec（shell 运行命令就是这样），整个地址空间被新程序替换，之前共享的页一页都没有复制过。这就是 fork + exec 很便宜的原因。" }
+    ];
+    const FR = [5, 8, 12, 14, 20, 21, 22];
+    V.stepper(host, { steps, auto: 1800, render(S) {
+      V.clear(svg);
+      const fy = f => 30 + FR.indexOf(f) * 32;
+      V.text(svg, 395, 14, "物理页框", "xs b mute");
+      FR.forEach(f => {
+        const n = S.frames[f];
+        V.rect(svg, 330, fy(f), 130, 26, n ? (f === 14 && S.copy ? "hl" : n > 1 ? "violet" : "info") : "ghost", 4);
+        V.text(svg, 395, fy(f) + 13, "页框 " + f + (n ? "　引用 " + n : ""), "xs" + (n ? " b" : " mute"));
+      });
+      const table = (x, title, rows, who) => {
+        V.text(svg, x + 90, 14, title, "xs b mute");
+        if (!rows) { V.text(svg, x + 90, 80, "（尚不存在）", "xs mute"); return; }
+        rows.forEach(([f, perm], i) => {
+          const y = 40 + i * 70, hot = (who === "c" && S.hl === "c" + i) || S.hl === "fork";
+          V.rect(svg, x, y, 180, 50, hot ? "hl" : perm.includes("COW") ? "yellow" : "", 6);
+          V.text(svg, x + 12, y + 16, pages[i] + (S.exec && who === "c" ? "（新程序）" : ""), "xs b", "start");
+          V.text(svg, x + 12, y + 34, "→ 页框 " + f + "　" + perm, "xs", "start");
+          const ax = who === "p" ? x + 182 : x - 2, bx = who === "p" ? 328 : 462;
+          V.arrow(svg, ax, y + 25, bx, fy(f) + 13, { cls: hot ? "hl" : "thin" });
+        });
+      };
+      table(30, "父进程页表", S.P, "p");
+      table(580, "子进程页表", S.C, "c");
+      if (S.fault) V.text(svg, 670, 262, "✗ 写只读页 → 保护异常", "xs b");
+    } });
+  })();
+});
+</script>
+</body>
+</html>

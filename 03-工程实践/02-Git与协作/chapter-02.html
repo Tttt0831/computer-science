@@ -1,0 +1,763 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 2 章 分支、合并与改写历史 · Git 与协作 · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+<style>
+.m3-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 8px 0 10px; }
+.m3-grid label { display: block; font-size: 12.5px; color: var(--text-2); margin-bottom: 4px; font-weight: 600; }
+.m3-grid textarea { width: 100%; height: 132px; box-sizing: border-box; font: 13px/1.5 var(--mono); padding: 6px 8px;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); resize: vertical; }
+.m3-out { font: 13px/1.55 var(--mono); border: 1px solid var(--border); border-radius: 8px; padding: 8px 0; margin: 0; background: var(--surface); }
+.m3-out div { padding: 0 12px; white-space: pre; }
+.m3-out .ours { background: var(--ok-soft); } .m3-out .theirs { background: var(--info-soft); }
+.m3-out .both { background: color-mix(in srgb, var(--violet) 14%, var(--surface)); }
+.m3-out .conflict { background: var(--bad-soft); } .m3-out .mark { color: var(--bad); font-weight: 700; background: var(--bad-soft); }
+.m3-legend { font-size: 12.5px; color: var(--text-2); margin: 6px 0 0; display: flex; gap: 14px; flex-wrap: wrap; }
+.m3-legend i { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 4px; vertical-align: -1px; }
+@media (max-width: 760px) { .m3-grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body data-page="chapter" data-course="02" data-chapter="2">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">Git 与协作 · 第 2 章</p>
+  <h1>分支、合并与改写历史</h1>
+  <p class="lead">上一章看到，分支只是一个指向提交的指针，开分支几乎不花成本。真正需要理解的是分支怎样再合到一起：什么时候 Git 只是把指针往前挪，什么时候要做三方合并，冲突从哪来、怎样解决。然后是改写历史：变基把提交搬到新的起点，reset 把分支往回拨，reflog 帮你找回以为丢掉的提交。最后用 git bisect 在 100 个提交里，只测 7 次就找出是哪一个改坏了代码。</p>
+  <p class="question"><b>核心问题</b>两个人同时改了代码，Git 怎样把它们合在一起？改错了又怎样退回？</p>
+  <div class="chips"><span class="chip">约 90 分钟</span><span class="chip">6 节</span><span class="chip">交互：谁能走到谁 · 两种合并 · 三方合并试验台 · 变基 · 三种 reset · 二分查找</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>提交图</h2>
+<div class="key">每个提交记着它的父提交，所有提交连成一张<b>有向无环图</b>（DAG）：箭头从新提交指向旧提交。一个分支“包含”哪些提交，就是从它指向的提交出发，顺着父提交能走到的所有提交。</div>
+<p>git_merge.sh 建一个训练小项目：两个提交以后，从 main 分出两个分支，lr 分支改学习率，epochs 分支改训练轮数并加一行计时。<code>git log --graph</code> 把提交图画在终端里，每个 <code>*</code> 是一个提交，竖线和斜线是父子关系：</p>
+<pre data-lang="out" data-title="git_merge.sh 的输出（第 1 部分）">1) 提交图
+$ git log --graph --oneline --all
+* 87df03e 记录每轮耗时
+* 8a27cbf 训练 20 轮
+| * 8328fcd 学习率改成 0.02
+|/  
+* f622476 加入数据增强
+* 0788583 初始版本</pre>
+<div class="viz" id="viz-dag">
+  <p class="viz-title">谁能走到谁</p>
+  <p class="viz-hint">选一个分支，绿色是从它能走到的提交，也就是这个分支包含的提交。再选一个“去掉”的分支，剩下的就是 git log 甲..乙 列出的提交：在乙里、不在甲里。</p>
+</div>
+<p>“在乙里、不在甲里”这个集合很常用。<code>git log main..epochs</code> 列出 epochs 有、main 还没有的提交，也就是把 epochs 合进 main 会带来什么；反过来 <code>git log epochs..main</code> 是空的，说明 main 上没有 epochs 缺的东西。后面的变基和二分查找，用的都是这种“从哪到哪”的范围。</p>
+</section>
+
+<section class="sec">
+<h2>快进与三方合并</h2>
+<div class="key">合并分支时，Git 先找两边的<b>共同祖先</b>（merge base）。如果当前分支就是对方的祖先，说明这期间当前分支没有新提交，只要把指针往前挪，这叫<b>快进</b>。否则两边都有新提交，Git 拿共同祖先、当前分支、对方分支三个版本做<b>三方合并</b>，生成一个有两个父提交的<b>合并提交</b>。</div>
+<pre data-lang="out" data-title="git_merge.sh 的输出（第 2、3 部分）">2) 快进合并
+$ git merge lr
+Updating f622476..8328fcd
+Fast-forward
+ config.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+$ git log --oneline --decorate -1
+8328fcd (HEAD -&gt; main, lr) 学习率改成 0.02
+
+3) 三方合并
+$ git merge-base main epochs | cut -c1-7
+f622476
+$ git merge -m "合并 epochs" epochs
+Auto-merging config.py
+Merge made by the 'ort' strategy.
+ config.py | 2 +-
+ train.py  | 1 +
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+$ git cat-file -p HEAD | head -3
+tree 529369d36c98f9db372ffc9c510151b8dc5c6920
+parent 8328fcda0b287ef77cb291c428d24c9c9fe49e49
+parent 87df03eccf6542483c92ec3b9b0005dad8a09c3f
+$ cat config.py
+lr = 0.02
+batch = 32
+epochs = 20
+model = "mlp"
+seed = 0
+$ git log --graph --oneline
+*   3a65d6e 合并 epochs
+|\  
+| * 87df03e 记录每轮耗时
+| * 8a27cbf 训练 20 轮
+* | 8328fcd 学习率改成 0.02
+|/  
+* f622476 加入数据增强
+* 0788583 初始版本</pre>
+<div class="viz" id="viz-merge">
+  <p class="viz-title">两种合并</p>
+  <p class="viz-hint">逐步播放上面的两次合并。圆点是提交，方框是分支；橙色是这一步变了的地方。所有哈希都来自实测。</p>
+</div>
+<p>快进以后 main 和 lr 指向同一个提交，没有产生新提交，历史仍然是一条线。合并 epochs 时两边已经分叉：main 多了“学习率改成 0.02”，epochs 多了两个提交。合并提交 3a65d6e 有两个 parent，合并后的 config.py 里，lr = 0.02 来自 main，epochs = 20 来自 epochs 分支。</p>
+<p>为什么要三个版本，只比较两边不行吗？看 config.py 的第一行：main 这边是 0.02，epochs 那边是 0.01。只看这两个版本，分不清是 main 改了它还是 epochs 改了它。有了共同祖先就清楚了：祖先里是 0.01，epochs 没动，main 改了，所以用 main 的。规则只有三条：</p>
+<table>
+<thead><tr><th>祖先 → 当前分支（ours）</th><th>祖先 → 对方分支（theirs）</th><th>合并结果</th></tr></thead>
+<tbody>
+<tr><td>没改</td><td>改了</td><td>用 theirs 的</td></tr>
+<tr><td>改了</td><td>没改</td><td>用 ours 的</td></tr>
+<tr><td>改了</td><td>改了，改得一样</td><td>用改后的</td></tr>
+<tr><td>改了</td><td>改了，改得不一样</td><td><b>冲突</b>，交给人决定</td></tr>
+</tbody>
+</table>
+<div class="tip">想在快进的情况下也留下一个合并提交（让“这几个提交是一起合进来的”在历史里看得出来），用 <code>git merge --no-ff</code>；反过来，只接受快进、不允许生成合并提交，用 <code>git merge --ff-only</code>。</div>
+</section>
+
+<section class="sec">
+<h2>冲突</h2>
+<div class="key">两边改了同一处，而且改得不一样，Git 就停下来，报告<b>冲突</b>。它把三个版本都存进暂存区（编号 1、2、3：祖先、当前分支、对方分支），在工作区的文件里用冲突标记把两边的写法都列出来，等你改成想要的样子，再 add、commit。</div>
+<p>接着上面的项目：wide 分支把 batch 加到 64、学习率调到 0.04；同时 main 把学习率调回 0.01。两边都改了学习率那一行：</p>
+<pre data-lang="out" data-title="git_merge.sh 的输出（第 4 部分）">4) 冲突
+$ git merge wide
+Auto-merging config.py
+CONFLICT (content): Merge conflict in config.py
+Automatic merge failed; fix conflicts and then commit the result.
+（退出码 1）
+$ git status --short
+UU config.py
+$ cat config.py
+&lt;&lt;&lt;&lt;&lt;&lt;&lt; HEAD
+lr = 0.01
+batch = 32
+=======
+lr = 0.04
+batch = 64
+&gt;&gt;&gt;&gt;&gt;&gt;&gt; wide
+epochs = 20
+model = "mlp"
+seed = 0
+$ git ls-files -s config.py
+100644 e675851e4f7a897cf554c1b168e566be3716d477 1	config.py
+100644 6f461aeb3028ac7c93a215ce4594a10d8557dcf7 2	config.py
+100644 75850cff2e784566e8e8e0ddac2462deb71edd7d 3	config.py
+$ git checkout --conflict=diff3 config.py &amp;&amp; head -10 config.py
+Recreated 1 merge conflict
+&lt;&lt;&lt;&lt;&lt;&lt;&lt; ours
+lr = 0.01
+batch = 32
+||||||| base
+lr = 0.02
+batch = 32
+=======
+lr = 0.04
+batch = 64
+&gt;&gt;&gt;&gt;&gt;&gt;&gt; theirs
+（手动改好：保留 batch = 64，学习率定为 0.03）
+$ git add config.py &amp;&amp; git commit -q --no-edit &amp;&amp; git log --graph --oneline -3
+*   fa20850 Merge branch 'wide'
+|\  
+| * efb0dae batch 加到 64，学习率跟着调到 0.04
+* | c3f4387 学习率调回 0.01
+|/  </pre>
+<p><code>UU</code> 表示两边都改了、还没解决。冲突标记之间，<code>&lt;&lt;&lt;&lt;&lt;&lt;&lt; HEAD</code> 下面是当前分支的写法，<code>=======</code> 下面是对方的写法。注意 batch 那一行：只有 wide 改了它，本来可以自动合并，但它紧挨着冲突的那一行，于是被并进了同一个冲突块。<code>git ls-files -s</code> 显示暂存区里 config.py 同时有编号 1、2、3 三份，这就是第 1 章说的“冲突的几个版本放在暂存区里”。用 diff3 风格重新生成冲突标记，中间多出一段祖先版本，判断“谁改了什么”就容易多了。解决的办法是把文件改成想要的内容，<code>git add</code> 把三份合成一份，再提交。</p>
+<p>三方合并的算法并不神秘。merge3.py 用 Python 标准库的 difflib，一百行左右就实现了：先找出三个版本都一样的“稳定块”，夹在稳定块之间的就是“不稳定块”，对每个不稳定块套用上一节的规则。</p>
+<pre data-lang="py" data-title="merge3.py：三方合并">def resolve(b, a, t):
+    """一个“不稳定块”：base 的一段 b，在两边分别变成了 a 和 t。"""
+    if a == t:
+        return ("both", a)           # 两边改成了一样的
+    if a == b:
+        return ("theirs", t)         # 只有 theirs 改了：用 theirs 的
+    if t == b:
+        return ("ours", a)           # 只有 ours 改了：用 ours 的
+    return ("conflict", b, a, t)     # 两边都改了，改得还不一样：冲突
+
+def merge3(base, ours, theirs):
+    """把三个版本切成块：三边都一样的“稳定块”，和夹在中间的“不稳定块”。"""
+    ma, mb = matches(base, ours), matches(base, theirs)
+
+    def stable(i, a, b):             # base 第 i 行在两边都对上了，而且位置正好接上
+        return ma.get(i) == a and mb.get(i) == b
+
+    o = a = b = 0
+    chunks = []
+    while True:
+        k = 0                        # 从这里开始，三边连续一样的有几行
+        while o + k in ma and stable(o + k, a + k, b + k):
+            k += 1
+        if k:
+            chunks.append(("same", base[o:o + k]))
+            o, a, b = o + k, a + k, b + k
+            continue
+        # 找下一个三边都对得上的 base 行；中间这一段就是不稳定块
+        nxt = next((i for i in range(o, len(base))
+                    if i in ma and i in mb and ma[i] &gt;= a and mb[i] &gt;= b), None)
+        if nxt is None:
+            o2, a2, b2 = len(base), len(ours), len(theirs)
+        else:
+            o2, a2, b2 = nxt, ma[nxt], mb[nxt]
+        if base[o:o2] or ours[a:a2] or theirs[b:b2]:
+            chunks.append(resolve(base[o:o2], ours[a:a2], theirs[b:b2]))
+        if nxt is None:
+            return chunks
+        o, a, b = o2, a2, b2</pre>
+<pre data-lang="out" data-title="merge3.py 和 git merge-file 比较">1) 和 git merge-file 比较
+$ python merge3.py --check
+两边改了不同的行                   merge3：干净合并   git：干净合并   结果相同
+两边把同一行改成不同的值           merge3：1 处冲突   git：1 处冲突   结果相同
+两边把同一行改成一样的值           merge3：干净合并   git：干净合并   结果相同
+两边改了相邻的两行                 merge3：1 处冲突   git：1 处冲突   结果相同
+一边删掉一行，另一边改了别处       merge3：干净合并   git：干净合并   结果相同
+两边在同一个位置加了不同的行       merge3：1 处冲突   git：1 处冲突   结果相同
+一边在开头加一行，一边在末尾加一行 merge3：干净合并   git：干净合并   结果相同
+7/7 个例子的合并结果和 git merge-file 逐字节相同</pre>
+<p>7 个例子，merge3.py 的合并结果和 Git 自己的 <code>git merge-file</code> 逐字节相同，包括冲突标记。其中“两边改了相邻的两行”也是冲突：在两处修改之间，三个版本没有任何一行是一样的，算法没法确定它们是两处独立的修改。</p>
+<div class="viz" id="viz-m3">
+  <p class="viz-title">三方合并试验台</p>
+  <p class="viz-hint">选一个例子，或者直接改三个框里的文字，下面立刻显示合并结果：绿色来自 ours，蓝色来自 theirs，紫色是两边改得一样，红色是冲突。算法和 merge3.py 一样，在浏览器里运行。</p>
+</div>
+<div class="warn">没有冲突不等于合并对了。三方合并只按行比较文字，不懂代码的意思：一个分支把函数 <code>load()</code> 改名成 <code>load_data()</code>，另一个分支在别处新加了一次 <code>load()</code> 调用，两处修改不在同一行，合并干干净净，程序却跑不起来。所以合并之后一定要跑一遍测试，这是第 3 章持续集成要自动化的事。</div>
+<div class="tip">合并到一半想放弃，<code>git merge --abort</code> 回到合并之前。设置 <code>git config --global merge.conflictStyle zdiff3</code>，以后的冲突标记都会带上祖先版本（zdiff3 是 diff3 的改进版，会把两边相同的行挪到冲突块外面）。</div>
+</section>
+
+<section class="sec">
+<h2>变基：把提交搬到新的起点</h2>
+<div class="key"><b>变基</b>（rebase）把当前分支独有的提交，按顺序在另一个起点上重新做一遍，得到改动相同、哈希不同的新提交，再把分支指针挪到最后一个新提交上。结果是一条直线的历史，就像这个分支是从最新的 main 才开始的。</div>
+<pre data-lang="out" data-title="git_rebase.sh 的输出（第 1、2 部分）">1) 变基之前：两条线分开了
+$ git log --graph --oneline --all
+* b843f02 加入说明文件
+| * 7e380d8 早停的耐心值可以配置
+| * 9c442b9 加入早停
+|/  
+* 3a81f97 初始版本
+
+2) 变基：把 feature 上的提交搬到 main 的最新提交后面
+$ git switch -q feature &amp;&amp; git rebase main
+Successfully rebased and updated refs/heads/feature.
+$ git log --graph --oneline --all
+* b95e717 早停的耐心值可以配置
+* e59892f 加入早停
+* b843f02 加入说明文件
+* 3a81f97 初始版本
+$ git range-diff -s main ORIG_HEAD feature
+1:  9c442b9 = 1:  e59892f 加入早停
+2:  7e380d8 = 2:  b95e717 早停的耐心值可以配置
+$ git cat-file -t ORIG_HEAD
+commit
+$ git switch -q main &amp;&amp; git merge --ff-only feature
+Updating b843f02..b95e717
+Fast-forward
+ config.py | 1 +
+ train.py  | 1 +
+ 2 files changed, 2 insertions(+)
+$ git log --oneline
+b95e717 早停的耐心值可以配置
+e59892f 加入早停
+b843f02 加入说明文件
+3a81f97 初始版本</pre>
+<div class="viz" id="viz-rebase">
+  <p class="viz-title">变基一步一步做了什么</p>
+  <p class="viz-hint">逐步播放 git rebase main 和随后的快进。橙色是新做出来的提交，灰色是不再有分支指着的旧提交。</p>
+</div>
+<p>为什么哈希变了？新提交的改动一样，但父提交从 3a81f97 变成了 b843f02，提交对象的内容变了，哈希就变了（第 1 章）。<code>git range-diff</code> 逐个比较新旧两组提交，<code>=</code> 表示改动完全相同。旧提交并没有被删掉，ORIG_HEAD 还指着旧的最后一个提交，reflog 里也有记录。变基之后 main 可以直接快进，整个历史是一条直线，不需要合并提交。</p>
+<p>交互式变基（<code>git rebase -i</code>）可以在重做的同时整理提交：调换顺序、修改说明、把几个提交压成一个。它会打开一个列表让你逐行编辑，pick 表示照原样重做，fixup 表示并进上一个提交并丢掉自己的说明。这里用 sed 代替手工编辑：</p>
+<pre data-lang="out" data-title="git_rebase.sh 的输出（第 3 部分）">3) 交互式变基：把两个小提交压成一个
+$ git log --oneline -3
+5e3a435 预热步数写错了，改成 500
+42c4cf9 加入学习率预热
+b95e717 早停的耐心值可以配置
+$ GIT_SEQUENCE_EDITOR="sed -i '2s/^pick/fixup/'" git rebase -i HEAD~2
+Successfully rebased and updated refs/heads/main.
+$ git log --oneline -3
+7c06ada 加入学习率预热
+b95e717 早停的耐心值可以配置
+e59892f 加入早停
+$ tail -1 config.py &amp;&amp; git show --format= --stat HEAD
+warmup = 500
+ config.py | 1 +
+ 1 file changed, 1 insertion(+)</pre>
+<p>“加入学习率预热”和“预热步数写错了”压成了一个提交，只留下最终的 warmup = 500，审阅的人不用再看那个写错又改回来的过程。提交合并请求之前，这样整理一下自己的提交是好习惯。</p>
+<div class="warn"><b>不要对别人已经拿到的提交变基。</b>变基生成的是新提交，旧提交还留在别人的仓库里。你强制推送（push --force）新提交以后，同事再拉取，就会看到同样的改动出现两遍，或者一堆莫名其妙的冲突。只对还没推送、或者只有你自己在用的分支变基；共享的分支用合并。</div>
+<table>
+<thead><tr><th></th><th>合并（merge）</th><th>变基（rebase）</th></tr></thead>
+<tbody>
+<tr><td>历史</td><td>保留真实的分叉和合并，有合并提交</td><td>一条直线，像是按顺序开发的</td></tr>
+<tr><td>已有的提交</td><td>不变</td><td>换成新提交，哈希全变</td></tr>
+<tr><td>冲突</td><td>合并时一次解决</td><td>每重做一个提交都可能冲突，要逐个解决</td></tr>
+<tr><td>适合</td><td>把功能分支合进共享的 main</td><td>推送前整理自己的本地分支，跟上最新的 main</td></tr>
+</tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2>撤销：revert、reset 与 reflog</h2>
+<div class="key">三种工具，适用场合不同：<b>revert</b> 新增一个提交，把某个旧提交的改动反着做一遍，历史只增不减，适合已经推送的提交；<b>reset</b> 把当前分支直接拨回某个旧提交，后面的提交从分支上消失，只适合还没推送的本地提交；<b>reflog</b> 记着 HEAD 去过的每一个地方，reset 错了可以靠它找回来。</div>
+<pre data-lang="out" data-title="git_undo.sh 的输出（第 1 部分）">1) revert：加一个反向的提交，历史不动
+$ git log --oneline
+8c104cb batch 改成 64
+c9f938d 加入评测脚本
+1aa2b8b 学习率改成 0.1
+1e6882a 初始版本
+$ git revert --no-edit HEAD~2
+Auto-merging config.py
+[main 45b552a] Revert "学习率改成 0.1"
+ Date: Mon Jan 5 15:00:00 2026 +0800
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+$ git log --oneline
+45b552a Revert "学习率改成 0.1"
+8c104cb batch 改成 64
+c9f938d 加入评测脚本
+1aa2b8b 学习率改成 0.1
+1e6882a 初始版本
+$ cat config.py
+lr = 0.01
+epochs = 10
+model = "mlp"
+batch = 64</pre>
+<p>revert 撤销的是中间的“学习率改成 0.1”，它之后的两个提交原样保留：lr 回到 0.01，batch = 64 不受影响。revert 本质上也是一次三方合并（把那个提交的改动反过来合进当前版本），所以也可能冲突。</p>
+<p>reset 有三种模式，区别在于第 1 章的三个区域里，除了分支，还有哪些跟着退回去：</p>
+<pre data-lang="out" data-title="git_undo.sh 的输出（第 2 部分）">2) reset 的三种模式：分支往回退一步，暂存区和工作区跟不跟着变
+$ git reset --soft HEAD~1
+$ git log --oneline -1 &amp;&amp; git status --short &amp;&amp; grep lr config.py
+8c104cb batch 改成 64
+M  config.py
+lr = 0.01
+$ git reset --mixed HEAD~1
+Unstaged changes after reset:
+M	config.py
+$ git log --oneline -1 &amp;&amp; git status --short &amp;&amp; grep lr config.py
+8c104cb batch 改成 64
+ M config.py
+lr = 0.01
+$ git reset --hard HEAD~1
+HEAD is now at 8c104cb batch 改成 64
+$ git log --oneline -1 &amp;&amp; git status --short &amp;&amp; grep lr config.py
+8c104cb batch 改成 64
+lr = 0.1</pre>
+<div class="viz" id="viz-reset">
+  <p class="viz-title">三种 reset</p>
+  <p class="viz-hint">选一种模式，看 git reset --模式 HEAD~1 之后，分支、暂存区和工作区里的 config.py 各是哪个版本。橙色是被退回去的区域。数据来自上面的实测。</p>
+</div>
+<p>--soft 只挪分支，被撤掉的那个提交的改动还在暂存区里，马上就能重新提交，适合“刚才的提交说明写错了”或者想把最近几个提交合成一个；--mixed（默认）连暂存区一起退回，改动还在工作区；--hard 三个区域全部退回，工作区里的修改直接丢掉。</p>
+<pre data-lang="out" data-title="git_undo.sh 的输出（第 3 部分）">3) reflog：reset --hard 丢掉的提交还能找回来
+$ git reset --hard HEAD~2
+HEAD is now at c9f938d 加入评测脚本
+$ git log --oneline
+c9f938d 加入评测脚本
+1aa2b8b 学习率改成 0.1
+1e6882a 初始版本
+$ git reflog -4
+c9f938d HEAD@{0}: reset: moving to HEAD~2
+45b552a HEAD@{1}: revert: Revert "学习率改成 0.1"
+8c104cb HEAD@{2}: commit: batch 改成 64
+c9f938d HEAD@{3}: commit: 加入评测脚本
+$ git reset --hard HEAD@{1}
+HEAD is now at 45b552a Revert "学习率改成 0.1"
+$ git log --oneline -2
+45b552a Revert "学习率改成 0.1"
+8c104cb batch 改成 64</pre>
+<p><code>reset --hard HEAD~2</code> 之后，git log 里已经看不到后两个提交了。但 reflog 记着：HEAD@{1} 就是 reset 之前的位置。reset 回去，一切恢复。reflog 只在本地，默认保留 90 天；它找得回所有提交过的东西，找不回从来没有 add 或提交过的修改。</p>
+<table>
+<thead><tr><th>想做的事</th><th>命令</th></tr></thead>
+<tbody>
+<tr><td>丢掉工作区里某个文件还没 add 的修改</td><td><code>git restore 文件</code>（找不回来，先想清楚）</td></tr>
+<tr><td>取消 add，修改留在工作区</td><td><code>git restore --staged 文件</code></td></tr>
+<tr><td>改最近一次提交的内容或说明（还没推送）</td><td><code>git commit --amend</code></td></tr>
+<tr><td>撤掉最近几个还没推送的提交</td><td><code>git reset --soft / --mixed / --hard HEAD~n</code></td></tr>
+<tr><td>撤销一个已经推送的提交</td><td><code>git revert 提交</code></td></tr>
+<tr><td>reset、变基做错了，想回到之前</td><td><code>git reflog</code> 找到位置，再 <code>git reset --hard HEAD@{n}</code></td></tr>
+</tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2>二分查找出错的提交</h2>
+<div class="key">知道一个好的旧提交和一个坏的新提交，就能二分：测中间那个提交，好就说明问题出在后半段，坏就说明在前半段，每测一次范围减半。100 个提交最多测 7 次（2<sup>7</sup> = 128 ≥ 100）。<code>git bisect run</code> 还能全自动：给它一个检查脚本，退出码 0 表示好，1 表示坏。</div>
+<p>git_bisect.sh 生成 100 个提交，每个提交都改一下 metrics.py；从第 73 个起，准确率函数里的 <code>/</code> 被误写成了整除 <code>//</code>，accuracy(3, 4) 从 0.75 变成 0。检查脚本 check.py 就是计算一次 accuracy(3, 4)：</p>
+<pre data-lang="out" data-title="git_bisect.sh 的输出">1) 100 个提交，最新的那个是坏的
+$ git log --oneline -3
+07eb634 第 100 次修改
+4e480df 第 99 次修改
+e60c17c 第 98 次修改
+$ python ../check.py &amp;&amp; echo 好 || echo 坏
+坏
+
+2) 告诉 git 一个坏的、一个好的提交，让它自动二分
+$ git bisect start HEAD $(git rev-list --max-parents=0 HEAD)
+Bisecting: 49 revisions left to test after this (roughly 6 steps)
+[aba9b0b735e547b86c2abe637b3add2f6541eeae] 第 50 次修改
+$ git bisect run python ../check.py | grep -E "^\[|is the first"
+[f4eb638f6466a4100bcd95bd39d304ad8d0a93c9] 第 75 次修改
+[ff12783b52cd9bd07fc0cc2f491038dca3d18594] 第 62 次修改
+[d00eb3055a9898cd0f5bfb64f1b568779ea7c656] 第 68 次修改
+[af5df92ab1d4113de1b95be1731509acdb639760] 第 71 次修改
+[950117d956e69e75e7345181435b887433f0d1d2] 第 73 次修改
+[07847c808053a3d6f9ee89382f56eb4a2d7a99dc] 第 72 次修改
+950117d956e69e75e7345181435b887433f0d1d2 is the first 'bad' commit
+$ git bisect log | grep -c "^git bisect \(good\|bad\)"
+7
+$ git bisect reset
+Previous HEAD position was 07847c8 第 72 次修改
+Switched to branch 'main'</pre>
+<div class="viz" id="viz-bisect">
+  <p class="viz-title">二分查找</p>
+  <p class="viz-hint">100 个格子是 100 个提交，绿色是测过、是好的，红色是测过、是坏的，浅色框是还没排除的范围，橙色是这一步要测的提交。默认播放上面的实测过程；拖动滑块换一个出错的位置，按同样的规则模拟。</p>
+</div>
+<p>git 先自己测了第 50 个（开始时给的两端不算），之后又测了 6 个，一共 7 次，最后报告第 73 个提交是第一个坏提交。如果一个一个往回查，要从第 99 个测到第 72 个，28 次。范围越大差距越大：1000 个提交二分最多 10 次，10000 个最多 14 次。</p>
+<div class="tip">二分查找要求每个提交都能单独运行和测试，这又是“小步提交、每个提交都能工作”的一个理由。某个提交恰好编译不了、没法判断，检查脚本返回 125，bisect 会跳过它，换一个邻近的提交测。</div>
+</section>
+
+<section class="end" id="summary">
+<h2>本章小结</h2>
+<div class="summary-grid">
+  <div><b>提交图</b>提交顺着 parent 连成有向无环图。分支包含从它能走到的所有提交；甲..乙 是在乙里、不在甲里的提交。</div>
+  <div><b>两种合并</b>当前分支是对方的祖先就快进，只挪指针；否则用共同祖先、ours、theirs 做三方合并，生成有两个父提交的合并提交。</div>
+  <div><b>冲突</b>两边把同一处（包括相邻的行）改得不一样就冲突。三个版本放在暂存区；改好文件，add，commit。没冲突也要跑测试。</div>
+  <div><b>变基</b>把独有的提交在新起点上重做一遍，改动相同、哈希不同，历史变直。只对自己没推送的提交变基。</div>
+  <div><b>撤销</b>revert 加一个反向提交，适合已推送的；reset 拨回分支，soft、mixed、hard 依次多退回暂存区和工作区；reflog 找回 reset 掉的提交。</div>
+  <div><b>二分查找</b>一好一坏两个端点，每测一次范围减半。100 个提交实测 7 次找到第 73 个；git bisect run 用退出码自动判断。</div>
+</div>
+</section>
+
+<section class="end" id="exercises">
+<h2>练习</h2>
+<ol class="exercises">
+  <li>main 停在提交 A；feature 从 A 出发，提交了 B 和 C。在 main 上执行 <code>git merge feature</code> 会发生什么？会产生新提交吗？ <span class="lvl e">基础</span>
+    <details><summary>查看解答</summary><p>main 是 feature 的祖先，所以是快进：main 指针直接挪到 C，不产生新提交，历史还是一条线 A ← B ← C。想留下一个合并提交，用 git merge --no-ff feature，会生成一个父提交是 A 和 C 的合并提交。</p></details></li>
+  <li>合并时出现冲突，文件里有 <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt; HEAD</code>、<code>=======</code>、<code>&gt;&gt;&gt;&gt;&gt;&gt;&gt; wide</code> 三行标记。标记之间的两段分别是什么？怎样完成这次合并，又怎样放弃它？ <span class="lvl e">基础</span>
+    <details><summary>查看解答</summary><p>&lt;&lt;&lt;&lt;&lt;&lt;&lt; HEAD 和 ======= 之间是当前分支（ours）的写法，======= 和 &gt;&gt;&gt;&gt;&gt;&gt;&gt; wide 之间是 wide 分支（theirs）的写法。完成：把文件改成最终想要的内容，删掉全部标记，git add 这个文件，再 git commit（说明会自动填好）。放弃：git merge --abort，回到合并之前的状态。</p></details></li>
+  <li>你把 feature 分支推送了，同事拉取后在上面继续开发。之后你在本地对 feature 做了变基，并用 push --force 推送。同事那边会遇到什么？应该怎么做？ <span class="lvl m">进阶</span>
+    <details><summary>查看解答</summary><p>同事本地的 feature 还建立在旧提交上，而远程的 feature 已经换成了改动相同、哈希不同的新提交。同事再 pull 时，Git 认为两边分叉了，会把旧提交和新提交合在一起：同样的改动出现两遍，还可能冲突。正确的做法是不对共享分支变基，改用合并。如果已经发生了，同事可以先把自己的新提交变基到新的远程分支上（git pull --rebase 通常能自动识别并跳过那些已经存在的改动），并且团队约定好以后不再这样做。</p></details></li>
+  <li>一个分支有 1000 个提交，二分查找最多要测几次？如果其中有一些提交编译不了，只能跳过，结果会怎样？ <span class="lvl m">进阶</span>
+    <details><summary>查看解答</summary><p>2<sup>10</sup> = 1024 ≥ 1000，最多 10 次。跳过的提交没法判断好坏，bisect 会改测附近的提交；如果第一个坏提交恰好挨着一些被跳过的提交，bisect 最后只能告诉你“第一个坏提交是下面这几个之一”，给出一个候选列表，而不是确定的一个。跳过的越多，测的次数也越多。</p></details></li>
+  <li>举一个例子：两个分支合并时完全没有冲突，合并以后测试却失败了。为什么三方合并发现不了这种问题？怎样尽早发现？ <span class="lvl h">挑战</span>
+    <details><summary>查看解答</summary><p>例如分支甲把 config.py 里的 lr 改名为 learning_rate，并更新了所有用到它的地方；分支乙在 train.py 里新加了一行用 lr 的代码。两边改的行互不相干，三方合并逐行比较，全部自动合并成功，但合并结果里乙新加的那一行引用了一个已经不存在的名字。三方合并只比较文字，不理解代码的含义，所以发现不了这种“语义冲突”。办法是对合并后的结果跑测试：持续集成在合并请求上测试“合并以后的代码”，而不是只测两个分支各自的代码（第 3 章）。</p></details></li>
+</ol>
+</section>
+
+<section class="end" id="more">
+<h2>配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/git_merge.sh">git_merge.sh</a> <span class="muted">— 提交图、快进合并、三方合并、冲突与解决</span></li>
+  <li><a href="代码示例/merge3.py">merge3.py</a> <span class="muted">— 从零写的三方合并，以及和 git merge-file 的逐字节比较</span></li>
+  <li><a href="代码示例/git_rebase.sh">git_rebase.sh</a>、<a href="代码示例/git_undo.sh">git_undo.sh</a> <span class="muted">— 变基与交互式变基；revert、三种 reset 和 reflog</span></li>
+  <li><a href="代码示例/git_bisect.sh">git_bisect.sh</a> <span class="muted">— 在 100 个提交里自动二分查找出错的提交，可以指定出错的位置</span></li>
+  <li><a href="代码示例/dag.py">dag.py</a> <span class="muted">— 把提交图导出成 JSON，本章的可视化都用它的输出</span></li>
+  <li><a href="https://git-scm.com/book/zh/v2/Git-%E5%88%86%E6%94%AF-%E5%88%86%E6%94%AF%E7%AE%80%E4%BB%8B" target="_blank" rel="noopener">Pro Git 第 3 章：Git 分支</a> <span class="muted">— 分支、合并、变基的官方讲解，有中文版</span></li>
+  <li><a href="https://learngitbranching.js.org/?locale=zh_CN" target="_blank" rel="noopener">Learn Git Branching</a> <span class="muted">— 在浏览器里一关一关练习分支、合并和变基</span></li>
+  <li><a href="https://www.cis.upenn.edu/~bcpierce/papers/diff3-short.pdf" target="_blank" rel="noopener">A Formal Investigation of Diff3</a> <span class="muted">— 三方合并算法的严格描述，merge3.py 的思路来自这里</span></li>
+  <li><a href="https://git-scm.com/docs/git-bisect" target="_blank" rel="noopener">git-bisect 文档</a> <span class="muted">— bisect run 的退出码约定、跳过提交、按路径限定范围</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+const D = {"bisect":{"total":100,"bad":73,"steps":[{"n":100,"good":false},{"n":1,"good":true},{"n":50,"good":true},{"n":75,"good":false},{"n":62,"good":true},{"n":68,"good":true},{"n":71,"good":true},{"n":73,"good":false},{"n":72,"good":true}]},"m3":{"base":"lr = 0.01\nbatch = 32\nepochs = 10\nmodel = \"mlp\"\nseed = 0\n","cases":[{"name":"两边改了不同的行","ours":"lr = 0.02\nbatch = 32\nepochs = 10\nmodel = \"mlp\"\nseed = 0\n","theirs":"lr = 0.01\nbatch = 32\nepochs = 20\nmodel = \"mlp\"\nseed = 0\n","merged":"lr = 0.02\nbatch = 32\nepochs = 20\nmodel = \"mlp\"\nseed = 0\n","conflicts":0},{"name":"两边把同一行改成不同的值","ours":"lr = 0.02\nbatch = 32\nepochs = 10\nmodel = \"mlp\"\nseed = 0\n","theirs":"lr = 0.05\nbatch = 32\nepochs = 10\nmodel = \"mlp\"\nseed = 0\n","merged":"<<<<<<< ours\nlr = 0.02\n=======\nlr = 0.05\n>>>>>>> theirs\nbatch = 32\nepochs = 10\nmodel = \"mlp\"\nseed = 0\n","conflicts":1},{"name":"两边把同一行改成一样的值","ours":"lr = 0.02\nbatch = 32\nepochs = 10\nmodel = \"mlp\"\nseed = 0\n","theirs":"lr = 0.02\nbatch = 32\nepochs = 10\nmodel = \"mlp\"\nseed = 0\n","merged":"lr = 0.02\nbatch = 32\nepochs = 10\nmodel = \"mlp\"\nseed = 0\n","conflicts":0},{"name":"两边改了相邻的两行","ours":"lr = 0.01\nbatch = 64\nepochs = 10\nmodel = \"mlp\"\nseed = 0\n","theirs":"lr = 0.01\nbatch = 32\nepochs = 20\nmodel = \"mlp\"\nseed = 0\n","merged":"lr = 0.01\n<<<<<<< ours\nbatch = 64\nepochs = 10\n=======\nbatch = 32\nepochs = 20\n>>>>>>> theirs\nmodel = \"mlp\"\nseed = 0\n","conflicts":1},{"name":"一边删掉一行，另一边改了别处","ours":"lr = 0.01\nbatch = 32\nepochs = 10\nmodel = \"mlp\"\n","theirs":"lr = 0.02\nbatch = 32\nepochs = 10\nmodel = \"mlp\"\nseed = 0\n","merged":"lr = 0.02\nbatch = 32\nepochs = 10\nmodel = \"mlp\"\n","conflicts":0},{"name":"两边在同一个位置加了不同的行","ours":"lr = 0.01\nbatch = 32\nepochs = 10\nmodel = \"mlp\"\nseed = 0\nwd = 1e-4\n","theirs":"lr = 0.01\nbatch = 32\nepochs = 10\nmodel = \"mlp\"\nseed = 0\ndropout = 0.1\n","merged":"lr = 0.01\nbatch = 32\nepochs = 10\nmodel = \"mlp\"\nseed = 0\n<<<<<<< ours\nwd = 1e-4\n=======\ndropout = 0.1\n>>>>>>> theirs\n","conflicts":1},{"name":"一边在开头加一行，一边在末尾加一行","ours":"# 配置\nlr = 0.01\nbatch = 32\nepochs = 10\nmodel = \"mlp\"\nseed = 0\n","theirs":"lr = 0.01\nbatch = 32\nepochs = 10\nmodel = \"mlp\"\nseed = 0\nwd = 1e-4\n","merged":"# 配置\nlr = 0.01\nbatch = 32\nepochs = 10\nmodel = \"mlp\"\nseed = 0\nwd = 1e-4\n","conflicts":0}]},"merge":[{"step":"提交图","commits":[{"sha":"0788583c1792a97d4d3db2aa8b16507360660033","parents":[],"msg":"初始版本"},{"sha":"f622476674cece2c4dcde6e79dde73f0b1379c19","parents":["0788583c1792a97d4d3db2aa8b16507360660033"],"msg":"加入数据增强"},{"sha":"8328fcda0b287ef77cb291c428d24c9c9fe49e49","parents":["f622476674cece2c4dcde6e79dde73f0b1379c19"],"msg":"学习率改成 0.02"},{"sha":"8a27cbf82d58b7bbb0cefe55c24e6d3e06609c04","parents":["f622476674cece2c4dcde6e79dde73f0b1379c19"],"msg":"训练 20 轮"},{"sha":"87df03eccf6542483c92ec3b9b0005dad8a09c3f","parents":["8a27cbf82d58b7bbb0cefe55c24e6d3e06609c04"],"msg":"记录每轮耗时"}],"refs":{"epochs":"87df03eccf6542483c92ec3b9b0005dad8a09c3f","lr":"8328fcda0b287ef77cb291c428d24c9c9fe49e49","main":"f622476674cece2c4dcde6e79dde73f0b1379c19"},"head":"main"},{"step":"快进合并","commits":[{"sha":"0788583c1792a97d4d3db2aa8b16507360660033","parents":[],"msg":"初始版本"},{"sha":"f622476674cece2c4dcde6e79dde73f0b1379c19","parents":["0788583c1792a97d4d3db2aa8b16507360660033"],"msg":"加入数据增强"},{"sha":"8328fcda0b287ef77cb291c428d24c9c9fe49e49","parents":["f622476674cece2c4dcde6e79dde73f0b1379c19"],"msg":"学习率改成 0.02"},{"sha":"8a27cbf82d58b7bbb0cefe55c24e6d3e06609c04","parents":["f622476674cece2c4dcde6e79dde73f0b1379c19"],"msg":"训练 20 轮"},{"sha":"87df03eccf6542483c92ec3b9b0005dad8a09c3f","parents":["8a27cbf82d58b7bbb0cefe55c24e6d3e06609c04"],"msg":"记录每轮耗时"}],"refs":{"epochs":"87df03eccf6542483c92ec3b9b0005dad8a09c3f","lr":"8328fcda0b287ef77cb291c428d24c9c9fe49e49","main":"8328fcda0b287ef77cb291c428d24c9c9fe49e49"},"head":"main"},{"step":"三方合并","commits":[{"sha":"0788583c1792a97d4d3db2aa8b16507360660033","parents":[],"msg":"初始版本"},{"sha":"f622476674cece2c4dcde6e79dde73f0b1379c19","parents":["0788583c1792a97d4d3db2aa8b16507360660033"],"msg":"加入数据增强"},{"sha":"8328fcda0b287ef77cb291c428d24c9c9fe49e49","parents":["f622476674cece2c4dcde6e79dde73f0b1379c19"],"msg":"学习率改成 0.02"},{"sha":"8a27cbf82d58b7bbb0cefe55c24e6d3e06609c04","parents":["f622476674cece2c4dcde6e79dde73f0b1379c19"],"msg":"训练 20 轮"},{"sha":"87df03eccf6542483c92ec3b9b0005dad8a09c3f","parents":["8a27cbf82d58b7bbb0cefe55c24e6d3e06609c04"],"msg":"记录每轮耗时"},{"sha":"3a65d6e5e54005e0893eaf9574aaf77d864c48ba","parents":["8328fcda0b287ef77cb291c428d24c9c9fe49e49","87df03eccf6542483c92ec3b9b0005dad8a09c3f"],"msg":"合并 epochs"}],"refs":{"epochs":"87df03eccf6542483c92ec3b9b0005dad8a09c3f","lr":"8328fcda0b287ef77cb291c428d24c9c9fe49e49","main":"3a65d6e5e54005e0893eaf9574aaf77d864c48ba"},"head":"main"},{"step":"冲突之前","commits":[{"sha":"0788583c1792a97d4d3db2aa8b16507360660033","parents":[],"msg":"初始版本"},{"sha":"f622476674cece2c4dcde6e79dde73f0b1379c19","parents":["0788583c1792a97d4d3db2aa8b16507360660033"],"msg":"加入数据增强"},{"sha":"8328fcda0b287ef77cb291c428d24c9c9fe49e49","parents":["f622476674cece2c4dcde6e79dde73f0b1379c19"],"msg":"学习率改成 0.02"},{"sha":"8a27cbf82d58b7bbb0cefe55c24e6d3e06609c04","parents":["f622476674cece2c4dcde6e79dde73f0b1379c19"],"msg":"训练 20 轮"},{"sha":"87df03eccf6542483c92ec3b9b0005dad8a09c3f","parents":["8a27cbf82d58b7bbb0cefe55c24e6d3e06609c04"],"msg":"记录每轮耗时"},{"sha":"3a65d6e5e54005e0893eaf9574aaf77d864c48ba","parents":["8328fcda0b287ef77cb291c428d24c9c9fe49e49","87df03eccf6542483c92ec3b9b0005dad8a09c3f"],"msg":"合并 epochs"},{"sha":"efb0daed381c85b85911f243e14c0133e08fac28","parents":["3a65d6e5e54005e0893eaf9574aaf77d864c48ba"],"msg":"batch 加到 64，学习率跟着调到 0.04"},{"sha":"c3f4387fd5cbd74b4c1d510157818782f2db06e6","parents":["3a65d6e5e54005e0893eaf9574aaf77d864c48ba"],"msg":"学习率调回 0.01"}],"refs":{"epochs":"87df03eccf6542483c92ec3b9b0005dad8a09c3f","lr":"8328fcda0b287ef77cb291c428d24c9c9fe49e49","main":"c3f4387fd5cbd74b4c1d510157818782f2db06e6","wide":"efb0daed381c85b85911f243e14c0133e08fac28"},"head":"main"},{"step":"解决冲突","commits":[{"sha":"0788583c1792a97d4d3db2aa8b16507360660033","parents":[],"msg":"初始版本"},{"sha":"f622476674cece2c4dcde6e79dde73f0b1379c19","parents":["0788583c1792a97d4d3db2aa8b16507360660033"],"msg":"加入数据增强"},{"sha":"8328fcda0b287ef77cb291c428d24c9c9fe49e49","parents":["f622476674cece2c4dcde6e79dde73f0b1379c19"],"msg":"学习率改成 0.02"},{"sha":"8a27cbf82d58b7bbb0cefe55c24e6d3e06609c04","parents":["f622476674cece2c4dcde6e79dde73f0b1379c19"],"msg":"训练 20 轮"},{"sha":"87df03eccf6542483c92ec3b9b0005dad8a09c3f","parents":["8a27cbf82d58b7bbb0cefe55c24e6d3e06609c04"],"msg":"记录每轮耗时"},{"sha":"3a65d6e5e54005e0893eaf9574aaf77d864c48ba","parents":["8328fcda0b287ef77cb291c428d24c9c9fe49e49","87df03eccf6542483c92ec3b9b0005dad8a09c3f"],"msg":"合并 epochs"},{"sha":"c3f4387fd5cbd74b4c1d510157818782f2db06e6","parents":["3a65d6e5e54005e0893eaf9574aaf77d864c48ba"],"msg":"学习率调回 0.01"},{"sha":"efb0daed381c85b85911f243e14c0133e08fac28","parents":["3a65d6e5e54005e0893eaf9574aaf77d864c48ba"],"msg":"batch 加到 64，学习率跟着调到 0.04"},{"sha":"fa2085016d33afecfa8280c2cbae5353781706f6","parents":["c3f4387fd5cbd74b4c1d510157818782f2db06e6","efb0daed381c85b85911f243e14c0133e08fac28"],"msg":"Merge branch 'wide'"}],"refs":{"epochs":"87df03eccf6542483c92ec3b9b0005dad8a09c3f","lr":"8328fcda0b287ef77cb291c428d24c9c9fe49e49","main":"fa2085016d33afecfa8280c2cbae5353781706f6","wide":"efb0daed381c85b85911f243e14c0133e08fac28"},"head":"main"}],"rebase":[{"step":"变基之前","commits":[{"sha":"3a81f97200bba1191de8ac24292139443cd29f9f","parents":[],"msg":"初始版本"},{"sha":"9c442b93f2151351e4a401ccc461bbc477b86200","parents":["3a81f97200bba1191de8ac24292139443cd29f9f"],"msg":"加入早停"},{"sha":"7e380d8d89b4adaf43b784c7d7e64ea6a0869ea2","parents":["9c442b93f2151351e4a401ccc461bbc477b86200"],"msg":"早停的耐心值可以配置"},{"sha":"b843f02fbdd5fb422396ea61450b25338b5b2f0b","parents":["3a81f97200bba1191de8ac24292139443cd29f9f"],"msg":"加入说明文件"}],"refs":{"feature":"7e380d8d89b4adaf43b784c7d7e64ea6a0869ea2","main":"b843f02fbdd5fb422396ea61450b25338b5b2f0b"},"head":"main"},{"step":"变基之后","commits":[{"sha":"3a81f97200bba1191de8ac24292139443cd29f9f","parents":[],"msg":"初始版本"},{"sha":"9c442b93f2151351e4a401ccc461bbc477b86200","parents":["3a81f97200bba1191de8ac24292139443cd29f9f"],"msg":"加入早停"},{"sha":"7e380d8d89b4adaf43b784c7d7e64ea6a0869ea2","parents":["9c442b93f2151351e4a401ccc461bbc477b86200"],"msg":"早停的耐心值可以配置"},{"sha":"b843f02fbdd5fb422396ea61450b25338b5b2f0b","parents":["3a81f97200bba1191de8ac24292139443cd29f9f"],"msg":"加入说明文件"},{"sha":"e59892f996bb5cad3f115f08496af906434e570f","parents":["b843f02fbdd5fb422396ea61450b25338b5b2f0b"],"msg":"加入早停"},{"sha":"b95e717201974023927e49a690dfc5187d41f154","parents":["e59892f996bb5cad3f115f08496af906434e570f"],"msg":"早停的耐心值可以配置"}],"refs":{"feature":"b95e717201974023927e49a690dfc5187d41f154","main":"b843f02fbdd5fb422396ea61450b25338b5b2f0b"},"head":"feature"},{"step":"快进到 main","commits":[{"sha":"3a81f97200bba1191de8ac24292139443cd29f9f","parents":[],"msg":"初始版本"},{"sha":"b843f02fbdd5fb422396ea61450b25338b5b2f0b","parents":["3a81f97200bba1191de8ac24292139443cd29f9f"],"msg":"加入说明文件"},{"sha":"e59892f996bb5cad3f115f08496af906434e570f","parents":["b843f02fbdd5fb422396ea61450b25338b5b2f0b"],"msg":"加入早停"},{"sha":"b95e717201974023927e49a690dfc5187d41f154","parents":["e59892f996bb5cad3f115f08496af906434e570f"],"msg":"早停的耐心值可以配置"}],"refs":{"feature":"b95e717201974023927e49a690dfc5187d41f154","main":"b95e717201974023927e49a690dfc5187d41f154"},"head":"main"}],"undo":{"top":"45b552a","topblob":"541e9c6","prevblob":"c810fd5","rows":[{"mode":"soft","head":"8c104cb","index":"541e9c6","work":"541e9c6","status":"M  config.py;"},{"mode":"mixed","head":"8c104cb","index":"c810fd5","work":"541e9c6","status":" M config.py;"},{"mode":"hard","head":"8c104cb","index":"c810fd5","work":"c810fd5","status":""}]}};
+const s7 = h => h.slice(0, 7);
+const cut = (s, n) => s.length > n ? s.slice(0, n) + "…" : s;
+
+/* 提交图的布局：x 按拓扑顺序，y 按“车道”。tips 里的分支依次占车道，first-parent 链上的提交跟着它；
+   互不重叠的链共用车道。 */
+function laneLayout(snap, tips, o = {}) {
+  const by = {}, idx = {};
+  snap.commits.forEach((c, i) => { by[c.sha] = c; idx[c.sha] = i; });
+  const lane = {}, spans = [];
+  function place(chain) {
+    if (!chain.length) return;
+    const xs = chain.map(s => idx[s]), lo = Math.min(...xs) - 1, hi = Math.max(...xs) + 1;
+    let L = spans.length ? 1 : 0;
+    if (L) while (spans[L] && spans[L].some(([a, b]) => !(hi < a || lo > b))) L++;
+    (spans[L] = spans[L] || []).push([lo, hi]);
+    chain.forEach(s => lane[s] = L);
+  }
+  const chainFrom = t => { const ch = []; let c = t; while (c && by[c] && lane[c] == null) { ch.push(c); c = by[c].parents[0]; } return ch; };
+  tips.forEach(t => place(chainFrom(snap.refs[t] || t)));
+  [...snap.commits].reverse().forEach(c => { if (lane[c.sha] == null) place(chainFrom(c.sha)); });
+  // 车道 0 在中间，其余车道交替放在下面、上面，免得连线穿过别的提交
+  const off = L => L === 0 ? 0 : L % 2 ? (L + 1) / 2 : -L / 2;
+  const top = Math.min(...Object.values(lane).map(off));
+  const pos = {};
+  snap.commits.forEach(c => pos[c.sha] = [(o.x0 || 60) + idx[c.sha] * (o.dx || 92), (o.y0 || 80) + (off(lane[c.sha]) - top) * (o.dy || 90)]);
+  return { pos, lanes: spans.length };
+}
+
+/* 画提交图。st: {commits, refs, head}; pos; o.cls(sha) → 圆点样式; o.hide(sha); o.refCls(name) */
+function drawDag(svg, st, pos, o = {}) {
+  V.clear(svg);
+  const R = 13, shown = st.commits.filter(c => !(o.hide && o.hide(c.sha)));
+  const vis = new Set(shown.map(c => c.sha));
+  shown.forEach(c => c.parents.forEach(p => {
+    if (!vis.has(p)) return;
+    const [x1, y1] = pos[c.sha], [x2, y2] = pos[p], L = Math.hypot(x2 - x1, y2 - y1);
+    const ux = (x2 - x1) / L, uy = (y2 - y1) / L;
+    V.arrow(svg, x1 + ux * R, y1 + uy * R, x2 - ux * (R + 3), y2 - uy * (R + 3), { cls: (o.edgeCls && o.edgeCls(c.sha, p)) || "thin" });
+  }));
+  shown.forEach(c => {
+    const [x, y] = pos[c.sha], cls = (o.cls && o.cls(c.sha)) || "acc";
+    const g = V.g(svg);
+    V.circle(g, x, y, R, cls);
+    V.text(g, x, y + 25, s7(c.sha), "xs mono b" + (cls.includes("dim") ? " mute" : ""));
+    V.text(g, x, y + 39, cut(c.msg, 7), "xs mute");
+    V.s("title", { text: s7(c.sha) + " " + c.msg }, g);
+  });
+  const stack = {};
+  Object.entries(st.refs).forEach(([name, sha]) => {
+    if (!pos[sha] || (o.hideRef && o.hideRef(name))) return;
+    const [x, y] = pos[sha], k = stack[sha] = (stack[sha] || 0) + 1, by = y - R - 8 - k * 28;
+    const isHead = st.head === name;
+    V.box(svg, x - 32, by, 64, 23, { cls: (o.refCls && o.refCls(name)) || (isHead ? "hl" : "info"), label: name });
+    if (k === 1) V.line(svg, x, by + 23, x, y - R - 2, "thin");
+    if (isHead) V.text(svg, x + 38, by + 12, "← HEAD", "xs b hl", "start");
+  });
+  if (st.head && !st.refs[st.head] && pos[st.head]) {
+    const [x, y] = pos[st.head];
+    V.box(svg, x - 32, y - R - 36, 64, 23, { cls: "hl", label: "HEAD" });
+    V.line(svg, x, y - R - 13, x, y - R - 2, "hl");
+  }
+}
+
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 200,
+    groups: [{ x: 8, y: 10, w: 420, h: 180, label: "把分支合起来" }, { x: 440, y: 10, w: 412, h: 180, label: "改写与查找历史" }],
+    nodes: [
+      { s: 1, x: 85, y: 72, t: "提交图", w: 100 },
+      { s: 2, x: 230, y: 72, t: "两种合并", w: 120, cls: "accent" },
+      { s: 3, x: 360, y: 140, t: "冲突", w: 90 },
+      { s: 4, x: 530, y: 72, t: "变基", w: 100 },
+      { s: 5, x: 690, y: 72, t: "撤销与 reflog", w: 140, cls: "accent" },
+      { s: 6, x: 690, y: 145, t: "二分查找", w: 120 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 2, b: 4 }, { a: 4, b: 5 }, { a: 1, b: 6 }]
+  });
+
+  /* ---------- 谁能走到谁 ---------- */
+  (function () {
+    const host = V.$("#viz-dag"), st = D.merge[0];
+    const { pos, lanes } = laneLayout(st, ["main", "lr", "epochs"], { y0: 76, dy: 86 });
+    const by = {}; st.commits.forEach(c => by[c.sha] = c);
+    const reach = sha => { const s = new Set(), q = [sha]; while (q.length) { const c = q.pop(); if (s.has(c)) continue; s.add(c); q.push(...by[c].parents); } return s; };
+    let X = "epochs", Y = "main";
+    const row = V.controls(host);
+    V.seg(row, [["main", "main"], ["lr", "lr"], ["epochs", "epochs"]], X, v => { X = v; draw(); });
+    row.appendChild(V.h("span", { style: "margin:0 4px 0 10px;color:var(--text-2);font-size:13px" }, "去掉"));
+    V.seg(row, [["", "不去掉"], ["main", "main"], ["lr", "lr"], ["epochs", "epochs"]], Y, v => { Y = v; draw(); });
+    const svg = V.svg(host, 860, 76 + (lanes - 1) * 86 + 60);
+    const out = V.stepText(host);
+    function draw() {
+      const inX = reach(st.refs[X]), inY = Y ? reach(st.refs[Y]) : new Set();
+      const sel = [...inX].filter(s => !inY.has(s));
+      drawDag(svg, st, pos, { cls: s => sel.includes(s) ? "ok" : inX.has(s) ? "" : "dim", refCls: n => n === X ? "ok" : n === Y ? "dim" : "info" });
+      const list = st.commits.filter(c => sel.includes(c.sha)).reverse().map(c => `<code>${s7(c.sha)} ${c.msg}</code>`);
+      const cmd = Y ? `git log ${Y}..${X}` : `git log ${X}`;
+      out.innerHTML = `<b>${cmd}</b> 列出 ${list.length} 个提交${list.length ? "：" + list.join(" ") : "（空的：" + X + " 有的提交，" + Y + " 全都有）"}`;
+    }
+    draw();
+  })();
+
+  /* ---------- 两种合并 ---------- */
+  (function () {
+    const host = V.$("#viz-merge"), S = D.merge, full = S[2];
+    const { pos } = laneLayout(full, ["main", "epochs", "lr"], { y0: 96, dy: 90 });
+    const svg = V.svg(host, 860, 250);
+    const base = S[1].commits.find(c => c.msg === "加入数据增强").sha, lrTip = S[1].refs.lr, epTip = S[1].refs.epochs;
+    const steps = [
+      { st: S[0], text: `开始时 main 停在 ${s7(S[0].refs.main)}，lr 和 epochs 都从这里各自往前走了。` },
+      { st: S[1], mv: "main", text: `<b>git merge lr</b>：main 是 lr 的祖先，这期间 main 没有新提交，所以只把 main 往前挪到 ${s7(lrTip)}。这就是快进，没有新提交。` },
+      { st: S[1], base: true, text: `<b>准备合并 epochs</b>：两边已经分叉。共同祖先是 ${s7(base)}（橙色），三方合并要用三个版本：祖先 ${s7(base)}、当前分支 ${s7(lrTip)}、对方 ${s7(epTip)}。` },
+      { st: S[2], mv: "main", fresh: S[2].refs.main, text: `<b>git merge epochs</b>：生成合并提交 ${s7(S[2].refs.main)}，它有两个父提交 ${s7(lrTip)} 和 ${s7(epTip)}；main 前进到它上面，epochs 不动。` }
+    ];
+    V.stepper(host, { steps, auto: 3000, render(s) {
+      drawDag(svg, s.st, pos, {
+        cls: sha => sha === s.fresh ? "hl" : s.base && sha === base ? "hl" : s.base && (sha === lrTip || sha === epTip) ? "info" : "acc",
+        refCls: n => n === s.mv ? "hl" : "info",
+        edgeCls: (c, p) => c === s.fresh ? "hl" : "thin"
+      });
+    } });
+  })();
+
+  /* ---------- 三方合并试验台 ---------- */
+  function matchMap(a, b) {
+    const m = {};
+    (function rec(alo, ahi, blo, bhi) {
+      let best = [alo, blo, 0], j2 = {};
+      for (let i = alo; i < ahi; i++) {
+        const nj = {};
+        for (let j = blo; j < bhi; j++) if (a[i] === b[j]) { const k = (j2[j - 1] || 0) + 1; nj[j] = k; if (k > best[2]) best = [i - k + 1, j - k + 1, k]; }
+        j2 = nj;
+      }
+      const [i, j, k] = best;
+      if (!k) return;
+      for (let t = 0; t < k; t++) m[i + t] = j + t;
+      if (alo < i && blo < j) rec(alo, i, blo, j);
+      if (i + k < ahi && j + k < bhi) rec(i + k, ahi, j + k, bhi);
+    })(0, a.length, 0, b.length);
+    return m;
+  }
+  const eq = (x, y) => x.length === y.length && x.every((v, i) => v === y[i]);
+  function merge3(base, ours, theirs) {
+    const ma = matchMap(base, ours), mb = matchMap(base, theirs), chunks = [];
+    let o = 0, a = 0, b = 0;
+    for (;;) {
+      let k = 0;
+      while (ma[o + k] === a + k && mb[o + k] === b + k) k++;
+      if (k) { chunks.push(["same", base.slice(o, o + k)]); o += k; a += k; b += k; continue; }
+      let nxt = null;
+      for (let i = o; i < base.length; i++) if (ma[i] != null && mb[i] != null && ma[i] >= a && mb[i] >= b) { nxt = i; break; }
+      const [o2, a2, b2] = nxt == null ? [base.length, ours.length, theirs.length] : [nxt, ma[nxt], mb[nxt]];
+      const B = base.slice(o, o2), A = ours.slice(a, a2), T = theirs.slice(b, b2);
+      if (B.length || A.length || T.length)
+        chunks.push(eq(A, T) ? ["both", A] : eq(A, B) ? ["theirs", T] : eq(T, B) ? ["ours", A] : ["conflict", B, A, T]);
+      if (nxt == null) return chunks;
+      o = o2; a = a2; b = b2;
+    }
+  }
+  const lines = s => s.match(/[^\n]*\n|[^\n]+$/g) || [];
+  function renderText(ch) {
+    return ch.map(c => c[0] !== "conflict" ? c[1].join("") : ["<<<<<<< ours\n", ...c[2], "=======\n", ...c[3], ">>>>>>> theirs\n"].join("")).join("");
+  }
+  (function () {
+    const host = V.$("#viz-m3"), M3 = D.m3;
+    M3.cases.forEach(c => { const got = renderText(merge3(lines(M3.base), lines(c.ours), lines(c.theirs))); if (got !== c.merged) console.error("merge3 与 Python 结果不一致：" + c.name); });
+    const row = V.controls(host);
+    const sel = V.select(row, "例子", M3.cases.map((c, i) => [String(i), c.name]), "1", v => load(+v));
+    const grid = V.h("div", { class: "m3-grid" });
+    host.appendChild(grid);
+    const ta = {};
+    [["base", "base（共同祖先）"], ["ours", "ours（当前分支）"], ["theirs", "theirs（对方分支）"]].forEach(([k, t]) => {
+      const d = V.h("div"), l = V.h("label", {}, t), x = V.h("textarea", { spellcheck: "false" });
+      x.addEventListener("input", draw);
+      d.append(l, x); grid.appendChild(d); ta[k] = x;
+    });
+    const out = V.h("pre", { class: "m3-out" });
+    host.appendChild(out);
+    host.appendChild(V.h("div", { class: "m3-legend", html: '<span><i style="background:var(--ok-soft);border:1px solid var(--ok)"></i>来自 ours</span><span><i style="background:var(--info-soft);border:1px solid var(--blue)"></i>来自 theirs</span><span><i style="background:color-mix(in srgb,var(--violet) 14%,var(--surface));border:1px solid var(--violet)"></i>两边改得一样</span><span><i style="background:var(--bad-soft);border:1px solid var(--bad)"></i>冲突</span>' }));
+    const msg = V.stepText(host);
+    let cur = 1;
+    function load(i) { cur = i; ta.base.value = M3.base; ta.ours.value = M3.cases[i].ours; ta.theirs.value = M3.cases[i].theirs; draw(); }
+    function draw() {
+      const norm = s => s && !s.endsWith("\n") ? s + "\n" : s;
+      const B = norm(ta.base.value), A = norm(ta.ours.value), T = norm(ta.theirs.value);
+      const ch = merge3(lines(B), lines(A), lines(T));
+      out.innerHTML = "";
+      const add = (t, cls) => { const d = V.h("div", { class: cls }); d.textContent = t.replace(/\n$/, "") || " "; out.appendChild(d); };
+      let nc = 0;
+      ch.forEach(c => {
+        if (c[0] !== "conflict") return c[1].forEach(l => add(l, c[0] === "same" ? "" : c[0]));
+        nc++;
+        add("<<<<<<< ours", "mark"); c[2].forEach(l => add(l, "conflict")); add("=======", "mark"); c[3].forEach(l => add(l, "conflict")); add(">>>>>>> theirs", "mark");
+      });
+      const c0 = M3.cases[cur], same = B === M3.base && A === c0.ours && T === c0.theirs;
+      msg.innerHTML = (nc ? `<b style="color:var(--bad)">${nc} 处冲突</b>，需要手动解决。` : `<b style="color:var(--ok)">干净合并</b>。`) +
+        (same ? " 这个例子 merge3.py 的结果和 git merge-file 逐字节相同。" : " 你改过文字，这是浏览器里按同样算法算出的结果。");
+    }
+    load(1);
+  })();
+
+  /* ---------- 变基 ---------- */
+  (function () {
+    const host = V.$("#viz-rebase"), [S0, S1, S2] = D.rebase;
+    const { pos } = laneLayout(S1, ["feature", "main"], { y0: 90, dy: 100 });
+    const svg = V.svg(host, 860, 250);
+    const old = S0.commits.filter(c => !S2.commits.some(d => d.sha === c.sha)).map(c => c.sha);
+    const fresh = S1.commits.filter(c => !S0.commits.some(d => d.sha === c.sha)).map(c => c.sha);
+    const steps = [
+      { st: S0, hide: fresh, text: `变基之前：feature 从 ${s7(S0.commits[0].sha)} 分出来，有两个提交；main 后来又多了 ${s7(S0.refs.main)}。` },
+      { st: Object.assign({}, S1, { refs: S0.refs, head: fresh[0] }), hide: [fresh[1]], hl: [fresh[0]], text: `重做第 1 个提交：把 ${s7(old[0])}「${S0.commits[1].msg}」的改动应用到 main 的最新提交上，得到新提交 ${s7(fresh[0])}。改动一样，父提交不同，哈希就不同。` },
+      { st: Object.assign({}, S1, { refs: S0.refs, head: fresh[1] }), hl: [fresh[1]], text: `重做第 2 个提交：${s7(old[1])} → ${s7(fresh[1])}。重做期间 HEAD 是分离的，直接指着正在做的新提交。` },
+      { st: S1, mv: "feature", dim: old, text: `把 feature 挪到 ${s7(fresh[1])}。旧的两个提交没有分支指着了（灰色），但还在对象库里，ORIG_HEAD 和 reflog 都记着它们。` },
+      { st: S2, mv: "main", hide: old, text: `<b>git merge --ff-only feature</b>：main 是 feature 的祖先，直接快进。历史变成一条直线，没有合并提交。` }
+    ];
+    V.stepper(host, { steps, auto: 3000, render(s) {
+      drawDag(svg, s.st, pos, {
+        hide: sha => (s.hide || []).includes(sha),
+        cls: sha => (s.hl || []).includes(sha) ? "hl" : (s.dim || []).includes(sha) ? "dim" : "acc",
+        refCls: n => n === s.mv ? "hl" : "info"
+      });
+    } });
+  })();
+
+  /* ---------- 三种 reset ---------- */
+  (function () {
+    const host = V.$("#viz-reset"), U = D.undo;
+    const chain = [["1e6882a", "初始版本"], ["1aa2b8b", "学习率改成 0.1"], ["c9f938d", "加入评测脚本"], ["8c104cb", "batch 改成 64"], [U.top, "Revert …"]];
+    const ver = { [U.topblob]: "lr = 0.01，batch = 64", [U.prevblob]: "lr = 0.1，batch = 64" };
+    let mode = "mixed";
+    const row = V.controls(host);
+    V.seg(row, [["soft", "--soft"], ["mixed", "--mixed（默认）"], ["hard", "--hard"]], mode, v => { mode = v; draw(); });
+    const svg = V.svg(host, 860, 250);
+    const out = V.stepText(host);
+    function draw() {
+      V.clear(svg);
+      const r = U.rows.find(x => x.mode === mode), X = i => 110 + i * 160, Y = 60;
+      chain.forEach(([h, m], i) => {
+        if (i) V.arrow(svg, X(i) - 15, Y, X(i - 1) + 17, Y, { cls: i === 4 ? "thin dim" : "thin" });
+        V.circle(svg, X(i), Y, 13, i === 4 ? "dim" : i === 3 ? "hl" : "acc");
+        V.text(svg, X(i), Y + 25, h, "xs mono b" + (i === 4 ? " mute" : ""));
+        V.text(svg, X(i), Y + 39, m, "xs mute");
+      });
+      V.box(svg, X(3) - 32, 4, 64, 22, { cls: "hl", label: "main" });
+      V.line(svg, X(3), 26, X(3), Y - 15, "hl");
+      V.text(svg, X(4), 15, "原来 main 在这", "xs mute");
+      const areas = [["仓库（HEAD）", r.head + " 里的 config.py", U.prevblob, true], ["暂存区", ".git/index", r.index, r.index === U.prevblob], ["工作区", "你看到的文件", r.work, r.work === U.prevblob]];
+      areas.forEach(([name, sub, blob, back], j) => {
+        const x = 60 + j * 260;
+        V.text(svg, x + 110, 132, name, "sm b"); V.text(svg, x + 110, 149, sub, "xs mute");
+        V.box(svg, x, 160, 220, 62, { cls: back ? "hl" : "", label: ver[blob], sub: "blob " + blob + (back ? "　退回去了" : "　没动") });
+      });
+      out.innerHTML = `<b>git reset --${mode} HEAD~1</b> 之后 git status --short：<code>${r.status ? r.status.replace(/;$/, "").replace(/ /g, "&nbsp;") : "（没有输出）"}</code>。` +
+        { soft: "只有分支退回去了；暂存区和工作区还是 revert 之后的版本，等于“撤销了提交，但改动都已经 add 好”。",
+          mixed: "分支和暂存区退回去了；工作区还是 revert 之后的版本，改动还在，只是需要重新 add。",
+          hard: "三个区域全部退回，工作区里 lr 变回了 0.1。revert 那个提交只能靠 reflog 找回。" }[mode];
+    }
+    draw();
+  })();
+
+  /* ---------- 二分查找 ---------- */
+  (function () {
+    const host = V.$("#viz-bisect"), BI = D.bisect, N = BI.total;
+    function simulate(bad) {   // 和 git 在一条直线的历史上一样：每次测好、坏两端的正中间
+      const st = [{ n: N, good: false }, { n: 1, good: true }];
+      let g = 1, b = N;
+      while (b - g > 1) { const m = Math.floor((g + b) / 2), ok = m < bad; st.push({ n: m, good: ok }); if (ok) g = m; else b = m; }
+      return st;
+    }
+    const real = BI.steps.map(s => s.n).join(), sim = simulate(BI.bad).map(s => s.n).join();
+    if (real !== sim) console.error("bisect 模拟和实测不一致", real, sim);
+    const row = V.controls(host);
+    let bad = BI.bad, api;
+    V.slider(row, "出错的提交", 2, N, bad, 1, v => { bad = v; api.setSteps(build(), 0); }, v => "第 " + v + " 个" + (v === BI.bad ? "（实测）" : "（模拟）"));
+    const svg = V.svg(host, 860, 120);
+    const CW = 7.6, X0 = 50, Y = 40;
+    function build() {
+      const sq = bad === BI.bad ? BI.steps : simulate(bad), out = [];
+      let g = null, b = null;
+      sq.forEach((s, k) => {
+        if (s.good) g = s.n; else b = s.n;
+        if (k === 0) return;
+        const tests = k - 1;
+        out.push({ known: sq.slice(0, k + 1), g, b, cur: k >= 2 ? s.n : null, text: k === 1 ? `开始：告诉 git 第 ${N} 个是坏的，第 1 个是好的。第一个坏提交在第 2 到第 ${N} 个之间。` :
+          `第 ${tests} 次测试：第 ${s.n} 个是<b style="color:var(${s.good ? "--ok" : "--bad"})">${s.good ? "好" : "坏"}</b>的，剩下第 ${g + 1} 到第 ${b} 个，${b - g} 个提交。` + (b - g === 1 ? ` <b>找到了：第 ${b} 个是第一个坏提交</b>，一共测了 ${tests} 次。` : "") });
+      });
+      return out;
+    }
+    api = V.stepper(host, { steps: build(), auto: 1500, render(st) {
+      V.clear(svg);
+      const lo = st.g + 1, hi = st.b;
+      V.rect(svg, X0 + (lo - 1) * CW - 2, Y - 6, (hi - lo + 1) * CW + 4, 34, "hl", 4).setAttribute("style", "fill:none;stroke-dasharray:4 3");
+      for (let i = 1; i <= N; i++) {
+        const k = st.known.find(s => s.n === i);
+        const r = V.rect(svg, X0 + (i - 1) * CW, Y, CW - 1.5, 22, "", 2);
+        r.setAttribute("class", "v-bar " + (i === st.cur ? "hl" : k ? (k.good ? "ok" : "bad") : "dim"));
+        V.s("title", { text: `第 ${i} 个提交` + (k ? (k.good ? "：好" : "：坏") : "") }, r);
+      }
+      [1, 25, 50, 75, 100].forEach(i => V.text(svg, X0 + (i - 0.5) * CW, Y + 38, i + "", "xs mute"));
+      if (st.cur) V.text(svg, X0 + (st.cur - 0.5) * CW, Y - 16, "测第 " + st.cur + " 个", "xs b hl");
+    } });
+    const all = []; for (let k = 2; k <= N; k++) all.push(simulate(k).length - 2);
+    const c6 = all.filter(x => x === 6).length, c7 = all.filter(x => x === 7).length;
+    host.appendChild(V.h("p", { class: "viz-hint", style: "margin-top:8px", html: `按同样的规则，对第 2 到第 ${N} 个的每一种出错位置都算一遍：二分要测 6 次的有 ${c6} 种，7 次的有 ${c7} 种；从第 99 个开始一个个往回查，平均要测 ${(all.reduce((s, _, i) => s + (N + 1 - (i + 2)), 0) / all.length).toFixed(0)} 次。` }));
+  })();
+});
+</script>
+</body>
+</html>

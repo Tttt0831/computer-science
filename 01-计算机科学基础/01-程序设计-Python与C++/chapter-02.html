@@ -1,0 +1,540 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 2 章 函数与抽象 · 程序设计 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="01" data-chapter="2">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">程序设计：Python 与 C++ · 第 2 章</p>
+  <h1>函数与抽象</h1>
+  <p class="lead">函数是编程中最重要的抽象工具：给一段计算起个名字，之后只需要知道它“做什么”，不必关心“怎么做”。本章从函数的定义出发，看清调用时内存里发生了什么，再到递归和“函数本身也是值”。</p>
+  <p class="question"><b>核心问题</b>怎样把一大段程序拆成能命名、能复用、能单独验证的小块？</p>
+  <div class="chips"><span class="chip">约 75 分钟</span><span class="chip">7 节</span><span class="chip">交互：调用栈 · 参数传递 · 作用域查找 · 递归树</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>函数：给一段计算起名字</h2>
+<div class="key">函数把“输入 → 输出”的一段计算封装起来，调用者只需要知道它的<b>名字、参数和返回值</b>（即接口），不用关心内部实现。这就是<b>抽象</b>。</div>
+<p>上一章求平均分的代码如果要在十个地方用，复制十遍显然不对：一旦发现 bug（比如没处理空列表），就要改十处。把它写成函数，就只需要改一处：</p>
+<div class="code-pair">
+<pre data-lang="py">
+def average(scores):
+    """返回分数的平均值；列表为空时返回 0。"""
+    if not scores:
+        return 0.0
+    return sum(scores) / len(scores)
+
+print(average([72, 95, 58]))   # 75.0
+print(average([]))             # 0.0
+</pre>
+<pre data-lang="cpp">
+#include &lt;vector&gt;
+// 返回分数的平均值；为空时返回 0
+double average(const std::vector&lt;int&gt;&amp; scores) {
+    if (scores.empty()) return 0.0;
+    long long total = 0;
+    for (int s : scores) total += s;
+    return static_cast&lt;double&gt;(total) / scores.size();
+}
+</pre>
+</div>
+<p>一个函数由四部分组成：<b>名字</b>（average）、<b>参数</b>（scores，函数的输入）、<b>函数体</b>（具体步骤）、<b>返回值</b>（return 后面的值，函数的输出）。C++ 还要写出参数和返回值的类型，这一行 <code>double average(const std::vector&lt;int&gt;&amp; scores)</code> 叫做函数的<b>签名</b>。</p>
+<p>函数带来的好处不只是少打字：</p>
+<ul>
+  <li><b>可复用</b>：写一次，到处调用。</li>
+  <li><b>可理解</b>：读到 <code>average(scores)</code> 立刻知道意图，不必读五行循环。好的函数名本身就是注释。</li>
+  <li><b>可验证</b>：函数的输入输出是明确的，可以单独测试（第 6 章）。</li>
+  <li><b>可替换</b>：只要接口不变，内部实现可以随便改，调用者不受影响。</li>
+</ul>
+<div class="tip">一个函数只做一件事，并且能用一句话说清它做什么。如果说明里出现了“并且”，考虑拆成两个函数。</div>
+</section>
+
+<section class="sec">
+<h2>调用栈：调用时发生了什么</h2>
+<div class="key">每次调用函数，系统都会创建一个<b>栈帧</b>，存放这次调用的参数、局部变量和“返回后从哪里继续”。栈帧按调用顺序叠起来，最后调用的最先返回——这就是<b>调用栈</b>。</div>
+<p>函数调用会打断正常的“从上往下”：执行跳进函数体，函数返回后再跳回原处继续。如果函数里又调用别的函数，就会层层深入。程序靠一个<b>栈</b>（后进先出的结构）记住这些“欠着的事”。</p>
+
+<div class="viz" id="viz-stack">
+  <p class="viz-title">调用栈动画</p>
+  <p class="viz-hint">右侧从下往上是栈帧：最底下是全局（模块）帧，最上面是正在执行的函数。注意 square 被调用了两次，每次都是一个全新的帧。</p>
+</div>
+
+<p>几个要点：</p>
+<ul>
+  <li><b>局部变量属于栈帧</b>。两次调用 square 时的 <code>x</code> 是两个不同的变量，互不干扰。函数返回后它的帧被销毁，局部变量随之消失。</li>
+  <li><b>返回地址</b>：每个帧记得“回去之后从哪一行继续”。这就是为什么函数可以在任何地方被调用，并总能正确返回。</li>
+  <li>Python 报错时打印的 <b>traceback</b> 正是出错那一刻的调用栈，从最外层往里排列。</li>
+</ul>
+
+<pre data-lang="out" data-title="traceback 就是调用栈的快照">
+Traceback (most recent call last):
+  File "demo.py", line 9, in &lt;module&gt;        ← 栈底：全局代码
+    result = sum_squares(3, "4")
+  File "demo.py", line 6, in sum_squares      ← 中间一层
+    sb = square(b)
+  File "demo.py", line 2, in square           ← 栈顶：出错的地方
+    return x * x
+TypeError: can't multiply sequence by non-int of type 'str'
+</pre>
+
+<details class="deep"><summary>栈帧在机器层面是什么</summary><div class="body">
+<p>在 C++ 编译出的机器码里，调用栈是内存中一块真实的区域，CPU 有一个专门的寄存器（栈指针 sp）指向栈顶。调用函数时，CPU 把返回地址压栈，函数开头把 sp 往下移出一块空间放局部变量（所以“分配”局部变量几乎没有成本），返回时再把 sp 移回来。「计算机组成」第 3 章会用汇编完整演示这个过程。</p>
+<p>Python 的栈帧则是解释器在堆上创建的 frame 对象，每个帧里还带着自己的“操作数栈”（上一章 dis 输出里 LOAD/ADD 操作的那个栈）。</p>
+<p>栈的大小有限（通常几 MB）。递归太深会把它用完，C++ 表现为崩溃（stack overflow），Python 则在深度超过约 1000 时主动抛出 <code>RecursionError</code>。</p>
+</div></details>
+</section>
+
+<section class="sec">
+<h2>参数是怎样传进去的</h2>
+<div class="key">Python 传递的是<b>对象的引用</b>：函数内<b>修改</b>对象，外面看得到；函数内<b>重新赋值</b>参数名，外面看不到。C++ 默认<b>值传递</b>（复制一份），写 <code>&amp;</code> 才是<b>引用传递</b>（同一个变量的别名）。</div>
+<p>“函数能不能改掉调用者的变量？”这个问题的答案，在两种语言里截然不同。切换下面四种情况，看调用 <code>add(nums)</code> 之后内存的样子：</p>
+
+<div class="viz" id="viz-pass">
+  <p class="viz-title">四种参数传递</p>
+  <p class="viz-hint">左边是两个栈帧里的名字，右边是对象。箭头表示“指向”。</p>
+</div>
+
+<p>C++ 程序里最常见的写法是 <b>const 引用</b>：<code>void print(const std::vector&lt;int&gt;&amp; v)</code>。它既避免了复制大对象的开销（引用不复制），又通过 <code>const</code> 向调用者保证“我不会改它”，编译器会强制执行这个承诺。经验规则：</p>
+<table>
+  <thead><tr><th>C++ 参数写法</th><th>含义</th><th>什么时候用</th></tr></thead>
+  <tbody>
+    <tr><td><code>int x</code></td><td>值传递，复制一份</td><td>int、double 这类小东西</td></tr>
+    <tr><td><code>const std::string&amp; s</code></td><td>只读引用，不复制</td><td>只读取的大对象（最常用）</td></tr>
+    <tr><td><code>std::vector&lt;int&gt;&amp; v</code></td><td>可写引用</td><td>函数的职责就是修改它</td></tr>
+    <tr><td><code>int* p</code></td><td>指针，可为空</td><td>“可能没有”的参数；与 C 接口交互（第 4 章）</td></tr>
+  </tbody>
+</table>
+<div class="warn">Python 默认参数在函数<b>定义时</b>只求值一次：<code>def f(x, acc=[])</code> 里的空列表会在多次调用之间共享，越积越多。可变的默认值一律写成 <code>acc=None</code>，在函数体里再 <code>if acc is None: acc = []</code>。</div>
+</section>
+
+<section class="sec">
+<h2>作用域：名字在哪里有效</h2>
+<div class="key">一个名字在哪段代码里可见，叫它的<b>作用域</b>。Python 按 <b>L → E → G → B</b>（局部、外层函数、全局、内置）的顺序查找名字；C++ 的作用域由花括号界定，内层可以“遮住”外层的同名变量。</div>
+
+<div class="viz" id="viz-scope">
+  <p class="viz-title">名字查找：LEGB</p>
+  <p class="viz-hint">点选 inner 函数里用到的名字，看 Python 从哪一层找到它。</p>
+</div>
+
+<p>读取时按 LEGB 查找，但<b>赋值</b>有一条特殊规则：在函数里给一个名字赋值，这个名字就成了该函数的<b>局部变量</b>。</p>
+<pre data-lang="py">
+count = 0
+def increment():
+    count = count + 1      # UnboundLocalError！
+</pre>
+<p>因为函数里有 <code>count = ...</code>，Python 在编译这个函数时就把 count 定为局部变量；执行右边的 <code>count + 1</code> 时，局部的 count 还没有值。要修改全局变量需要声明 <code>global count</code>，修改外层函数的变量用 <code>nonlocal</code>。不过更好的做法通常是：把值作为参数传入、作为返回值传出，让数据流动清晰可见。</p>
+
+<h3>C++ 的块作用域</h3>
+<pre data-lang="cpp">
+int x = 1;                 // 全局
+int main() {
+    int x = 2;             // 遮住全局的 x
+    for (int i = 0; i < 3; i++) {
+        int x = i * 10;    // 又遮住 main 里的 x，每轮重新创建
+    }
+    // 这里 i 已经不存在了；x 仍是 2
+    return x + ::x;        // ::x 显式访问全局，结果 3
+}
+</pre>
+<p>C++ 中每对花括号都开启一个新作用域，循环变量 <code>i</code> 只活在循环里。Python 没有块作用域：<code>for</code> 和 <code>if</code> 里创建的变量，在循环结束后依然存在（值是最后一轮的）。</p>
+</section>
+
+<section class="sec">
+<h2>递归：调用更小的自己</h2>
+<div class="key">递归函数在函数体里调用自己，去解决一个<b>更小的同类问题</b>。必须有<b>基础情形</b>（不再递归、直接返回），并保证每次调用都更接近它，否则调用栈会无限增长。</div>
+<p>阶乘的定义本身就是递归的：<var>n</var>! = <var>n</var> × (<var>n</var>−1)!，并且 0! = 1。翻译成代码几乎一字不差：</p>
+<pre data-lang="py">
+def factorial(n):
+    if n == 0:          # 基础情形
+        return 1
+    return n * factorial(n - 1)   # 递归情形：问题规模减 1
+</pre>
+<p>写递归的思路是“<b>相信递归</b>”：假设 <code>factorial(n-1)</code> 已经能给出正确结果，只需思考怎样用它算出 <code>factorial(n)</code>。正确性的论证就是数学归纳法：基础情形正确，且“n−1 正确 ⇒ n 正确”。</p>
+
+<p>递归也可能非常浪费。斐波那契数列 F(n) = F(n−1) + F(n−2) 的直接递归，会把同一个子问题算很多遍。播放下面的递归树，留意 fib(2) 出现了几次：</p>
+<div class="viz" id="viz-fib">
+  <p class="viz-title">fib(5) 的递归调用树</p>
+  <p class="viz-hint">橙色 = 正在执行（从根到它的路径就是此刻的调用栈）；绿色 = 已返回，下方显示返回值。</p>
+</div>
+<p>fib(5) 一共调用了 15 次函数，而不同的子问题只有 6 个。n 每加 1，调用次数大约乘以 1.6——fib(40) 要调用三亿多次。解决办法是把算过的结果存起来（<b>记忆化</b>），这正是「数据结构与算法」第 6 章动态规划的起点：</p>
+<pre data-lang="py">
+from functools import lru_cache
+
+@lru_cache(maxsize=None)      # 自动缓存：同样的参数只算一次
+def fib(n):
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
+
+print(fib(100))   # 瞬间得到 354224848179261915075
+</pre>
+<details class="quiz"><summary>任何递归都能改写成循环吗？什么时候应该用递归？</summary><div class="body"><p>能。递归只是借用了系统的调用栈；改成循环时，自己维护一个显式的栈就行。当问题本身是递归结构时（树、嵌套的目录、表达式、分治算法），递归写法最直接、最不容易错；当递归只是“一层套一层的线性重复”（如阶乘、遍历链表），循环更省空间，也不会有深度限制。</p></div></details>
+</section>
+
+<section class="sec">
+<h2>函数也是值：lambda、闭包与装饰器</h2>
+<div class="key">在 Python 中函数和整数一样是<b>值</b>：可以赋给变量、作为参数传入、作为返回值返回。由此产生三个常用工具：<b>lambda</b>（匿名小函数）、<b>闭包</b>（记住外部变量的函数）、<b>装饰器</b>（包装另一个函数的函数）。</div>
+
+<h3>把函数当参数：排序的 key</h3>
+<pre data-lang="py">
+students = [("Ann", 88), ("Bob", 95), ("Cid", 72)]
+students.sort(key=lambda s: s[1], reverse=True)   # 按分数从高到低
+# lambda s: s[1] 等价于  def _(s): return s[1]
+</pre>
+<p>sort 不需要知道“怎样比较学生”，你把“从学生取出比较依据”的函数交给它。这种“把行为作为参数”的写法，叫<b>高阶函数</b>。C++ 中同样常见：</p>
+<pre data-lang="cpp">
+std::sort(v.begin(), v.end(), [](const Student&amp; a, const Student&amp; b) {
+    return a.score &gt; b.score;
+});
+</pre>
+
+<h3>闭包：函数记住了创建时的环境</h3>
+<pre data-lang="py">
+def make_counter():
+    count = 0
+    def step():
+        nonlocal count
+        count += 1
+        return count
+    return step          # 返回内部函数
+
+c = make_counter()
+print(c(), c(), c())     # 1 2 3
+</pre>
+<p><code>make_counter</code> 已经返回了，按理它的局部变量 <code>count</code> 应该随栈帧消失。但 <code>step</code> 引用了它，Python 就把 count 保存在 step 携带的“环境”里。函数 + 它捕获的外部变量 = <b>闭包</b>。C++ lambda 用捕获列表明确写出要捕获什么：<code>[count]</code> 复制一份，<code>[&amp;count]</code> 按引用捕获（要小心引用的变量先于 lambda 消失）。</p>
+
+<h3>装饰器：给函数加功能而不改它</h3>
+<pre data-lang="py">
+import time, functools
+
+def timed(func):
+    @functools.wraps(func)            # 保留原函数的名字和文档
+    def wrapper(*args, **kwargs):
+        start = time.perf_counter()
+        result = func(*args, **kwargs)
+        print(f"{func.__name__} 用时 {time.perf_counter() - start:.4f}s")
+        return result
+    return wrapper
+
+@timed                # 等价于  slow_sum = timed(slow_sum)
+def slow_sum(n):
+    return sum(range(n))
+</pre>
+<p><code>@timed</code> 只是语法糖：把 slow_sum 传给 timed，再用返回的 wrapper 替换原来的名字。之后调用 slow_sum 实际调用的是 wrapper，它在原函数前后加上了计时。日志、缓存（上面的 <code>@lru_cache</code>）、权限检查、PyTorch 的 <code>@torch.no_grad()</code> 都是装饰器。</p>
+</section>
+
+<section class="sec">
+<h2>模块：把函数组织成文件</h2>
+<div class="key">函数多了就按主题放进不同文件。Python 中每个 .py 文件就是一个<b>模块</b>，用 <code>import</code> 使用另一个模块中的名字；C++ 用<b>头文件</b>声明接口、源文件实现（第 6 章详述）。</div>
+<pre data-lang="py" data-title="stats.py">
+def average(xs):
+    return sum(xs) / len(xs) if xs else 0.0
+
+if __name__ == "__main__":     # 只在“直接运行 stats.py”时执行
+    print(average([1, 2, 3]))  # 被 import 时不会执行
+</pre>
+<pre data-lang="py" data-title="main.py">
+import stats                    # 使用：stats.average(...)
+from stats import average       # 或者直接把名字导入当前模块
+print(stats.average([90, 80]), average([70]))
+</pre>
+<p><code>import stats</code> 会执行一遍 stats.py 的全部顶层代码，然后把其中定义的名字放进一个模块对象。<code>__name__</code> 在直接运行时是 <code>"__main__"</code>，被导入时是模块名——这个惯用法让一个文件既能当库用，也能当脚本跑。</p>
+<p>模块也是一种作用域：不同模块里的同名函数互不冲突（<code>math.log</code> 与 <code>numpy.log</code>）。这是把大程序拆开的第一步；包（文件夹）、虚拟环境和依赖管理放在第 6 章。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>函数即抽象</b>名字 + 参数 + 返回值构成接口。只做一件事，可复用、可测试、可替换。</div>
+  <div><b>调用栈</b>每次调用建一个帧（参数、局部变量、返回地址），后进先出。traceback 就是栈的快照。</div>
+  <div><b>参数传递</b>Python 传对象引用：改对象外部可见、重绑定不可见。C++ 默认复制；<code>&amp;</code> 引用；大对象用 const 引用。</div>
+  <div><b>作用域</b>Python 按 LEGB 查找，函数内赋值即为局部。C++ 以花括号为块作用域。</div>
+  <div><b>递归</b>基础情形 + 规模缩小。用归纳法论证正确性；重复子问题用记忆化消除。</div>
+  <div><b>函数是值</b>lambda、高阶函数、闭包（函数+捕获的环境）、装饰器（包装函数的函数）。</div>
+  <div><b>模块</b>一个 .py 文件即一个模块和命名空间；<code>if __name__ == "__main__"</code> 区分脚本与库。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>写函数 <code>clamp(x, lo, hi)</code>：x 小于 lo 返回 lo，大于 hi 返回 hi，否则返回 x。再写 3 个 assert 检查它，至少包含一个边界值。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="py">
+def clamp(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
+
+assert clamp(5, 0, 10) == 5
+assert clamp(-3, 0, 10) == 0
+assert clamp(10, 0, 10) == 10   # 恰好在边界上
+</pre></div></details></li>
+  <li><p>预测输出并解释：<pre data-lang="py">
+def f(a, b):
+    a.append(1)
+    b = b + [1]
+x, y = [], []
+f(x, y)
+print(x, y)
+</pre><span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>输出 <code>[1] []</code>。<code>a.append(1)</code> 修改了 a 和 x 共同指向的列表；<code>b = b + [1]</code> 创建了一个新列表，再让局部名字 b 指向它，y 不受影响。注意 <code>b += [1]</code> 则不同：对列表它会原地修改，y 也会变成 [1]。</div></details></li>
+  <li><p>用递归写 <code>power(x, n)</code> 计算 x 的 n 次方（n ≥ 0 的整数），要求调用次数约为 log₂n。提示：xⁿ = (x<sup>n/2</sup>)²。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="py">
+def power(x, n):
+    if n == 0:
+        return 1
+    half = power(x, n // 2)      # 只递归一次！
+    return half * half if n % 2 == 0 else half * half * x
+</pre>每次 n 减半，所以深度约 log₂n。如果写成 <code>power(x, n//2) * power(x, n//2)</code>，会递归两次，总调用次数又变回约 n。这是「数据结构与算法」中“分治”的一个小例子。</div></details></li>
+  <li><p>写一个装饰器 <code>@count_calls</code>，记录函数被调用的次数，可以通过 <code>func.calls</code> 读取。用它统计 <code>fib(20)</code>（不带缓存）调用了多少次。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="py">
+import functools
+def count_calls(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        wrapper.calls += 1
+        return func(*args, **kwargs)
+    wrapper.calls = 0
+    return wrapper
+
+@count_calls
+def fib(n):
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
+
+fib(20)
+print(fib.calls)   # 21891
+</pre>注意递归调用 <code>fib(n-1)</code> 时，名字 fib 已经指向 wrapper，所以每次递归也被计数。</div></details></li>
+  <li><p>汉诺塔：把 n 个盘子从 A 柱移到 C 柱，每次移一个，大盘不能压小盘。写递归函数打印移动步骤，并说明 n 个盘子需要多少步。<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="py">
+def hanoi(n, src, dst, via):
+    if n == 0:
+        return
+    hanoi(n - 1, src, via, dst)   # 先把上面 n-1 个挪开
+    print(f"盘 {n}: {src} → {dst}")  # 移动最大的
+    hanoi(n - 1, via, dst, src)   # 再把 n-1 个挪回来
+hanoi(3, "A", "C", "B")
+</pre>设 T(n) 为步数，T(n) = 2T(n−1) + 1，T(0) = 0，解得 T(n) = 2ⁿ − 1。“相信递归”：只要想清楚最大的盘子怎么移，剩下的交给 n−1 的同一个函数。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/functions.py">functions.py</a> / <a href="代码示例/functions.cpp">functions.cpp</a> <span class="muted">— 函数定义、参数传递与返回值</span></li>
+  <li><a href="代码示例/decorators.py">decorators.py</a> <span class="muted">— 闭包与装饰器</span></li>
+  <li><a href="../02-数据结构与算法/代码示例/recursion.py">数据结构与算法 / recursion.py</a> <span class="muted">— 更多递归例子</span></li>
+  <li><b>教材</b> <span class="muted">— 《Think Python》第 3、5、6 章（函数、条件与递归、有返回值的函数）；《C++ 程序设计原理与实践》第 8 章（函数与程序结构）。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+
+  V.chapterMap("#map", { w: 860, h: 200,
+    nodes: [
+      { s: 1, x: 85, y: 100, t: "函数与接口", w: 140 },
+      { s: 2, x: 260, y: 45, t: "调用栈", w: 130 },
+      { s: 3, x: 260, y: 155, t: "参数传递", w: 130 },
+      { s: 4, x: 440, y: 45, t: "作用域", w: 130 },
+      { s: 5, x: 440, y: 155, t: "递归", w: 130 },
+      { s: 6, x: 630, y: 100, t: "函数是值：闭包、装饰器", w: 190 },
+      { s: 7, x: 800, y: 100, t: "模块", w: 90 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 1, b: 3 }, { a: 2, b: 4, label: "帧里的名字" }, { a: 2, b: 5, label: "栈的深度" }, { a: 4, b: 6, label: "捕获" }, { a: 5, b: 6, line: true, dash: true }, { a: 6, b: 7 }]
+  });
+
+  /* 2.2 调用栈 */
+  (function () {
+    const host = V.$("#viz-stack");
+    const src = `def square(x):
+    return x * x
+
+def sum_squares(a, b):
+    sa = square(a)
+    sb = square(b)
+    return sa + sb
+
+result = sum_squares(3, 4)
+print(result)`;
+    const [L, R] = V.grid2(host, null, null, "1.1fr 1fr");
+    const cv = V.codeView(L, src, "py");
+    const out = V.h("div", { class: "viz-out mono" });
+    L.appendChild(out);
+    const svg = V.svg(R, 340, 330);
+    const G = { name: "全局 <module>", vars: {} };
+    const steps = [];
+    const snap = (line, stack, text, ret, output) => steps.push({ line, stack: stack.map(f => ({ name: f.name, vars: Object.assign({}, f.vars), back: f.back })), text, ret, output: output || "" });
+    let st = [G];
+    snap(1, st, "程序开始。最底下是<b>全局帧</b>，存放模块顶层的名字。");
+    G.vars.square = "&lt;函数&gt;"; snap(4, st, "执行 def：创建函数对象，名字 <b>square</b> 放进全局帧。函数体此时并不执行。");
+    G.vars.sum_squares = "&lt;函数&gt;"; snap(9, st, "同样定义 <b>sum_squares</b>。");
+    const F1 = { name: "sum_squares", vars: { a: 3, b: 4 }, back: 9 }; st = [G, F1];
+    snap(5, st, "调用 sum_squares(3, 4)：<b>压入新帧</b>，参数 a=3、b=4 是这个帧的局部变量。帧里记下“返回后回到第 9 行”。");
+    const F2 = { name: "square", vars: { x: 3 }, back: 5 }; st = [G, F1, F2];
+    snap(2, st, "第 5 行调用 square(3)：<b>再压一个帧</b>。现在栈上有 3 个帧，只有最上面的在执行。");
+    st = [G, F1]; F1.vars.sa = 9;
+    snap(6, st, "square 返回 <b>9</b>：它的帧被弹出、局部变量 x 随之消失。返回值赋给 sa，回到 sum_squares 继续。", "9");
+    const F3 = { name: "square", vars: { x: 4 }, back: 6 }; st = [G, F1, F3];
+    snap(2, st, "调用 square(4)：又一个<b>全新的帧</b>。这里的 x=4 与刚才那个 x=3 毫无关系。");
+    st = [G, F1]; F1.vars.sb = 16;
+    snap(7, st, "返回 <b>16</b>，赋给 sb。", "16");
+    st = [G]; G.vars.result = 25;
+    snap(10, st, "sum_squares 返回 <b>25</b>，它的帧（a、b、sa、sb）整个被弹出。回到第 9 行，result = 25。", "25");
+    snap(0, st, "print 输出 25，程序结束。", null, "25");
+    function render(s) {
+      cv.hl(s.line);
+      out.textContent = "输出：" + (s.output || "（空）");
+      V.clear(svg);
+      const W = 300, x = 20, rowH = 22;
+      let y = 320;
+      s.stack.forEach((f, k) => {
+        const keys = Object.keys(f.vars);
+        const hgt = 34 + Math.max(1, keys.length) * rowH;
+        y -= hgt + 8;
+        const top = k === s.stack.length - 1;
+        V.rect(svg, x, y, W, hgt, top ? "hl" : (k === 0 ? "fill" : ""), 8);
+        V.text(svg, x + 12, y + 16, f.name, "b sm", "start");
+        if (f.back) V.text(svg, x + W - 10, y + 16, "返回到第 " + f.back + " 行", "xs mute", "end");
+        keys.forEach((kk, j) => {
+          const t = V.text(svg, x + 24, y + 40 + j * rowH, "", "mono sm", "start");
+          t.innerHTML = kk + " = " + f.vars[kk];
+        });
+        if (!keys.length) V.text(svg, x + 24, y + 40, "（空）", "xs mute", "start");
+      });
+      if (s.ret) { V.text(svg, x + W / 2, y - 14, "↓ 返回值 " + s.ret, "hl sm"); }
+      V.text(svg, x + W + 14, 300, "栈底", "xs mute", "start");
+    }
+    V.stepper(host, { steps, render, auto: 1600 });
+  })();
+
+  /* 2.3 参数传递 */
+  (function () {
+    const host = V.$("#viz-pass");
+    const row = V.controls(host);
+    host.insertBefore(row, host.querySelector(".viz-hint").nextSibling);
+    const stage = V.h("div", {});
+    host.insertBefore(stage, row.nextSibling);
+    const txt = V.stepText(host);
+    const cases = {
+      pyMut: { code: "def add(lst):\n    lst.append(4)\n\nnums = [1, 2, 3]\nadd(nums)   # nums → [1, 2, 3, 4]", lang: "py",
+        text: "<b>Python 修改对象：</b>lst 和 nums 指向<b>同一个</b>列表对象。append 改的是对象本身，所以调用结束后 nums 也看到了 4。",
+        draw(svg) { frame(svg, 20, 30, "全局", [["nums"]]); frame(svg, 20, 140, "add 的帧", [["lst"]]); obj(svg, 330, 85, "[1, 2, 3, 4]", "hl"); V.arrow(svg, 150, 72, 328, 100, { cls: "acc" }); V.arrow(svg, 150, 182, 328, 112, { cls: "acc" }); } },
+      pyRebind: { code: "def reset(lst):\n    lst = []\n\nnums = [1, 2, 3]\nreset(nums)   # nums 仍是 [1, 2, 3]", lang: "py",
+        text: "<b>Python 重新绑定：</b><code>lst = []</code> 创建了一个新列表，只是让局部名字 lst 改指向它。nums 仍然指向原来的列表，不受影响。",
+        draw(svg) { frame(svg, 20, 30, "全局", [["nums"]]); frame(svg, 20, 140, "reset 的帧", [["lst"]]); obj(svg, 330, 50, "[1, 2, 3]", ""); obj(svg, 330, 165, "[ ]", "hl"); V.arrow(svg, 150, 72, 328, 70, { cls: "acc" }); V.arrow(svg, 150, 182, 328, 182, { cls: "hl", label: "改指向新对象" }); V.arrow(svg, 150, 182, 328, 82, { cls: "dim", dash: true, label: "原来指向这里", ly: 22 }); } },
+      cppVal: { code: "void add(std::vector&lt;int&gt; v) {\n    v.push_back(4);\n}\nstd::vector&lt;int&gt; nums = {1, 2, 3};\nadd(nums);   // nums 仍是 {1, 2, 3}", lang: "cpp",
+        text: "<b>C++ 值传递：</b>调用时把整个 vector <b>复制</b>一份给 v。函数改的是副本，函数返回时副本被销毁。代价：如果 vector 有一百万个元素，就复制一百万个。",
+        draw(svg) { frame(svg, 20, 30, "main 的帧", [["nums", "{1, 2, 3}"]], 300); frame(svg, 20, 140, "add 的帧", [["v", "{1, 2, 3, 4}", "hl"]], 300); V.arrow(svg, 360, 72, 360, 160, { cls: "acc", label: "复制", lx: 22, ly: 0 }); } },
+      cppRef: { code: "void add(std::vector&lt;int&gt;&amp; v) {\n    v.push_back(4);\n}\nstd::vector&lt;int&gt; nums = {1, 2, 3};\nadd(nums);   // nums → {1, 2, 3, 4}", lang: "cpp",
+        text: "<b>C++ 引用传递：</b><code>&amp;</code> 让 v 成为 nums 的<b>别名</b>——同一块内存的另一个名字，不复制。修改 v 就是修改 nums。",
+        draw(svg) { frame(svg, 20, 30, "main 的帧", [["nums", "{1, 2, 3, 4}", "hl"]], 300); frame(svg, 20, 140, "add 的帧", [["v", "（nums 的别名）"]], 300); V.arrow(svg, 200, 172, 200, 82, { cls: "acc", label: "就是它", lx: 30, ly: 0 }); } }
+    };
+    function frame(svg, x, y, title, vars, w = 130) {
+      V.rect(svg, x, y, w, 30 + vars.length * 30, "fill", 8);
+      V.text(svg, x + 10, y + 14, title, "xs b mute", "start");
+      vars.forEach(([n, val, cls], i) => {
+        V.rect(svg, x + 8, y + 24 + i * 30, w - 16, 26, cls || "", 5);
+        V.text(svg, x + 18, y + 37 + i * 30, n, "mono sm b", "start");
+        if (val) V.text(svg, x + w - 18, y + 37 + i * 30, val, "mono sm", "end");
+      });
+    }
+    function obj(svg, x, y, label, cls) { V.box(svg, x, y, 150, 38, { label, cls: cls || "info", labelCls: "mono b" }); V.text(svg, x + 75, y - 9, "对象", "xs mute"); }
+    function show(k) {
+      V.clear(stage);
+      const c = cases[k];
+      const [a, b] = V.grid2(stage, null, null, "1fr 1.1fr");
+      const pre = V.h("pre", { class: "code-view", style: "margin:0;background:var(--code-bg);border:1px solid var(--border);border-radius:9px;padding:12px 14px;font:13.5px/1.75 var(--mono);white-space:pre;overflow-x:auto" });
+      pre.innerHTML = window.CS.highlight(c.code.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&"), c.lang);
+      a.appendChild(pre);
+      const svg = V.svg(b, 500, 230);
+      c.draw(svg);
+      txt.innerHTML = c.text;
+    }
+    V.seg(row, [["pyMut", "Python：修改对象"], ["pyRebind", "Python：重新赋值"], ["cppVal", "C++：值传递"], ["cppRef", "C++：引用传递"]], "pyMut", show);
+    show("pyMut");
+  })();
+
+  /* 2.4 作用域 LEGB */
+  (function () {
+    const host = V.$("#viz-scope");
+    const row = V.controls(host);
+    host.insertBefore(row, host.querySelector(".viz-hint").nextSibling);
+    const [L, R] = V.grid2(host, null, null, "1fr 1.15fr");
+    host.insertBefore(L.parentNode, row.nextSibling);
+    const cv = V.codeView(L, `x = "全局 x"
+
+def outer():
+    y = "outer 的 y"
+    def inner():
+        z = "inner 的 z"
+        print(z, y, x, len)
+    inner()
+
+outer()`, "py");
+    const svg = V.svg(R, 420, 300);
+    const txt = V.stepText(host);
+    const layers = [
+      { k: "B", name: "B 内置 builtins", names: "len print range …", x: 10, y: 10, w: 400, h: 280 },
+      { k: "G", name: "G 全局（模块）", names: "x  outer", x: 30, y: 48, w: 360, h: 232 },
+      { k: "E", name: "E 外层函数 outer", names: "y  inner", x: 50, y: 106, w: 320, h: 164 },
+      { k: "L", name: "L 局部 inner", names: "z", x: 70, y: 164, w: 280, h: 96 }
+    ];
+    const found = { z: "L", y: "E", x: "G", len: "B" };
+    const order = ["L", "E", "G", "B"];
+    function show(name) {
+      V.clear(svg);
+      const hit = found[name], hitIdx = order.indexOf(hit);
+      layers.forEach(l => {
+        const idx = order.indexOf(l.k);
+        const cls = l.k === hit ? "ok" : idx < hitIdx ? "bad" : "";
+        V.rect(svg, l.x, l.y, l.w, l.h, cls || "region", 12);
+        V.text(svg, l.x + 12, l.y + 16, l.name, "sm b", "start");
+        V.text(svg, l.x + l.w - 12, l.y + 16, l.names, "xs mono mute", "end");
+      });
+      V.text(svg, 210, 226, "查找 " + name, "b lg acc");
+      cv.hl(7);
+      const path = order.slice(0, hitIdx + 1).map(k => k === hit ? `<b>${k} 找到 ✓</b>` : `${k} 没有`).join(" → ");
+      txt.innerHTML = `查找名字 <code>${name}</code>：${path}。` + (name === "x" ? " 注意查找是<b>由内向外</b>，找到就停，所以内层的同名变量会“遮住”外层的。" : "");
+    }
+    V.seg(row, ["z", "y", "x", "len"].map(n => [n, "查找 " + n]), "y", show);
+    show("y");
+  })();
+
+  /* 2.5 fib 递归树 */
+  (function () {
+    const host = V.$("#viz-fib");
+    let id = 0;
+    function build(n) { const node = { v: "fib(" + n + ")", n, id: id++, c: [] }; if (n >= 2) node.c = [build(n - 1), build(n - 2)]; return node; }
+    const root = build(5);
+    const steps = [], state = {}, val = {};
+    const path = [];
+    (function run(node) {
+      path.push(node); state[node.id] = "hl";
+      steps.push({ st: Object.assign({}, state), val: Object.assign({}, val), text: `调用 <b>${node.v}</b>　｜　栈深度 ${path.length}：` + path.map(p => p.v).join(" → ") });
+      let r;
+      if (node.n < 2) r = node.n; else r = run(node.c[0]) + run(node.c[1]);
+      val[node.id] = r; state[node.id] = "ok"; path.pop();
+      steps.push({ st: Object.assign({}, state), val: Object.assign({}, val), text: `${node.v} 返回 <b>${r}</b>` + (node.n < 2 ? "（基础情形，直接返回）" : `（= ${val[node.c[0].id]} + ${val[node.c[1].id]}）`) });
+      return r;
+    })(root);
+    steps[steps.length - 1].text += "。共调用 15 次；其中 fib(2) 被重复计算了 3 次，fib(1) 5 次——这就是需要记忆化的原因。";
+    const svg = V.svg(host, 760, 300);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    V.stepper(host, { steps, auto: 650, render(s) {
+      V.clear(svg);
+      V.drawTree(svg, root, { binary: false, x: 4, y: 14, dx: 92, dy: 64, r: 26, shape: "box",
+        cls: n => s.st[n.id] || "", label: n => n.v, sub: n => n.id in s.val ? "= " + s.val[n.id] : "" });
+    } });
+  })();
+});
+</script>
+</body>
+</html>

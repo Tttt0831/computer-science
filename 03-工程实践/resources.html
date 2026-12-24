@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>工具与资源 · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="assets/cs.css">
+<style>.main table.env td:first-child { white-space: nowrap; } .main h3 a { color: inherit; } .main table.code-table td:nth-child(2) { white-space: nowrap; } .main table.books td:first-child { white-space: nowrap; }</style>
+</head>
+<body data-page="ref">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">工程实践 · 工具与资源</p>
+  <h1>工具、代码与参考资料</h1>
+  <p class="lead">这一页集中放三类东西：怎样把每门课的代码跑起来（工具的版本、两种终端、课程之间共用的数据），七门课全部配套代码的一览，以及和每门课对应的书、文档、公开课和论文。</p>
+</header>
+
+<section class="sec">
+<h2 id="env">运行环境</h2>
+<div class="key">全部代码都在一台 Windows 笔记本上运行过，页面上的输出就是那次运行的结果。Python 脚本用站点根目录下的 <code>.venv-pytorch</code>，Shell 脚本用 Git for Windows 自带的 Bash。所有实验都在本机完成：服务只监听 127.0.0.1，“远程仓库”是本机的另一个目录，不需要联网，也不需要 Docker、Kubernetes 或云账号。</div>
+<table class="env">
+  <thead><tr><th>工具</th><th>版本</th><th>用在哪里</th></tr></thead>
+  <tbody>
+    <tr><td>Python</td><td>3.12.10</td><td>全部 Python 脚本；01 到 07 的大部分程序只用标准库</td></tr>
+    <tr><td>NumPy</td><td>2.2.6</td><td>数据工程以后的课程：统计、分类器、排队模型、规模定律的拟合</td></tr>
+    <tr><td>PyTorch</td><td>2.7.1+cu118</td><td>数据工程第 1、2 章的几个实验，实验管理与评测第 2 章，训练规模化；都只用 CPU。部署与运维第 1 章读它的安装信息</td></tr>
+    <tr><td>Git</td><td>2.55</td><td>Git 与协作全部；项目实践的持续集成不依赖 Git</td></tr>
+    <tr><td>Bash</td><td>5.3（Git for Windows）</td><td>命令行与 Linux、Git 与协作的 <code>.sh</code> 脚本</td></tr>
+    <tr><td>OpenSSH</td><td>10.3</td><td>命令行与 Linux 第 2 章：生成密钥、解析配置文件，不真的连接服务器</td></tr>
+  </tbody>
+</table>
+<p>Python 脚本在 PowerShell 里运行，先激活环境，再进入脚本所在的目录（很多脚本按相对路径找数据）：</p>
+<pre data-lang="sh" data-title="PowerShell">&amp; ".\.venv-pytorch\Scripts\Activate.ps1"
+cd "03-工程实践\07-项目实践\代码示例\lab\v0"
+python train.py</pre>
+<p>Shell 脚本在 Git Bash 里运行：</p>
+<pre data-lang="sh" data-title="Git Bash">source .venv-pytorch/Scripts/activate
+cd "03-工程实践/01-命令行与Linux/代码示例"
+bash shell_basics.sh</pre>
+<div class="note" data-label="Windows 和 Linux 服务器的差别">少数行为只有 Linux 上才有，页面上都照实标出：<code>chmod</code> 在 NTFS 上不起作用，没有 tmux 和 SIGHUP，venv 里的 <code>python.exe</code> 是一个启动器，杀毒软件会短暂占住刚写完的文件。计时类的脚本（部署、延迟、负载、试验台的冒烟测试）请在机器空闲时运行；换一台机器，毫秒数会不同，但曲线的形状和结论不变。</div>
+</section>
+
+<section class="sec">
+<h2 id="data">课程之间共用的数据</h2>
+<p>大部分脚本自己生成数据。有四份数据在一门课里生成、在别的课里接着用；它们都存成了快照，以后网页再修改，用它们算出的数字也不变。</p>
+<div class="viz" id="viz-files">
+  <p class="viz-title">谁生成、谁使用</p>
+  <p class="viz-hint">左边是来源，中间是文件，右边是用到它的课程。点击课程进入对应的课程页。</p>
+</div>
+<table>
+  <thead><tr><th>文件</th><th>怎样得到</th><th>谁在用</th></tr></thead>
+  <tbody>
+    <tr><td>03-数据工程/代码示例/data/paragraphs-clean.jsonl</td><td>数据工程的 make_dataset.py 从计算机科学基础和 PyTorch 入门到进阶的章节页里抽出段落，clean.py 清洗后得到 2593 段，标着来自 12 门课中的哪一门</td><td>数据工程全部三章；实验管理与评测第 1、3 章（common.py）；项目实践的试验台和两个演示</td></tr>
+    <tr><td>02-PyTorch入门到进阶/data/FashionMNIST/</td><td>PyTorch 入门到进阶第一次运行时下载，这里直接读原始文件</td><td>数据工程的格式、压缩、分片、异常值和标签噪声实验；实验管理与评测第 2 章；训练规模化第 1、2 章的训练作业</td></tr>
+    <tr><td>05-训练规模化/代码示例/data/corpus.txt.gz</td><td>训练规模化的 corpus.py 第一次运行时生成，2.7 MB：本站课件正文、配套代码和 Python 标准库的源代码</td><td>训练规模化第 3 章的规模定律实验</td></tr>
+    <tr><td>07-项目实践/代码示例/data/new-paragraphs.jsonl</td><td>项目实践的 snapshot_new.py 用数据工程同样的抽取和清洗步骤，从本课程前六门课的页面里取出 1103 段</td><td>试验台 v6 用它模拟“上线以后来了没见过的内容”；第 2 章的 debt_demo.py 用它演示加新类别</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2 id="code">全部配套代码</h2>
+<p>每门课首页的“配套代码”一节也有同样的表。演示脚本大多可以多给一个文件名，把结果存成 JSON 给网页画图用；网页里的数字就是这样来的。</p>
+
+<h3 id="code-01"><a href="01-命令行与Linux/index.html">01 · 命令行与 Linux</a> <span class="muted" style="font-weight:400">17 项</span></h3>
+<table class="code-table">
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="01-命令行与Linux/代码示例/shell_basics.sh">shell_basics.sh</a></td><td>1</td><td>第 1 章全部实验：找程序、参数切分、重定向、管道、退出码、权限</td></tr>
+    <tr><td><a href="01-命令行与Linux/代码示例/show_argv.py">show_argv.py</a></td><td>1</td><td>打印收到的参数，用来看 shell 到底传了什么</td></tr>
+    <tr><td><a href="01-命令行与Linux/代码示例/noisy.py">noisy.py</a></td><td>1</td><td>往标准输出和标准错误各写一行</td></tr>
+    <tr><td><a href="01-命令行与Linux/代码示例/make_log.py">make_log.py</a></td><td>1</td><td>生成模拟的训练日志 train.log</td></tr>
+    <tr><td><a href="01-命令行与Linux/代码示例/perms.py">perms.py</a></td><td>1</td><td>八进制权限和 rwx 字母的对应</td></tr>
+    <tr><td><a href="01-命令行与Linux/代码示例/proc_demo.py">proc_demo.py</a></td><td>2</td><td>进程与退出码、优雅停止与强行结束、环境变量与工作目录、显存</td></tr>
+    <tr><td><a href="01-命令行与Linux/代码示例/fake_train.py">fake_train.py</a></td><td>2</td><td>假装在训练的程序：每 25 步存检查点，收到信号时优雅停止，再次运行时接着跑</td></tr>
+    <tr><td><a href="01-命令行与Linux/代码示例/ssh_keys.sh">ssh_keys.sh</a></td><td>2</td><td>生成一对 SSH 密钥、解析配置文件，不连接任何服务器</td></tr>
+    <tr><td><a href="01-命令行与Linux/代码示例/strict_mode.sh">strict_mode.sh</a></td><td>3</td><td>默认行为与 set -e、pipefail、set -u，以及 set -e 的例外</td></tr>
+    <tr><td><a href="01-命令行与Linux/代码示例/train_cli.py">train_cli.py</a></td><td>3</td><td>用 argparse 定义参数；默认值、配置文件、环境变量、命令行按优先级合并</td></tr>
+    <tr><td><a href="01-命令行与Linux/代码示例/run_experiment.sh">run_experiment.sh</a></td><td>3</td><td>一个完整的实验脚本：时间戳目录、严格模式、getopts、日志与现场记录</td></tr>
+    <tr><td><a href="01-命令行与Linux/代码示例/cli_demo.sh">cli_demo.sh</a></td><td>3</td><td>把 train_cli.py 和 run_experiment.sh 的各种用法跑一遍，包括失败的情况</td></tr>
+    <tr><td><a href="01-命令行与Linux/代码示例/atomic_write.py">atomic_write.py</a></td><td>3</td><td>在随机时刻杀掉正在保存检查点的进程：直接写、原子写、原子写加 fsync</td></tr>
+    <tr><td><a href="01-命令行与Linux/代码示例/prepare_naive.sh">prepare_naive.sh</a></td><td>3</td><td>数据准备的朴素写法，失败后重跑会出错或者悄悄重复</td></tr>
+    <tr><td><a href="01-命令行与Linux/代码示例/prepare.sh">prepare.sh</a></td><td>3</td><td>幂等写法：每一步可以重做，成功后打完成标记</td></tr>
+    <tr><td><a href="01-命令行与Linux/代码示例/idempotent_demo.sh">idempotent_demo.sh</a></td><td>3</td><td>三种写法各运行几次，第一次都在第 3 步失败</td></tr>
+    <tr><td><a href="01-命令行与Linux/代码示例/retry_backoff.py">retry_backoff.py</a></td><td>3</td><td>带指数退避和随机抖动的重试装饰器；100 个客户端同时重试的模拟</td></tr>
+  </tbody>
+</table>
+
+<h3 id="code-02"><a href="02-Git与协作/index.html">02 · Git 与协作</a> <span class="muted" style="font-weight:400">27 项</span></h3>
+<table class="code-table">
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="02-Git与协作/代码示例/git_storage.sh">git_storage.sh</a></td><td>1</td><td>保存 10 个版本：复制整个目录、用 git、git gc 打包以后各占多少空间</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/blob_sha.py">blob_sha.py</a></td><td>1</td><td>自己算一个文件作为 blob 对象的 SHA-1，和 <code>git hash-object</code> 对照</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/show_object.py">show_object.py</a></td><td>1</td><td>解压 .git/objects 下的一个对象，看它原本的字节</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/git_model.sh">git_model.sh</a></td><td>1</td><td>三次提交，逐个看 blob、树、提交对象，三个区域和分支文件</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/git_graph.py">git_graph.py</a></td><td>1</td><td>读出仓库里提交、树、文件对象之间的关系，存成 JSON</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/mini_git.py">mini_git.py</a></td><td>1</td><td>从零写的迷你 Git，分五步加功能</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/mini_git_demo.sh">mini_git_demo.sh</a></td><td>1</td><td>用 mini_git.py 建仓库、提交、建分支，再让真正的 git 来读它</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/git_merge.sh">git_merge.sh</a></td><td>2</td><td>提交图、快进合并、三方合并、冲突和解决冲突</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/merge3.py">merge3.py</a></td><td>2</td><td>从零写的三方合并；<code>--check</code> 和 git merge-file 逐字节比较</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/git_rebase.sh">git_rebase.sh</a></td><td>2</td><td>变基、<code>range-diff</code> 对照、把两个小提交压成一个</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/git_undo.sh">git_undo.sh</a></td><td>2</td><td>revert、三种 reset、用 reflog 找回“丢掉”的提交</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/git_bisect.sh">git_bisect.sh</a></td><td>2</td><td>在 100 个提交里用 <code>git bisect run</code> 二分查找第一个出错的提交</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/dag.py">dag.py</a></td><td>2</td><td>把提交图（提交、父提交、分支、HEAD）存成 JSON</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/git_remote.sh">git_remote.sh</a></td><td>3</td><td>用本机的裸仓库当远程：两个人克隆、推送被拒、取回、变基、推送分支</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/commit_msg_check.py">commit_msg_check.py</a></td><td>3</td><td>检查提交说明：标题是否空泛、太长、带句号，正文前有没有空行</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/git_hooks.sh">git_hooks.sh</a></td><td>3</td><td>把上面的检查装成 commit-msg 钩子，试三条提交说明</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/review_demo.sh">review_demo.sh</a></td><td>3</td><td>生成一个埋了四个问题的合并请求，练习代码评审</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/testing/batching.py">testing/batching.py</a></td><td>3</td><td>被测代码：把数据切成小批</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/testing/test_batching_v1.py">testing/test_batching_*.py</a></td><td>3</td><td>三套测试：一个例子（v1）、每行都跑到但不检查（lazy）、边界加性质测试（v2）</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/testing/minicov.py">testing/minicov.py</a></td><td>3</td><td>从零写的行覆盖率统计</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/testing/mutate.py">testing/mutate.py</a></td><td>3</td><td>从零写的变异测试</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/testing/testing_demo.sh">testing/testing_demo.sh</a></td><td>3</td><td>三套测试各自的覆盖率和变异得分</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/mini_ci.py">mini_ci.py</a></td><td>3</td><td>从零写的持续集成</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/ci_demo.sh">ci_demo.sh</a></td><td>3</td><td>语义冲突：两个分支各自通过、合起来失败，修好以后再测</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/ci.yml">ci.yml</a></td><td>3</td><td>GitHub Actions 的配置示例（不运行）</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/next_version.py">next_version.py</a></td><td>3</td><td>按约定式提交算出下一个语义化版本号，生成更新日志</td></tr>
+    <tr><td><a href="02-Git与协作/代码示例/git_release.sh">git_release.sh</a></td><td>3</td><td>打标签、<code>git describe</code>，三次发布分别升修订号、次版本号、主版本号</td></tr>
+  </tbody>
+</table>
+
+<h3 id="code-03"><a href="03-数据工程/index.html">03 · 数据工程</a> <span class="muted" style="font-weight:400">24 项</span></h3>
+<table class="code-table">
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="03-数据工程/代码示例/make_dataset.py">make_dataset.py</a></td><td>1</td><td>从本站课件页面抽出 4872 个段落，生成 data/paragraphs.jsonl</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/text_vs_binary.py">text_vs_binary.py</a></td><td>1</td><td>10000 张图存成 CSV、PNG、.npy、.npy + gzip，比大小和读取时间；浮点数写成文本的精度</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/formats_demo.py">formats_demo.py</a></td><td>1</td><td>CSV、JSON、JSONL 的引号、类型、截断和读取速度</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/mcol.py">mcol.py</a></td><td>1</td><td>从零写的列式存储格式</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/columnar_demo.py">columnar_demo.py</a></td><td>1</td><td>按行和按列回答两个查询各读多少字节；排序对跳过行组的影响</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/compress_bench.py">compress_bench.py</a></td><td>1</td><td>zlib、bz2、lzma 在文本、图片、浮点数上的压缩率和速度</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/shard_shuffle.py">shard_shuffle.py</a></td><td>1</td><td>分片、打乱缓冲区、六种读法各训练一轮；内存映射</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/encoding_demo.py">encoding_demo.py</a></td><td>1</td><td>UTF-8、GBK、UTF-16 的字节，乱码与锟斤拷，BOM，Unicode 规范化</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/profile_data.py">profile_data.py</a></td><td>2</td><td>数量、类型、长度分布、最常见的值、几条“看不见的问题”</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/schema_check.py">schema_check.py</a></td><td>2</td><td>从零写的模式校验；一次 CSV 往返以后的结果</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/outliers.py">outliers.py</a></td><td>2</td><td>z 分数、稳健 z、IQR；全体判断与按类别判断</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/minhash.py">minhash.py</a></td><td>2</td><td>从零写的 MinHash 和 LSH</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/dedup_demo.py">dedup_demo.py</a></td><td>2</td><td>完全重复、逐对比较、三种 LSH 参数，以及找到的是些什么</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/label_noise.py">label_noise.py</a></td><td>2</td><td>制造 5% 的标签噪声，用交叉验证的预测概率找出来；系统性噪声的影响</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/clean.py">clean.py</a></td><td>2</td><td>清洗流水线，生成 data/paragraphs-clean.jsonl 和 data/clean-log.json</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/datacard.py">datacard.py</a></td><td>2</td><td>由数据和日志生成 data/DATACARD.md</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/textclf.py">textclf.py</a></td><td>3</td><td>从零写的朴素贝叶斯文本分类器</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/split_demo.py">split_demo.py</a></td><td>3</td><td>测试集大小、在测试集上挑超参数、两种泄漏、随机划分与按章划分（约 1.5 分钟）</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/data_version.py">data_version.py</a></td><td>3</td><td>从零写的数据版本工具</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/version_demo.py">version_demo.py</a></td><td>3</td><td>两个版本的提交、比较、切换；换行符对哈希的影响</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/pipeline.py">pipeline.py</a></td><td>3</td><td>从零写的流水线</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/pipeline_demo.py">pipeline_demo.py</a></td><td>3</td><td>清洗 → 数据卡、划分 → 训练评测；六种改动各重跑哪些阶段</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/split.py">split.py</a>、<a href="03-数据工程/代码示例/train_eval.py">train_eval.py</a>、<a href="03-数据工程/代码示例/params.json">params.json</a></td><td>3</td><td>流水线里的按章划分、训练评测两个阶段和它们的参数</td></tr>
+    <tr><td><a href="03-数据工程/代码示例/repro_demo.py">repro_demo.py</a></td><td>3</td><td>集合顺序与 PYTHONHASHSEED、数据增长时的划分、浮点求和顺序</td></tr>
+  </tbody>
+</table>
+
+<h3 id="code-04"><a href="04-实验管理与评测/index.html">04 · 实验管理与评测</a> <span class="muted" style="font-weight:400">15 项</span></h3>
+<table class="code-table">
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="04-实验管理与评测/代码示例/common.py">common.py</a></td><td>1、3</td><td>读段落数据；按章分组、按课程分层的交叉验证；嵌套的训练、验证、测试划分</td></tr>
+    <tr><td><a href="04-实验管理与评测/代码示例/metrics.py">metrics.py</a></td><td>1</td><td>从零写的分类指标和校准</td></tr>
+    <tr><td><a href="04-实验管理与评测/代码示例/metrics_demo.py">metrics_demo.py</a></td><td>1</td><td>准确率与基线、混淆矩阵、阈值与两种曲线、正类比例、温度缩放、多类平均、按代价定阈值（约 5 秒）</td></tr>
+    <tr><td><a href="04-实验管理与评测/代码示例/fmnist.py">fmnist.py</a></td><td>2</td><td>FashionMNIST 的读取和一个可配置的小网络</td></tr>
+    <tr><td><a href="04-实验管理与评测/代码示例/stats.py">stats.py</a></td><td>2</td><td>从零写的区间估计和检验</td></tr>
+    <tr><td><a href="04-实验管理与评测/代码示例/variance_demo.py">variance_demo.py</a></td><td>2</td><td>四种种子设置各 20 次、置信区间、A 与 B 的配对比较（约 10 分钟）</td></tr>
+    <tr><td><a href="04-实验管理与评测/代码示例/ablation_demo.py">ablation_demo.py</a></td><td>2</td><td>四个改动，去掉一个、只加一个，各 5 对种子（约 8 分钟）</td></tr>
+    <tr><td><a href="04-实验管理与评测/代码示例/search_demo.py">search_demo.py</a></td><td>2</td><td>84 次密集扫描，网格搜索和三次随机搜索各 16 次（约 12 分钟）</td></tr>
+    <tr><td><a href="04-实验管理与评测/代码示例/reuse_demo.py">reuse_demo.py</a></td><td>2</td><td>30 个模型；看着公开部分或验证集爬山 300 次（约 5 分钟）</td></tr>
+    <tr><td><a href="04-实验管理与评测/代码示例/tracker.py">tracker.py</a></td><td>3</td><td>从零写的实验追踪</td></tr>
+    <tr><td><a href="04-实验管理与评测/代码示例/config.py">config.py</a></td><td>3</td><td>从零写的分层配置和校验</td></tr>
+    <tr><td><a href="04-实验管理与评测/代码示例/exp.py">exp.py</a></td><td>3</td><td>一次实验：按配置抽特征、交叉验证、算指标</td></tr>
+    <tr><td><a href="04-实验管理与评测/代码示例/exp_demo.py">exp_demo.py</a></td><td>3</td><td>运行目录、配置的三层、16 次实验、比较两次运行、复现（约 30 秒，全在临时目录里）</td></tr>
+    <tr><td><a href="04-实验管理与评测/代码示例/slices_demo.py">slices_demo.py</a></td><td>3</td><td>按切片看错误、混淆最多的课程、人工看过的 40 个错误、改进落在哪里（约 5 秒）</td></tr>
+    <tr><td><a href="04-实验管理与评测/代码示例/error_review.json">error_review.json</a></td><td>3</td><td>40 个随机抽出的错误，每条的人工分类和说明</td></tr>
+  </tbody>
+</table>
+
+<h3 id="code-05"><a href="05-训练规模化/index.html">05 · 训练规模化</a> <span class="muted" style="font-weight:400">15 项</span></h3>
+<table class="code-table">
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="05-训练规模化/代码示例/train_job.py">train_job.py</a></td><td>1、2</td><td>训练作业本身：FashionMNIST 上的小网络，可选存哪些东西进检查点</td></tr>
+    <tr><td><a href="05-训练规模化/代码示例/job_life.py">job_life.py</a></td><td>1</td><td>启动作业、记下每个阶段的时刻；杀掉再续训；有效训练时间占比（约 30 秒）</td></tr>
+    <tr><td><a href="05-训练规模化/代码示例/cluster.py">cluster.py</a></td><td>1</td><td>从零写的集群调度模拟器</td></tr>
+    <tr><td><a href="05-训练规模化/代码示例/sched_demo.py">sched_demo.py</a></td><td>1</td><td>三种调度策略、模拟和 Erlang C 公式比较、时长的波动、1 到 32 卡的作业组合</td></tr>
+    <tr><td><a href="05-训练规模化/代码示例/mfu_demo.py">mfu_demo.py</a></td><td>1</td><td>这台机器的峰值算力，小 GPT 训练时的算力利用率，宽度和批量的影响</td></tr>
+    <tr><td><a href="05-训练规模化/代码示例/budget_demo.py">budget_demo.py</a></td><td>1</td><td>C ≈ 6ND：用 Llama 2 公布的 GPU 小时检验，再估算几个例子</td></tr>
+    <tr><td><a href="05-训练规模化/代码示例/failures_demo.py">failures_demo.py</a></td><td>2</td><td>按 Llama 3 公布的故障率算：卡越多，多久中断一次；检查点多久存一次最省</td></tr>
+    <tr><td><a href="05-训练规模化/代码示例/resume_demo.py">resume_demo.py</a></td><td>2</td><td>检查点里少存一样东西，续训会怎样；换了线程数会怎样</td></tr>
+    <tr><td><a href="05-训练规模化/代码示例/save_speed.py">save_speed.py</a></td><td>2</td><td>643 MB 的检查点：同步存、异步存、分片存，训练各要停多久</td></tr>
+    <tr><td><a href="05-训练规模化/代码示例/elastic_demo.py">elastic_demo.py</a></td><td>2</td><td>弹性训练：工人数不影响梯度、掉线后重新分配数据、三种继续训练的做法</td></tr>
+    <tr><td><a href="05-训练规模化/代码示例/corpus.py">corpus.py</a></td><td>3</td><td>语料：本站课件、代码和 Python 标准库，按字节切成词元</td></tr>
+    <tr><td><a href="05-训练规模化/代码示例/tinylm.py">tinylm.py</a></td><td>3</td><td>字节级小 GPT，“给定参数量和词元数训练一次”</td></tr>
+    <tr><td><a href="05-训练规模化/代码示例/runs.py">runs.py</a>、<a href="05-训练规模化/代码示例/fit.py">fit.py</a></td><td>3</td><td>多进程跑一批训练、结果缓存；幂律和抛物线拟合</td></tr>
+    <tr><td><a href="05-训练规模化/代码示例/lr_width.py">lr_width.py</a></td><td>3</td><td>五种宽度 × 九个学习率：最好的学习率怎样随宽度变（约 15 分钟）</td></tr>
+    <tr><td><a href="05-训练规模化/代码示例/scaling_demo.py">scaling_demo.py</a></td><td>3</td><td>固定一个量改另一个、IsoFLOP 曲线、拟合最优的 N 和 D、预测更大的预算（约一个半小时）</td></tr>
+  </tbody>
+</table>
+
+<h3 id="code-06"><a href="06-部署与运维/index.html">06 · 部署与运维</a> <span class="muted" style="font-weight:400">16 项</span></h3>
+<table class="code-table">
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="06-部署与运维/代码示例/deps_demo.py">deps_demo.py</a></td><td>1</td><td>本机环境的依赖树、有条件的依赖、每个包占多大</td></tr>
+    <tr><td><a href="06-部署与运维/代码示例/resolver.py">resolver.py</a>、<a href="06-部署与运维/代码示例/resolve_demo.py">resolve_demo.py</a></td><td>1</td><td>依赖解析器；贪心与回溯、不同日子安装、锁文件、无解的情况</td></tr>
+    <tr><td><a href="06-部署与运维/代码示例/mini_image.py">mini_image.py</a>、<a href="06-部署与运维/代码示例/image_demo.py">image_demo.py</a></td><td>1</td><td>分层镜像；构建、运行、指令顺序与缓存、删掉的文件还在层里、换一台机器重建</td></tr>
+    <tr><td><a href="06-部署与运维/代码示例/config_demo.py">config_demo.py</a></td><td>1</td><td>配置的几层来源、启动时校验、密钥不进代码和日志</td></tr>
+    <tr><td><a href="06-部署与运维/代码示例/artifact_demo.py">artifact_demo.py</a></td><td>1</td><td>可复现的打包、清单与校验、在干净的进程里加载</td></tr>
+    <tr><td><a href="06-部署与运维/代码示例/app.py">app.py</a></td><td>2</td><td>一个很小的推理服务：启动时“加载模型”，就绪检查，可以注入错误</td></tr>
+    <tr><td><a href="06-部署与运维/代码示例/deploy_demo.py">deploy_demo.py</a></td><td>2</td><td>停机、滚动（两种）、蓝绿、金丝雀（两种），每种都真的跑一遍（约 1 分钟）</td></tr>
+    <tr><td><a href="06-部署与运维/代码示例/canary_stats.py">canary_stats.py</a></td><td>2</td><td>样本量、偷看的代价、序贯检验</td></tr>
+    <tr><td><a href="06-部署与运维/代码示例/flags_demo.py">flags_demo.py</a></td><td>2</td><td>特性开关：按哈希分桶放量、同一个用户看到的要一致、两个实验互不干扰</td></tr>
+    <tr><td><a href="06-部署与运维/代码示例/compat_demo.py">compat_demo.py</a></td><td>2</td><td>新旧版本同时在线：数据库的扩展-收缩、接口的兼容</td></tr>
+    <tr><td><a href="06-部署与运维/代码示例/rollback_demo.py">rollback_demo.py</a></td><td>2</td><td>版本目录和原子切换、读的时候切换会怎样、回滚要多快、留几个版本</td></tr>
+    <tr><td><a href="06-部署与运维/代码示例/obs.py">obs.py</a>、<a href="06-部署与运维/代码示例/service_demo.py">service_demo.py</a></td><td>3</td><td>三种观测信号；用它们排查慢请求、观测的代价、标签的基数</td></tr>
+    <tr><td><a href="06-部署与运维/代码示例/latency_demo.py">latency_demo.py</a></td><td>3</td><td>长尾、分位数不能平均、扇出、直方图的误差、对冲请求（约 2 分钟）</td></tr>
+    <tr><td><a href="06-部署与运维/代码示例/slo_demo.py">slo_demo.py</a></td><td>3</td><td>几个 9、错误预算、燃烧率、五条告警规则的比较</td></tr>
+    <tr><td><a href="06-部署与运维/代码示例/queue_lab.py">queue_lab.py</a>、<a href="06-部署与运维/代码示例/load_demo.py">load_demo.py</a></td><td>3</td><td>线程池服务；负载与延迟、耗时的波动、超过容量、协调遗漏（约 3 分钟）</td></tr>
+    <tr><td><a href="06-部署与运维/代码示例/overload_demo.py">overload_demo.py</a></td><td>3</td><td>五种过载保护、重试风暴（约 3 分钟）</td></tr>
+  </tbody>
+</table>
+
+<h3 id="code-07"><a href="07-项目实践/index.html">07 · 项目实践</a> <span class="muted" style="font-weight:400">5 项</span></h3>
+<table class="code-table">
+  <thead><tr><th>文件</th><th>用在</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="07-项目实践/代码示例/lab/">lab/v0 … lab/v6</a></td><td>试验台</td><td>七个版本，每个都是完整可运行的目录；v3 以后用 <code>python -m unittest</code> 跑测试</td></tr>
+    <tr><td><a href="07-项目实践/代码示例/lab_demo.py">lab_demo.py</a></td><td>试验台</td><td>把七个版本依次跑一遍，并故意引入几个 bug 和坏改动，看谁能抓住它们（大约两三分钟；量延迟的部分请在机器空闲时运行）</td></tr>
+    <tr><td><a href="07-项目实践/代码示例/baselines_demo.py">baselines_demo.py</a></td><td>第 1 章</td><td>六种基线、两种划分；前 k 个候选；置信度与覆盖率；混淆矩阵；学习曲线</td></tr>
+    <tr><td><a href="07-项目实践/代码示例/debt_demo.py">debt_demo.py</a></td><td>第 2 章</td><td>牵一发而动全身；各部分的代码行数；反馈回路；来了新的课；自动生成模型说明</td></tr>
+    <tr><td><a href="07-项目实践/代码示例/snapshot_new.py">snapshot_new.py</a></td><td>试验台 v6、第 2 章</td><td>用 03-数据工程 的抽取和清洗步骤，从工程实践前六门课的网页里取出 1103 个段落，当作“上线以后新来的课”，存到 <a href="07-项目实践/代码示例/data/">data/new-paragraphs.jsonl</a></td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2 id="books">推荐读物</h2>
+<p>每门课各选两三份最值得读的，都是免费的。章节末尾的“延伸阅读”里还有更多，按小节列出。</p>
+<table class="books">
+  <thead><tr><th>课程</th><th>读物</th></tr></thead>
+  <tbody>
+    <tr><td><a href="01-命令行与Linux/index.html">01 命令行与 Linux</a></td><td><a href="https://missing.csail.mit.edu/" target="_blank" rel="noopener">The Missing Semester of Your CS Education</a>（MIT，前几讲就是 shell、脚本和命令行环境）；<a href="https://linuxcommand.org/tlcl.php" target="_blank" rel="noopener">The Linux Command Line</a>（William Shotts，从零讲起的一整本书）；<a href="https://google.github.io/styleguide/shellguide.html" target="_blank" rel="noopener">Google Shell Style Guide</a></td></tr>
+    <tr><td><a href="02-Git与协作/index.html">02 Git 与协作</a></td><td><a href="https://git-scm.com/book/zh/v2" target="_blank" rel="noopener">Pro Git</a>（有中文版，第 10 章讲内部原理）；<a href="https://wyag.thb.lt/" target="_blank" rel="noopener">Write yourself a Git</a>；<a href="https://google.github.io/eng-practices/review/" target="_blank" rel="noopener">Google Engineering Practices：Code Review</a></td></tr>
+    <tr><td><a href="03-数据工程/index.html">03 数据工程</a></td><td><a href="https://dataintensive.net/" target="_blank" rel="noopener">Designing Data-Intensive Applications</a>（Martin Kleppmann，存储格式、编码和数据系统的整体图景）；<a href="http://www.mmds.org/" target="_blank" rel="noopener">Mining of Massive Datasets</a>（第 3 章是去重用的 MinHash 和 LSH）；<a href="https://arxiv.org/abs/1803.09010" target="_blank" rel="noopener">Datasheets for Datasets</a></td></tr>
+    <tr><td><a href="04-实验管理与评测/index.html">04 实验管理与评测</a></td><td><a href="https://github.com/google-research/tuning_playbook" target="_blank" rel="noopener">Deep Learning Tuning Playbook</a>（Google Research，怎样有条理地调参、比较实验）；<a href="https://arxiv.org/abs/2103.03098" target="_blank" rel="noopener">Accounting for Variance in Machine Learning Benchmarks</a>；<a href="https://arxiv.org/abs/1706.04599" target="_blank" rel="noopener">On Calibration of Modern Neural Networks</a></td></tr>
+    <tr><td><a href="05-训练规模化/index.html">05 训练规模化</a></td><td><a href="https://arxiv.org/abs/2407.21783" target="_blank" rel="noopener">The Llama 3 Herd of Models</a>（第 3.3.4 节，54 天训练里的每一次中断）；<a href="https://arxiv.org/abs/2203.15556" target="_blank" rel="noopener">Training Compute-Optimal Large Language Models</a>（Chinchilla）；<a href="https://huggingface.co/spaces/nanotron/ultrascale-playbook" target="_blank" rel="noopener">The Ultra-Scale Playbook</a></td></tr>
+    <tr><td><a href="06-部署与运维/index.html">06 部署与运维</a></td><td><a href="https://sre.google/sre-book/table-of-contents/" target="_blank" rel="noopener">Site Reliability Engineering</a> 和 <a href="https://sre.google/workbook/table-of-contents/" target="_blank" rel="noopener">The Site Reliability Workbook</a>（Google，SLO、告警、发布和复盘）；<a href="https://research.google/pubs/the-tail-at-scale/" target="_blank" rel="noopener">The Tail at Scale</a></td></tr>
+    <tr><td><a href="07-项目实践/index.html">07 项目实践</a></td><td><a href="https://developers.google.com/machine-learning/guides/rules-of-ml" target="_blank" rel="noopener">Rules of Machine Learning</a>（Martin Zinkevich）；<a href="https://papers.nips.cc/paper/5656-hidden-technical-debt-in-machine-learning-systems" target="_blank" rel="noopener">Hidden Technical Debt in Machine Learning Systems</a>；<a href="https://research.google/pubs/pub46555/" target="_blank" rel="noopener">The ML Test Score</a>（Breck 等，一份 28 项的上线前检查清单，可以拿试验台的 v6 逐项对照）</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2 id="courses">公开课</h2>
+<ul class="resources">
+  <li><a href="https://missing.csail.mit.edu/" target="_blank" rel="noopener">MIT：The Missing Semester of Your CS Education</a> <span class="muted">— shell、编辑器、版本控制、调试和元编程，对应命令行与 Linux、Git 与协作</span></li>
+  <li><a href="https://stanford-cs329s.github.io/" target="_blank" rel="noopener">Stanford CS 329S：Machine Learning Systems Design</a> <span class="muted">— Chip Huyen，2021 · 从问题定义、数据、评测到部署和监控，对应实验管理与评测、部署与运维、项目实践</span></li>
+  <li><a href="https://learngitbranching.js.org/?locale=zh_CN" target="_blank" rel="noopener">Learn Git Branching</a> <span class="muted">— 在浏览器里一关一关练分支、合并和变基，对应 Git 与协作第 2 章</span></li>
+</ul>
+</section>
+
+</main>
+<script src="assets/courses.js"></script>
+<script src="assets/cs.js"></script>
+<script src="assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ci = id => CS_COURSES[+id - 1].dir + "/index.html";
+  V.diagram("#viz-files", { w: 900, h: 330,
+    nodes: [
+      { id: "pa", x: 100, y: 205, w: 170, h: 56, label: "课件页面", sub: "计算机科学基础 · PyTorch", cls: "ghost" },
+      { id: "pb", x: 100, y: 45, w: 170, h: 56, label: "本课程 01–06 的页面", sub: "上线以后的新内容", cls: "ghost" },
+      { id: "para", x: 410, y: 125, w: 230, h: 56, label: "paragraphs-clean.jsonl", sub: "数据工程 · 2593 段，12 门课", cls: "info" },
+      { id: "fm", x: 410, y: 205, w: 230, h: 56, label: "FashionMNIST", sub: "PyTorch 入门到进阶下载好的", cls: "info" },
+      { id: "cor", x: 410, y: 285, w: 230, h: 56, label: "corpus.txt.gz", sub: "训练规模化 · 课件 + 标准库源码", cls: "info" },
+      { id: "new", x: 410, y: 45, w: 230, h: 56, label: "new-paragraphs.jsonl", sub: "项目实践 · 1103 段", cls: "info" },
+      { id: "c03", x: 790, y: 125, w: 170, h: 50, label: "03 数据工程", sub: "第 1–3 章", href: ci("03") },
+      { id: "c04", x: 790, y: 205, w: 170, h: 50, label: "04 实验管理与评测", sub: "第 1–3 章", href: ci("04") },
+      { id: "c05", x: 790, y: 285, w: 170, h: 50, label: "05 训练规模化", sub: "第 1–3 章", href: ci("05") },
+      { id: "c07", x: 790, y: 45, w: 170, h: 50, label: "07 项目实践", sub: "试验台 · 两章的演示", href: ci("07") }
+    ],
+    edges: [
+      { a: "pa", b: "para", label: "抽取、清洗" }, { a: "pa", b: "cor" }, { a: "pb", b: "new", label: "同样的步骤" },
+      { a: "para", b: "c03" }, { a: "para", b: "c04" }, { a: "para", b: "c07" },
+      { a: "fm", b: "c03" }, { a: "fm", b: "c04" }, { a: "fm", b: "c05" },
+      { a: "cor", b: "c05" }, { a: "new", b: "c07" }
+    ]
+  });
+});
+</script>
+</body>
+</html>

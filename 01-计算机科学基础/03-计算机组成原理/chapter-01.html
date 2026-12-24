@@ -1,0 +1,533 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 章 数据的表示 · 计算机组成原理 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="03" data-chapter="1">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">计算机组成原理 · 第 1 章</p>
+  <h1>数据的表示</h1>
+  <p class="lead">在硬件的世界里只有一种东西：比特，0 或 1。整数、负数、小数、文字、图片、指令，全都要编码成一串比特。同一串比特，按不同的规则解读，就是完全不同的东西。这一章学习这些编码规则，以及它们带来的那些“奇怪”现象：溢出、精度丢失、乱码。</p>
+  <p class="question"><b>核心问题</b>计算机里只有 0 和 1，它怎样表示数字、文字和指令？</p>
+  <div class="chips"><span class="chip">约 100 分钟</span><span class="chip">8 节</span><span class="chip">交互：进制转换 · 补码数轮 · 位运算 · 浮点比特 · UTF-8 · 字节序</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>一台计算机的全景</h2>
+<div class="key">几乎所有现代计算机都遵循<b>冯·诺依曼结构</b>：<b>处理器</b>（CPU）负责计算和控制，<b>内存</b>同时存放程序的指令和数据，<b>输入输出设备</b>与外界交换信息，三者通过<b>总线</b>相连。CPU 不断地从内存取出一条指令、执行它、再取下一条。</div>
+<div class="viz" id="viz-arch">
+  <p class="viz-title">冯·诺依曼结构</p>
+  <p class="viz-hint">点击各个部件，查看它的作用以及在本课程哪一章展开。</p>
+</div>
+<p>这个结构最关键的思想是<b>存储程序</b>：指令和数据一样，都是存在内存里的比特。程序可以像数据一样被加载、复制、修改——这让“通用计算机”成为可能，不需要为每个任务重新接线。本课程按照这张图展开：第 1–2 章是部件的原材料（比特和电路），第 3–4 章是 CPU，第 5 章是内存，第 6 章是多核、加速器和 I/O。</p>
+</section>
+
+<section class="sec">
+<h2>位、字节与进制</h2>
+<div class="key"><b>位</b>（bit）是一个二进制数字，<b>字节</b>（byte）是 8 位，是内存寻址的最小单位。n 位能表示 2ⁿ 种不同的状态。二进制太长不便阅读，所以常用<b>十六进制</b>：每 4 位恰好对应一个十六进制数字（0–9, A–F）。</div>
+<div class="viz" id="viz-bits">
+  <p class="viz-title">二进制、十进制、十六进制</p>
+  <p class="viz-hint">点击任意一位翻转它，或直接输入十进制数。每 4 位一组对应一个十六进制数字。</p>
+</div>
+<p>二进制转十进制：每一位乘以它的<b>位权</b>（2 的幂）再相加。十进制转二进制：反复除以 2 取余数，倒序排列。十六进制与二进制之间直接按 4 位一组转换，这就是程序员偏爱十六进制的原因：<code>0xFF</code> 一眼就能看出是 8 个 1。</p>
+<pre data-lang="py">
+bin(181), hex(181), oct(181)     # ('0b10110101', '0xb5', '0o265')
+int("10110101", 2), 0xB5          # (181, 181)
+f"{181:08b}"                      # '10110101'，补足 8 位
+</pre>
+<table>
+  <thead><tr><th>单位</th><th>大小</th><th>常见场景</th></tr></thead>
+  <tbody>
+    <tr><td>字节 B</td><td>8 位</td><td>一个 ASCII 字符</td></tr>
+    <tr><td>KiB / MiB / GiB</td><td>2¹⁰ / 2²⁰ / 2³⁰ 字节</td><td>内存容量、页大小（4 KiB）</td></tr>
+    <tr><td>KB / MB / GB</td><td>10³ / 10⁶ / 10⁹ 字节</td><td>硬盘厂商标称容量、网络速率（Mbps 的 b 是位）</td></tr>
+  </tbody>
+</table>
+<div class="note">“1 TB 硬盘在电脑里只显示 931 GB”：厂商按 10¹² 字节计算，操作系统按 2⁴⁰ 计算（显示为“GB”实为 GiB），10¹² / 2³⁰ ≈ 931。</div>
+</section>
+
+<section class="sec">
+<h2>无符号整数与溢出</h2>
+<div class="key">n 位<b>无符号整数</b>表示 0 到 2ⁿ − 1。硬件中的整数位数是<b>固定</b>的，运算结果超出范围时，多出的最高位被丢弃，结果等于真实值<b>对 2ⁿ 取模</b>——这叫<b>溢出</b>，CPU 不会报错，只是悄悄地给出“错误”的结果。</div>
+<div class="viz" id="viz-add">
+  <p class="viz-title">8 位无符号加法</p>
+  <p class="viz-hint">和小学竖式加法一样逐位相加、向高位进位。第 9 位的进位放不下，被丢弃。</p>
+</div>
+<table>
+  <thead><tr><th>C/C++ 类型</th><th>位数</th><th>无符号范围</th><th>有符号范围</th></tr></thead>
+  <tbody>
+    <tr><td><code>uint8_t</code> / <code>int8_t</code></td><td>8</td><td>0 ~ 255</td><td>−128 ~ 127</td></tr>
+    <tr><td><code>uint16_t</code> / <code>int16_t</code></td><td>16</td><td>0 ~ 65535</td><td>−32768 ~ 32767</td></tr>
+    <tr><td><code>uint32_t</code> / <code>int32_t</code></td><td>32</td><td>0 ~ 约 43 亿</td><td>约 ±21 亿</td></tr>
+    <tr><td><code>uint64_t</code> / <code>int64_t</code></td><td>64</td><td>0 ~ 约 1.8×10¹⁹</td><td>约 ±9.2×10¹⁸</td></tr>
+  </tbody>
+</table>
+<p>Python 的 int 会自动扩展位数，永远不会溢出；但 C/C++、Java、NumPy 数组、数据库字段都是固定宽度的。真实世界的溢出事故并不少见：1996 年阿丽亚娜 5 号火箭因 64 位浮点转 16 位整数溢出而爆炸；“2038 年问题”是 32 位有符号秒数将在 2038 年 1 月 19 日溢出。</p>
+</section>
+
+<section class="sec">
+<h2>补码：负数的表示</h2>
+<div class="key">现代计算机用<b>补码</b>表示有符号整数：n 位补码中，最高位的权重是 <b>−2ⁿ⁻¹</b>，其余位权重为正。于是 4 位补码 1011 = −8 + 2 + 1 = −5。补码最大的好处是：<b>加减法和无符号数用同一套电路</b>，硬件完全不需要区分正负。</div>
+<div class="viz" id="viz-wheel">
+  <p class="viz-title">4 位数轮：同样的比特，两种解读</p>
+  <p class="viz-hint">16 种比特模式排成一圈，加法就是顺时针转。切换解读方式，观察溢出发生在圈上的哪个位置。</p>
+</div>
+<p>求一个数的相反数：<b>按位取反，再加 1</b>。例如 5 = 0101 → 取反 1010 → 加 1 → 1011 = −5。验证：0101 + 1011 = 1 0000，丢掉第 5 位正好是 0。</p>
+<ul>
+  <li>n 位补码范围是 −2ⁿ⁻¹ 到 2ⁿ⁻¹ − 1，负数比正数多一个（4 位：−8 ~ 7）。</li>
+  <li>最高位是 1 就是负数，所以它也叫<b>符号位</b>，但它不是简单的“负号”，而是带权重 −2ⁿ⁻¹ 的一位。</li>
+  <li><b>有符号溢出</b>：两个正数相加得到负数，或两个负数相加得到正数。在数轮上就是越过 7 和 −8 之间的那条线。</li>
+</ul>
+<div class="warn" data-label="易错 · 有符号与无符号混用">C/C++ 中比较 <code>int</code> 和 <code>unsigned</code> 时，int 会被转换成 unsigned：<code>-1 &lt; 1u</code> 的结果是 <b>false</b>，因为 −1 的比特模式 0xFFFFFFFF 被当作 4294967295。<code>for (unsigned i = n - 1; i &gt;= 0; i--)</code> 是死循环。另外，C/C++ 中有符号整数溢出是<b>未定义行为</b>，编译器可以假设它不会发生并据此优化。</div>
+</section>
+
+<section class="sec">
+<h2>位运算与移位</h2>
+<div class="key">位运算直接对每一位做逻辑运算：<b>与</b> &amp;（都为 1 才为 1）、<b>或</b> |（有一个 1 就为 1）、<b>异或</b> ^（不同才为 1）、<b>取反</b> ~。<b>左移</b> k 位相当于乘以 2ᵏ，<b>右移</b> k 位相当于除以 2ᵏ（向下取整）。它们都只需一个时钟周期。</div>
+<div class="viz" id="viz-bitops">
+  <p class="viz-title">位运算演练</p>
+  <p class="viz-hint">选择运算，修改操作数。b 默认是掩码 00001111。</p>
+</div>
+<table>
+  <thead><tr><th>技巧</th><th>代码</th><th>原理</th></tr></thead>
+  <tbody>
+    <tr><td>取出低 4 位</td><td><code>x &amp; 0xF</code></td><td>掩码为 1 的位保留，为 0 的位清零</td></tr>
+    <tr><td>把第 k 位置 1</td><td><code>x | (1 &lt;&lt; k)</code></td><td>和 1 或，必为 1</td></tr>
+    <tr><td>把第 k 位清 0</td><td><code>x &amp; ~(1 &lt;&lt; k)</code></td><td>和 0 与，必为 0</td></tr>
+    <tr><td>翻转第 k 位</td><td><code>x ^ (1 &lt;&lt; k)</code></td><td>和 1 异或，取反</td></tr>
+    <tr><td>判断是否为 2 的幂</td><td><code>x &gt; 0 and x &amp; (x - 1) == 0</code></td><td>x − 1 把最低的 1 变 0、其下全变 1</td></tr>
+    <tr><td>用一个整数表示集合</td><td><code>mask |= 1 &lt;&lt; i</code></td><td>第 i 位为 1 表示元素 i 在集合中（Linux 文件权限 rwx 就是这样）</td></tr>
+  </tbody>
+</table>
+<p>右移对有符号数有两种：<b>逻辑右移</b>在高位补 0（用于无符号数）；<b>算术右移</b>在高位补符号位（用于有符号数，保证 −8 &gt;&gt; 1 = −4）。</p>
+</section>
+
+<section class="sec">
+<h2>浮点数：IEEE 754</h2>
+<div class="key">浮点数用科学计数法的二进制版本表示实数：<b>(−1)<sup>符号</sup> × 1.尾数 × 2<sup>指数 − 偏置</sup></b>。32 位单精度（float）= 1 位符号 + 8 位指数 + 23 位尾数；64 位双精度（double，Python 的 float）= 1 + 11 + 52 位。它能表示极大和极小的数，但<b>精度有限</b>，绝大多数十进制小数无法精确表示。</div>
+<div class="viz" id="viz-float">
+  <p class="viz-title">32 位浮点数的比特</p>
+  <p class="viz-hint">输入一个数，或点击比特翻转。试试 0.1、1、−2.5、1e38、1e−45。</p>
+</div>
+<p>0.1 在二进制中是无限循环小数 0.000110011001100…，就像 1/3 在十进制中是 0.333…。存储时只能截断，于是 <code>0.1 + 0.2 == 0.3</code> 在几乎所有语言中都是 False：</p>
+<pre data-lang="py">
+&gt;&gt;&gt; 0.1 + 0.2
+0.30000000000000004
+&gt;&gt;&gt; abs((0.1 + 0.2) - 0.3) &lt; 1e-9      # 比较浮点数要用容差
+True
+&gt;&gt;&gt; import math; math.isclose(0.1 + 0.2, 0.3)
+True
+</pre>
+<table>
+  <thead><tr><th>特殊值</th><th>指数位</th><th>尾数位</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>±0</td><td>全 0</td><td>全 0</td><td>有 +0 和 −0 两个零</td></tr>
+    <tr><td>非规格化数</td><td>全 0</td><td>非 0</td><td>没有隐含的 1，用来表示非常接近 0 的数</td></tr>
+    <tr><td>±∞</td><td>全 1</td><td>全 0</td><td>如 1.0 / 0.0（在 IEEE 中不报错）</td></tr>
+    <tr><td>NaN</td><td>全 1</td><td>非 0</td><td>“不是数”，如 0/0、√−1。NaN ≠ NaN</td></tr>
+  </tbody>
+</table>
+<div class="warn">不要用浮点数表示金额。0.1 元算 10 次加起来不等于 1 元。金额用整数（以“分”为单位）或十进制定点类型（Python 的 <code>decimal.Decimal</code>、数据库的 <code>DECIMAL</code>）。另外，float32 只有约 7 位有效数字，深度学习中常用的 fp16 / bf16 更少——这是精度和速度、内存之间的权衡（「并行与加速器」一章还会谈到）。</div>
+</section>
+
+<section class="sec">
+<h2>字符编码：ASCII 与 UTF-8</h2>
+<div class="key">文字也是数字：字符集给每个字符分配一个编号（<b>码点</b>），编码规则决定码点怎样变成字节。<b>ASCII</b> 用 7 位编码 128 个英文字符；<b>Unicode</b> 为世界上所有文字分配码点（超过 14 万个）；<b>UTF-8</b> 是 Unicode 最常用的编码，用 1–4 个字节表示一个字符，并且完全兼容 ASCII。</div>
+<div class="viz" id="viz-utf8">
+  <p class="viz-title">UTF-8 编码</p>
+  <p class="viz-hint">输入任意文字。橙色是 UTF-8 的长度前缀位，其余是码点本身的比特。</p>
+</div>
+<table>
+  <thead><tr><th>码点范围</th><th>字节数</th><th>字节格式</th><th>例子</th></tr></thead>
+  <tbody>
+    <tr><td>U+0000 ~ U+007F</td><td>1</td><td><code>0xxxxxxx</code></td><td>英文字母、数字</td></tr>
+    <tr><td>U+0080 ~ U+07FF</td><td>2</td><td><code>110xxxxx 10xxxxxx</code></td><td>带重音的拉丁字母、希腊字母</td></tr>
+    <tr><td>U+0800 ~ U+FFFF</td><td>3</td><td><code>1110xxxx 10xxxxxx 10xxxxxx</code></td><td>绝大多数汉字</td></tr>
+    <tr><td>U+10000 ~ U+10FFFF</td><td>4</td><td><code>11110xxx 10xxxxxx ×3</code></td><td>emoji、生僻字</td></tr>
+  </tbody>
+</table>
+<p>这个设计很巧妙：看第一个字节的开头就知道这个字符占几个字节；后续字节都以 10 开头，从任何位置都能找到字符边界。</p>
+<div class="warn" data-label="易错 · 乱码">乱码几乎都是“用 A 编码写入、用 B 编码读取”。比如中文 Windows 的旧程序默认用 GBK，把 UTF-8 文件当 GBK 读就会出现“锟斤拷”式的乱码。Python 中打开文本文件时总是显式写 <code>encoding="utf-8"</code>。另外，Python 的 <code>len("中文")</code> 是 2（字符数），而 <code>len("中文".encode())</code> 是 6（字节数）。</div>
+</section>
+
+<section class="sec">
+<h2>字节序</h2>
+<div class="key">一个多字节的数（如 4 字节的 int）在内存中占连续的几个地址，字节的排列顺序叫<b>字节序</b>。<b>大端序</b>把最高位字节放在最低地址（和书写顺序一致）；<b>小端序</b>把最低位字节放在最低地址。x86 和绝大多数 ARM 系统是小端序；网络协议规定使用大端序（“网络字节序”）。</div>
+<div class="viz" id="viz-endian">
+  <p class="viz-title">0x12345678 在内存中的存放</p>
+  <p class="viz-hint">切换大端 / 小端，观察每个地址上存的是哪个字节。</p>
+</div>
+<pre data-lang="py">
+import struct
+struct.pack("&gt;I", 0x12345678)      # b'\x12\x34\x56\x78'  大端（网络序）
+struct.pack("&lt;I", 0x12345678)      # b'\x78\x56\x34\x12'  小端
+(0x12345678).to_bytes(4, "little")  # 同上
+</pre>
+<p>只在一台机器内部计算时，字节序是透明的，你不会察觉。它在<b>跨机器交换二进制数据</b>时才变得重要：写网络程序、解析二进制文件格式（图片、音频、可执行文件），都必须明确约定字节序，否则读出来的数完全不对。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>冯·诺依曼结构</b>CPU、内存、I/O、总线；指令和数据都存在内存里。</div>
+  <div><b>进制</b>n 位 2ⁿ 种状态；十六进制一位对应二进制四位。</div>
+  <div><b>无符号溢出</b>固定位宽，结果对 2ⁿ 取模，不报错。</div>
+  <div><b>补码</b>最高位权重 −2ⁿ⁻¹；取反加一求相反数；加减法电路与无符号共用。</div>
+  <div><b>位运算</b>&amp; | ^ ~ 与移位；掩码取位、置位、清位、翻转。</div>
+  <div><b>浮点数</b>符号、指数、尾数；精度有限，比较用容差，金额不用浮点。</div>
+  <div><b>字符编码</b>码点 + 编码规则；UTF-8 变长 1–4 字节、兼容 ASCII。</div>
+  <div><b>字节序</b>大端高位在前；x86 小端，网络大端。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>把十进制 200 分别写成 8 位二进制和十六进制；把 0x3F 写成十进制。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>200 = 128 + 64 + 8 = 11001000₂ = 0xC8。0x3F = 3 × 16 + 15 = 63 = 00111111₂。</div></details></li>
+  <li><p>写出 8 位补码中 −1、−128、127 的比特模式。−128 的相反数是多少？为什么？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>−1 = 11111111，−128 = 10000000，127 = 01111111。对 −128 取反加一：01111111 + 1 = 10000000，又得到 −128。因为 +128 超出了 8 位补码的范围（最大 127），这是补码不对称的结果。C 中 <code>abs(INT_MIN)</code> 是未定义行为，就是这个原因。</div></details></li>
+  <li><p>不用加号，只用位运算实现两个非负整数相加。（提示：异或得到不进位的和，与运算再左移得到进位。）<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="py">
+def add(a, b):
+    while b:
+        carry = (a &amp; b) &lt;&lt; 1   # 两位都是 1 的地方产生进位
+        a = a ^ b               # 不考虑进位的和
+        b = carry
+    return a
+</pre>这正是下一章加法器电路做的事：异或门算本位、与门算进位。</div></details></li>
+  <li><p>float32 的尾数有 23 位。超过多大的整数后，float32 就无法精确表示所有整数？在 Python 中验证 <code>float(2**53) + 1 == float(2**53)</code>，解释原因。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>算上隐含的 1，float32 有 24 位有效二进制数字，所以 2²⁴ = 16777216 之后相邻可表示的数间隔为 2，16777217 无法表示。double 有 53 位有效数字，2⁵³ + 1 会被舍入回 2⁵³，所以等式为 True。JavaScript 的 Number 是 double，所以它的“安全整数”上限是 2⁵³ − 1。</div></details></li>
+  <li><p>“汉”的码点是 U+6C49。手工写出它的 UTF-8 编码（十六进制）。<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>0x6C49 在 U+0800 ~ U+FFFF 范围内，用 3 字节 1110xxxx 10xxxxxx 10xxxxxx。0x6C49 = 0110 1100 0100 1001，按 4 + 6 + 6 位切分：0110 | 110001 | 001001。填入：11100110 10110001 10001001 = <b>E6 B1 89</b>。验证：<code>"汉".encode()</code> → b'\xe6\xb1\x89'。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/number_bases.py">number_bases.py</a> <span class="muted">— 进制转换</span></li>
+  <li><a href="代码示例/twos_complement.py">twos_complement.py</a>、<a href="代码示例/integer_ranges.cpp">integer_ranges.cpp</a> <span class="muted">— 补码与整数范围</span></li>
+  <li><a href="代码示例/floating_point.py">floating_point.py</a> <span class="muted">— 浮点数的精度</span></li>
+  <li><a href="代码示例/byte_order.py">byte_order.py</a> <span class="muted">— 字节序</span></li>
+  <li><b>延伸</b> <span class="muted">— 《深入理解计算机系统》（CSAPP）第 2 章；《编码：隐匿在计算机软硬件背后的语言》（Petzold）前半部分；David Goldberg《What Every Computer Scientist Should Know About Floating-Point Arithmetic》。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 210,
+    groups: [{ x: 8, y: 10, w: 150, h: 190, label: "全景" }, { x: 170, y: 10, w: 420, h: 190, label: "数字" }, { x: 602, y: 10, w: 250, h: 190, label: "文字与存放" }],
+    nodes: [
+      { s: 1, x: 83, y: 105, t: "冯·诺依曼", w: 120 },
+      { s: 2, x: 250, y: 60, t: "位与进制", w: 130 },
+      { s: 3, x: 250, y: 150, t: "无符号与溢出", w: 130 },
+      { s: 4, x: 400, y: 150, t: "补码", w: 110 },
+      { s: 5, x: 400, y: 60, t: "位运算", w: 110 },
+      { s: 6, x: 530, y: 105, t: "浮点数", w: 100 },
+      { s: 7, x: 727, y: 60, t: "UTF-8", w: 120 },
+      { s: 8, x: 727, y: 150, t: "字节序", w: 120 }
+    ],
+    edges: [{ a: 2, b: 3 }, { a: 3, b: 4 }, { a: 2, b: 5 }, { a: 4, b: 6, line: true, dash: true }]
+  });
+
+  /* 通用：画一排可点击的比特 */
+  function bitRow(svg, x, y, bits, o = {}) {
+    const w = o.w || 34, h = o.h || 38, gap = o.gap || 3;
+    bits.forEach((b, i) => {
+      const gx = x + i * (w + gap) + (o.group ? Math.floor(i / o.group) * (o.groupGap || 8) : 0);
+      const r = V.rect(svg, gx, y, w, h, o.cls ? o.cls(i, b) : (b ? "accent" : ""), 5);
+      V.text(svg, gx + w / 2, y + h / 2, b, "b mono " + (b ? "" : "mute"));
+      if (o.click) { r.style.cursor = "pointer"; r.addEventListener("click", () => o.click(i)); }
+      if (o.below) V.text(svg, gx + w / 2, y + h + 12, o.below(i), "xs mono mute");
+    });
+  }
+  const toBits = (v, n) => V.range(n).map(i => (v >> (n - 1 - i)) & 1);
+
+  /* 1.1 全景 */
+  (function () {
+    const host = V.$("#viz-arch");
+    const txt = V.stepText(host);
+    const info = {
+      cu: "<b>控制单元</b>：按照程序计数器（PC）从内存取出指令、译码，产生控制信号指挥其他部件。→ 第 3 章",
+      alu: "<b>运算器（ALU）</b>：做加减、比较、逻辑运算。由门电路搭成。→ 第 2 章",
+      reg: "<b>寄存器</b>：CPU 内部极少量（几十个）、极快（一个周期内）的存储单元，存放正在计算的数据。→ 第 2–3 章",
+      cache: "<b>缓存</b>：CPU 和内存之间的小而快的存储，弥补内存的慢。→ 第 5 章",
+      mem: "<b>内存</b>：存放程序的<b>指令和数据</b>。每个字节有一个地址。容量 GB 级，但访问要约 100 个时钟周期。→ 第 5 章",
+      io: "<b>I/O 设备</b>：键盘、显示器、磁盘、网卡。通过总线、中断和 DMA 与 CPU、内存交换数据。→ 第 6 章",
+      bus: "<b>总线</b>：连接各部件的公共通道，传输地址、数据和控制信号。"
+    };
+    const D = V.diagram(host, { w: 760, h: 300,
+      groups: [{ x: 20, y: 16, w: 330, h: 230, label: "CPU" }],
+      nodes: [
+        { id: "cu", x: 110, y: 85, w: 140, h: 56, label: "控制单元", sub: "PC · 译码", onclick: () => pick("cu") },
+        { id: "alu", x: 260, y: 85, w: 130, h: 56, label: "运算器 ALU", onclick: () => pick("alu") },
+        { id: "reg", x: 185, y: 165, w: 280, h: 44, label: "寄存器组", onclick: () => pick("reg") },
+        { id: "cache", x: 185, y: 222, w: 280, h: 30, label: "缓存", labelCls: "sm b", onclick: () => pick("cache") },
+        { id: "bus", x: 400, y: 275, w: 720, h: 26, label: "总线（地址 · 数据 · 控制）", cls: "fill", labelCls: "sm b", onclick: () => pick("bus") },
+        { id: "mem", x: 520, y: 130, w: 150, h: 150, label: "内存", sub: "指令 + 数据", cls: "info", onclick: () => pick("mem") },
+        { id: "io", x: 680, y: 130, w: 120, h: 150, label: "I/O 设备", sub: "磁盘 · 网卡 · 屏幕", onclick: () => pick("io") }
+      ],
+      edges: [{ a: "cu", b: "alu", both: true }, { a: "alu", b: "reg", both: true }, { a: "cu", b: "reg", line: true, dash: true }, { a: "cache", b: "bus", both: true, ax: -100, ay: 15, bx: -300, by: -13 }, { a: "mem", b: "bus", both: true }, { a: "io", b: "bus", both: true }]
+    });
+    function pick(k) { Object.keys(info).forEach(id => D.set(id, id === k ? "hl" : null)); txt.innerHTML = info[k]; }
+    pick("mem");
+  })();
+
+  /* 1.2 进制 */
+  (function () {
+    const host = V.$("#viz-bits");
+    let v = 181;
+    const row = V.controls(host);
+    const inp = V.input(row, "十进制：", String(v), s => { const x = parseInt(s); if (!isNaN(x)) { v = V.clamp(x, 0, 255); draw(false); } }, { style: "width:5em;font-family:var(--mono)" });
+    const svg = V.svg(host, 680, 190);
+    function draw(sync = true) {
+      if (sync) inp.value = v;
+      V.clear(svg);
+      const bits = toBits(v, 8);
+      bitRow(svg, 70, 40, bits, { w: 52, h: 46, gap: 6, group: 4, groupGap: 20, click: i => { v ^= 1 << (7 - i); draw(); }, below: i => 2 ** (7 - i) });
+      V.text(svg, 60, 63, "二进制", "xs b mute", "end");
+      V.text(svg, 60, 100, "位权", "xs mute", "end");
+      const hi = v >> 4, lo = v & 15;
+      [[hi, 70, "高 4 位"], [lo, 70 + 4 * 58 + 20, "低 4 位"]].forEach(([n, x, l]) => {
+        V.path(svg, `M${x},122 v8 H${x + 4 * 58 - 6} v-8`, "thin");
+        V.text(svg, x + 2 * 58 - 3, 146, n.toString(16).toUpperCase(), "lg b mono acc");
+        V.text(svg, x + 2 * 58 - 3, 168, l + " = " + n, "xs mute");
+      });
+      V.text(svg, 600, 50, "十进制", "xs mute");
+      V.text(svg, 600, 75, v, "lg b mono");
+      V.text(svg, 600, 120, "十六进制", "xs mute");
+      V.text(svg, 600, 145, "0x" + v.toString(16).toUpperCase().padStart(2, "0"), "lg b mono acc");
+      const sum = bits.map((b, i) => b ? 2 ** (7 - i) : null).filter(x => x).join(" + ") || "0";
+      V.text(svg, 70, 14, "= " + sum, "xs mono mute", "start");
+    }
+    draw();
+  })();
+
+  /* 1.3 8 位加法 */
+  (function () {
+    const host = V.$("#viz-add");
+    let a = 200, b = 100;
+    const row = V.controls(host);
+    V.slider(row, "a = ", 0, 255, a, 1, x => { a = x; draw(); });
+    V.slider(row, "b = ", 0, 255, b, 1, x => { b = x; draw(); });
+    const svg = V.svg(host, 640, 230);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function draw() {
+      V.clear(svg);
+      const A = toBits(a, 8), B = toBits(b, 8), S = toBits((a + b) & 255, 8);
+      const C = []; let c = 0; for (let i = 7; i >= 0; i--) { C[i] = c; c = (A[i] + B[i] + c) >> 1; }
+      const cout = c, x0 = 140, w = 44;
+      V.text(svg, x0 - w - 8, 30, "进位", "xs mute", "end");
+      C.forEach((cv, i) => cv && V.text(svg, x0 + i * w + w / 2, 30, "1", "sm b hl"));
+      if (cout) V.text(svg, x0 - w + w / 2, 30, "1", "sm b bad");
+      [[A, 70, "a = " + a], [B, 115, "b = " + b]].forEach(([bits, y, l]) => { V.text(svg, x0 - 20, y, l, "sm mono", "end"); bits.forEach((bt, i) => V.text(svg, x0 + i * w + w / 2, y, bt, "lg mono b")); });
+      V.text(svg, x0 - 4, 115, "+", "lg b", "end");
+      V.line(svg, x0 - w, 140, x0 + 8 * w, 140, "");
+      if (cout) { V.rect(svg, x0 - w + 4, 150, w - 8, 40, "bad", 6); V.text(svg, x0 - w / 2, 170, "1", "lg mono b"); V.text(svg, x0 - w / 2, 208, "丢弃", "xs bad b"); }
+      S.forEach((bt, i) => { V.rect(svg, x0 + i * w + 4, 150, w - 8, 40, "accent", 6); V.text(svg, x0 + i * w + w / 2, 170, bt, "lg mono b"); });
+      V.text(svg, x0 + 8 * w + 20, 170, "= " + ((a + b) & 255), "lg mono b", "start");
+      out.innerHTML = cout ? `真实和 ${a} + ${b} = ${a + b} 超过 255，第 9 位的进位被丢弃，结果是 ${a + b} − 256 = <b>${(a + b) & 255}</b>。<b>溢出</b>（CPU 会把进位记在“进位标志”CF 中，但普通 C 代码不会检查它）。` : `${a} + ${b} = <b>${a + b}</b>，没有超出 0 ~ 255，结果正确。`;
+    }
+    draw();
+  })();
+
+  /* 1.4 数轮 */
+  (function () {
+    const host = V.$("#viz-wheel");
+    const row = V.controls(host);
+    let mode = "s", pos = 5, last = null, msg = "";
+    V.seg(row, [["u", "无符号解读"], ["s", "补码解读"]], mode, v => { mode = v; draw(); });
+    const add = k => { const old = pos; pos = (pos + k + 16) % 16; last = [old, k];
+      const val = x => mode === "u" ? x : x >= 8 ? x - 16 : x;
+      const real = val(old) + k;
+      const uo = old + k > 15 || old + k < 0, so = (val(old) + k > 7) || (val(old) + k < -8);
+      msg = `${val(old)} ${k >= 0 ? "+" : "−"} ${Math.abs(k)}：真实结果 ${real}，4 位结果 <b>${val(pos)}</b>。` + ((mode === "u" ? uo : so) ? ` <b style="color:var(--bad)">${mode === "u" ? "无符号" : "有符号"}溢出！</b>` : " 没有溢出。") + `<br><span class="muted">无符号视角${uo ? "溢出" : "正常"}；补码视角${so ? "溢出" : "正常"}——同一次加法，两种判断。</span>`;
+      draw(); };
+    [1, 3, 6, -1, -4].forEach(k => V.button(row, (k > 0 ? "+" : "−") + Math.abs(k), () => add(k), k === 1 ? "primary" : ""));
+    const svg = V.svg(host, 640, 330);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function draw() {
+      V.clear(svg);
+      const cx = 200, cy = 165, R = 120;
+      const ang = i => -Math.PI / 2 + i * 2 * Math.PI / 16;
+      // 溢出分界线
+      const cut = mode === "u" ? 0 : 8;
+      const a0 = ang(cut) - Math.PI / 16;
+      V.line(svg, cx + 40 * Math.cos(a0), cy + 40 * Math.sin(a0), cx + (R + 46) * Math.cos(a0), cy + (R + 46) * Math.sin(a0), "bad dash");
+      V.text(svg, cx + (R + 62) * Math.cos(a0) + 22, cy + (R + 56) * Math.sin(a0), "溢出线", "xs bad b");
+      if (last) {
+        const [old, k] = last, steps = Math.abs(k), dir = Math.sign(k);
+        let d = "";
+        for (let s = 0; s <= steps * 8; s++) { const t = ang(old) + dir * s / 8 * 2 * Math.PI / 16; d += (s ? "L" : "M") + (cx + (R - 34) * Math.cos(t)).toFixed(1) + "," + (cy + (R - 34) * Math.sin(t)).toFixed(1); }
+        const p = V.path(svg, d, "hl"); p.setAttribute("marker-end", svg._mk("hl")); p.style.strokeWidth = 3;
+      }
+      for (let i = 0; i < 16; i++) {
+        const t = ang(i), x = cx + R * Math.cos(t), y = cy + R * Math.sin(t);
+        const val = mode === "u" ? i : i >= 8 ? i - 16 : i;
+        V.circle(svg, x, y, 19, i === pos ? "hl" : (mode === "s" && i >= 8) ? "info" : "");
+        V.text(svg, x, y, val, "b mono sm");
+        V.text(svg, cx + (R + 34) * Math.cos(t), cy + (R + 34) * Math.sin(t), i.toString(2).padStart(4, "0"), "xs mono mute");
+      }
+      V.text(svg, cx, cy - 10, i2b(pos), "lg b mono acc");
+      V.text(svg, cx, cy + 16, "= " + (mode === "u" ? pos : pos >= 8 ? pos - 16 : pos), "b mono");
+      // 权重说明
+      const wx = 430;
+      V.text(svg, wx, 60, mode === "u" ? "无符号位权" : "补码位权", "sm b", "start");
+      (mode === "u" ? ["8", "4", "2", "1"] : ["−8", "4", "2", "1"]).forEach((w, i) => { V.box(svg, wx + i * 46, 76, 40, 32, { label: w, cls: i === 0 && mode === "s" ? "info" : "fill", labelCls: "mono b sm" }); V.text(svg, wx + i * 46 + 20, 124, i2b(pos)[i], "b mono"); });
+      V.text(svg, wx, 160, mode === "u" ? "范围 0 ~ 15" : "范围 −8 ~ 7", "sm mono", "start");
+      V.text(svg, wx, 185, mode === "u" ? "1111 + 1 → 0000：越过溢出线" : "0111 + 1 → 1000：7 + 1 = −8", "xs mute", "start");
+      out.innerHTML = msg || "点击按钮做加减法。加法就是在圈上顺时针走，减法逆时针走。";
+    }
+    function i2b(i) { return i.toString(2).padStart(4, "0"); }
+    draw();
+  })();
+
+  /* 1.5 位运算 */
+  (function () {
+    const host = V.$("#viz-bitops");
+    let a = 0b10110110, b = 0b00001111, op = "and", k = 2;
+    const row = V.controls(host);
+    V.seg(row, [["and", "a & b"], ["or", "a | b"], ["xor", "a ^ b"], ["not", "~a"], ["shl", "a << k"], ["shr", "a >> k"]], op, v => { op = v; draw(); });
+    V.slider(row, "k = ", 1, 4, k, 1, x => { k = x; draw(); });
+    const svg = V.svg(host, 640, 220);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function draw() {
+      V.clear(svg);
+      const R = op === "and" ? a & b : op === "or" ? a | b : op === "xor" ? a ^ b : op === "not" ? (~a) & 255 : op === "shl" ? (a << k) & 255 : a >> k;
+      const x0 = 130;
+      V.text(svg, x0 - 14, 30, "a", "b mono", "end");
+      bitRow(svg, x0, 12, toBits(a, 8), { w: 44, click: i => { a ^= 1 << (7 - i); draw(); } });
+      V.text(svg, 520, 30, "= " + a, "mono mute", "start");
+      const showB = ["and", "or", "xor"].includes(op);
+      if (showB) { V.text(svg, x0 - 14, 80, "b", "b mono", "end"); bitRow(svg, x0, 62, toBits(b, 8), { w: 44, cls: (i, bt) => bt ? "violet" : "", click: i => { b ^= 1 << (7 - i); draw(); } }); V.text(svg, 520, 80, "= " + b, "mono mute", "start"); }
+      else V.text(svg, x0 + 4 * 47, 80, op === "not" ? "每一位取反" : op === "shl" ? `整体左移 ${k} 位，低位补 0，高位移出丢弃` : `整体右移 ${k} 位，高位补 0`, "sm mute");
+      V.line(svg, x0 - 30, 116, x0 + 8 * 47, 116, "");
+      const symbol = { and: "&", or: "|", xor: "^", not: "~", shl: "<<", shr: ">>" }[op];
+      V.text(svg, x0 - 14, 150, symbol, "b mono acc", "end");
+      bitRow(svg, x0, 132, toBits(R, 8), { w: 44, cls: (i, bt) => bt ? "ok" : "" });
+      V.text(svg, 520, 150, "= " + R, "mono b", "start");
+      out.innerHTML = { and: "与：两位都为 1 结果才为 1。b 作为掩码，<b>只保留了 a 的低 4 位</b>。", or: "或：有一位为 1 结果就为 1。b 作为掩码，<b>把 a 的低 4 位全部置 1</b>。", xor: "异或：两位不同为 1。b 作为掩码，<b>把 a 的低 4 位全部翻转</b>。x ^ x = 0，x ^ 0 = x。", not: "取反：0 变 1，1 变 0。在补码中 ~x = −x − 1。", shl: `左移 ${k} 位 = 乘以 2^${k} = ${2 ** k}（若高位有 1 被移出，就溢出了）：${a} × ${2 ** k} = ${a * 2 ** k}，8 位结果 ${R}。`, shr: `右移 ${k} 位 = 除以 2^${k} 向下取整：${a} // ${2 ** k} = ${R}。` }[op] + `<br><span class="muted">点击 a 或 b 的比特可以修改。</span>`;
+    }
+    draw();
+  })();
+
+  /* 1.6 float32 */
+  (function () {
+    const host = V.$("#viz-float");
+    const row = V.controls(host);
+    const buf = new DataView(new ArrayBuffer(4));
+    let bits = 0;
+    const set = x => { buf.setFloat32(0, x); bits = buf.getUint32(0); };
+    const inp = V.input(row, "数值：", "0.1", s => { const x = Number(s); if (s.trim() !== "" && !isNaN(x)) { set(x); draw(false); } }, { style: "width:8em;font-family:var(--mono)" });
+    ["0.1", "1", "-2.5", "1e38", "1e-45", "Infinity", "NaN"].forEach(s => V.button(row, s, () => { inp.value = s; set(Number(s)); draw(false); }));
+    const svg = V.svg(host, 760, 170);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    set(0.1);
+    function draw(sync = true) {
+      buf.setUint32(0, bits >>> 0);
+      const val = buf.getFloat32(0);
+      if (sync) inp.value = String(val);
+      V.clear(svg);
+      const B = V.range(32).map(i => (bits >>> (31 - i)) & 1);
+      const w = 20, gap = 2, x0 = 20;
+      const X = i => x0 + i * (w + gap) + (i >= 1 ? 8 : 0) + (i >= 9 ? 8 : 0);
+      B.forEach((b, i) => {
+        const cls = i === 0 ? "violet" : i < 9 ? "info" : "accent";
+        const r = V.rect(svg, X(i), 40, w, 34, b ? cls : "", 3);
+        V.text(svg, X(i) + w / 2, 57, b, "sm mono b " + (b ? "" : "mute"));
+        r.style.cursor = "pointer"; r.addEventListener("click", () => { bits = (bits ^ (1 << (31 - i))) >>> 0; draw(); });
+      });
+      const sgn = B[0], E = (bits >>> 23) & 255, M = bits & 0x7FFFFF;
+      V.text(svg, X(0) + w / 2, 24, "符号", "xs b violet");
+      V.text(svg, (X(1) + X(8) + w) / 2, 24, "指数（8 位）", "xs b blue");
+      V.text(svg, (X(9) + X(31) + w) / 2, 24, "尾数（23 位）", "xs b acc");
+      V.text(svg, X(0) + w / 2, 94, sgn ? "−" : "+", "b");
+      V.text(svg, (X(1) + X(8) + w) / 2, 94, `${E}` + (E === 0 ? "（非规格化）" : E === 255 ? "（特殊值）" : ` − 127 = ${E - 127}`), "sm mono");
+      const frac = M / 2 ** 23;
+      V.text(svg, (X(9) + X(31) + w) / 2, 94, (E === 0 ? "0." : "1.") + "尾数 = " + ((E === 0 ? 0 : 1) + frac).toPrecision(10), "sm mono");
+      let formula;
+      if (E === 255) formula = M ? "NaN（不是一个数）" : (sgn ? "−∞" : "+∞");
+      else if (E === 0) formula = `${sgn ? "−" : ""}0.${"尾数"} × 2^−126 = ${val.toPrecision(8)}`;
+      else formula = `${sgn ? "−" : "+"}${(1 + frac).toPrecision(9)} × 2^${E - 127}`;
+      V.text(svg, 380, 130, formula, "b mono");
+      V.text(svg, 380, 156, "十六进制 0x" + (bits >>> 0).toString(16).toUpperCase().padStart(8, "0"), "xs mono mute");
+      const exact = isFinite(val) && val !== 0 ? `实际存储的值是 <b>${val.toPrecision(17).replace(/0+$/, "").replace(/\.$/, "")}</b>` : `值为 <b>${val}</b>`;
+      out.innerHTML = exact + (inp.value === "0.1" || Math.abs(val - 0.1) < 1e-9 && val !== 0.1 ? "——不是 0.1，而是离 0.1 最近的可表示数。" : "。") + `<br><span class="muted">点击比特直接修改。float32 约有 7 位有效十进制数字。</span>`;
+    }
+    draw(false);
+  })();
+
+  /* 1.7 UTF-8 */
+  (function () {
+    const host = V.$("#viz-utf8");
+    const row = V.controls(host);
+    let text = "Aé中😀";
+    V.input(row, "文字：", text, s => { text = s; draw(); }, { style: "width:10em" });
+    const svg = V.svg(host, 760, 100);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function draw() {
+      const chars = [...text].slice(0, 6);
+      const rh = 56;
+      svg.setAttribute("viewBox", `0 0 760 ${Math.max(1, chars.length) * rh + 20}`);
+      V.clear(svg);
+      let total = 0;
+      chars.forEach((ch, r) => {
+        const cp = ch.codePointAt(0), bytes = [...new TextEncoder().encode(ch)], y = 10 + r * rh;
+        total += bytes.length;
+        V.text(svg, 30, y + 18, ch, "lg b");
+        V.text(svg, 100, y + 18, "U+" + cp.toString(16).toUpperCase().padStart(4, "0"), "sm mono b");
+        V.text(svg, 100, y + 36, bytes.length + " 字节", "xs mute");
+        const pre = bytes.length === 1 ? [1] : [bytes.length + 1].concat(Array(bytes.length - 1).fill(2));
+        bytes.forEach((byte, k) => {
+          const bx = 160 + k * 150, bits = toBits(byte, 8);
+          bits.forEach((bt, i) => { const isP = i < pre[k]; V.rect(svg, bx + i * 16, y + 4, 15, 26, isP ? "hl" : "accent", 2); V.text(svg, bx + i * 16 + 7.5, y + 17, bt, "xs mono b"); });
+          V.text(svg, bx + 64, y + 42, "0x" + byte.toString(16).toUpperCase().padStart(2, "0"), "xs mono mute");
+        });
+      });
+      out.innerHTML = `${[...text].length} 个字符，UTF-8 编码共 <b>${new TextEncoder().encode(text).length}</b> 个字节。` + ([...text].length > 6 ? "（只显示前 6 个字符）" : "");
+    }
+    draw();
+  })();
+
+  /* 1.8 字节序 */
+  (function () {
+    const host = V.$("#viz-endian");
+    const row = V.controls(host);
+    let mode = "little";
+    V.seg(row, [["big", "大端序"], ["little", "小端序（x86）"]], mode, v => { mode = v; draw(); });
+    const svg = V.svg(host, 640, 190);
+    function draw() {
+      V.clear(svg);
+      const bytes = ["12", "34", "56", "78"], cls = ["violet", "info", "accent", "ok"];
+      V.text(svg, 60, 30, "数值 0x", "b mono", "start");
+      bytes.forEach((b, i) => { V.box(svg, 130 + i * 52, 14, 48, 32, { label: b, cls: cls[i], labelCls: "b mono" }); });
+      V.text(svg, 130, 62, "↑ 最高位字节", "xs mute", "start"); V.text(svg, 130 + 4 * 52, 62, "最低位字节 ↑", "xs mute", "end");
+      const order = mode === "big" ? [0, 1, 2, 3] : [3, 2, 1, 0];
+      order.forEach((bi, k) => {
+        const x = 130 + k * 100;
+        V.box(svg, x, 110, 90, 44, { label: bytes[bi], cls: cls[bi], labelCls: "b mono lg" });
+        V.text(svg, x + 45, 172, "0x" + (0x100 + k).toString(16), "xs mono mute");
+        V.arrow(svg, 130 + bi * 52 + 24, 50, x + 45, 106, { cls: "thin" });
+      });
+      V.text(svg, 60, 132, "内存", "b", "start");
+      V.text(svg, 60, 172, "地址 →", "xs mute", "start");
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

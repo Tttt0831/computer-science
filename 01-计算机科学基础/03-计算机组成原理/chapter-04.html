@@ -1,0 +1,527 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 4 章 流水线与性能 · 计算机组成原理 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="03" data-chapter="4">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">计算机组成原理 · 第 4 章</p>
+  <h1>流水线与性能</h1>
+  <p class="lead">第 3 章的单周期 CPU 能跑，但很慢：一条指令走完全部部件，下一条才能开始，大部分部件大部分时间都闲着。这一章先学会衡量“快”，再看流水线怎样让多条指令重叠执行，以及重叠带来的麻烦——冒险——怎样解决。最后看现代 CPU 的超标量、乱序执行，和一切加速手段的上限：Amdahl 定律。</p>
+  <p class="question"><b>核心问题</b>怎样让 CPU 每个时钟周期完成更多工作？</p>
+  <div class="chips"><span class="chip">约 110 分钟</span><span class="chip">7 节</span><span class="chip">交互：性能计算器 · 洗衣流水线 · 五级流水线 · 冒险与转发 · 分支预测器 · 乱序执行 · Amdahl</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>性能公式</h2>
+<div class="key">一个程序在 CPU 上运行的时间由三个因素相乘决定：<b>CPU 时间 = 指令数 × CPI × 时钟周期</b>。CPI（Cycles Per Instruction）是每条指令平均需要的时钟周期数；时钟周期是主频的倒数。任何“让程序更快”的手段，都是在减小这三项中的某一项，而且常常以增大另一项为代价。</div>
+<div class="viz" id="viz-perf">
+  <p class="viz-title">CPU 时间计算器</p>
+  <p class="viz-hint">拖动滑块，或者点选一种优化方案。灰色条是基准配置（20 亿条指令、CPI 1.5、3 GHz）。</p>
+</div>
+<table>
+  <thead><tr><th></th><th>指令数</th><th>CPI</th><th>时钟周期</th></tr></thead>
+  <tbody>
+    <tr><td>算法</td><td>✔ 决定要做多少事</td><td>✔ 访存模式影响缓存命中</td><td></td></tr>
+    <tr><td>编程语言与编译器</td><td>✔</td><td>✔</td><td></td></tr>
+    <tr><td>指令集</td><td>✔</td><td>✔</td><td>✔</td></tr>
+    <tr><td>微架构（流水线、缓存）</td><td></td><td>✔</td><td>✔</td></tr>
+    <tr><td>电路与工艺</td><td></td><td></td><td>✔</td></tr>
+  </tbody>
+</table>
+<div class="warn">只看主频或只看指令数都会被误导。2000 年代初，有的处理器把流水线做到 30 级以上来追求高主频，结果 CPI 变差、功耗失控，实际性能反而不如主频更低的对手。比较两台机器，唯一可靠的指标是<b>运行你关心的程序所需的时间</b>——这就是基准测试（benchmark）的意义。</div>
+</section>
+
+<section class="sec">
+<h2>流水线的思想</h2>
+<div class="key"><b>流水线</b>把一件工作拆成若干级，让不同的工作同时处于不同的级。它<b>不缩短单件工作的耗时</b>（延迟），而是提高单位时间完成的工作数（<b>吞吐量</b>）。理想情况下，k 级流水线的吞吐量是原来的 k 倍；实际上受两件事限制：最慢的一级决定节拍，级与级之间还有交接开销。</div>
+<div class="viz" id="viz-laundry">
+  <p class="viz-title">洗衣房里的流水线</p>
+  <p class="viz-hint">每份衣服要经过洗、烘、叠三步。切换顺序 / 流水线，改变份数，再试试“烘干变慢”会怎样。</p>
+</div>
+<p>洗衣房的道理直接适用于 CPU：把一条指令的执行拆成 5 级，每级只用到一部分硬件；时钟周期由最慢的一级（而不是整条指令）决定。在级与级之间插入<b>流水线寄存器</b>，在每个时钟沿把上一级的结果交给下一级——这正是第 2 章触发器的用途。</p>
+</section>
+
+<section class="sec">
+<h2>五级流水线</h2>
+<div class="key">经典 RISC 流水线有 5 级：<b>取指 IF → 译码 ID → 执行 EX → 访存 MEM → 写回 WB</b>。每个时钟周期，每一级处理一条不同的指令。流水线填满后，每个周期完成一条指令，CPI 趋近 1；n 条指令共需 <b>5 + (n − 1)</b> 个周期。</div>
+<div class="viz" id="viz-pipe">
+  <p class="viz-title">逐周期观察五级流水线</p>
+  <p class="viz-hint">上方是第 c 个周期各级中的指令，下方是“时空图”：横轴是时钟周期，纵轴是指令。</p>
+</div>
+<p>算一笔账：单周期 CPU 的周期是 800 ps；切成 5 级后，最慢一级 200 ps，加上流水线寄存器 20 ps，周期变为 220 ps。吞吐量提升约 800 / 220 ≈ 3.6 倍（而不是 5 倍），单条指令的延迟反而从 800 ps 变成 5 × 220 = 1100 ps。</p>
+<p>但上面的演示有个前提：5 条指令<b>互不相关</b>。真实程序中，后一条指令经常要用前一条的结果，或者要等分支的结果才知道下一条取哪里。这些让流水线无法每周期前进一步的情况叫<b>冒险</b>（hazard）：</p>
+<ul>
+  <li><b>结构冒险</b>：两条指令同时要用同一个硬件。比如 IF 和 MEM 都要访问存储器——所以 CPU 把指令缓存和数据缓存分开。</li>
+  <li><b>数据冒险</b>：要用的数据还没算出来。下一节。</li>
+  <li><b>控制冒险</b>：分支结果还不知道，不知道该取哪条指令。再下一节。</li>
+</ul>
+</section>
+
+<section class="sec">
+<h2>数据冒险与转发</h2>
+<div class="key">当一条指令需要前面指令的结果，而结果还没有写回寄存器堆时，就出现<b>数据冒险</b>。最笨的办法是<b>停顿</b>（插入气泡）等它写回；更好的办法是<b>转发</b>（旁路）：ALU 的结果一算出来，就直接从流水线寄存器送到下一条指令的 ALU 输入，不必绕道寄存器堆。唯一无法完全靠转发消除的是 <b>load-use</b>：load 的数据在 MEM 级末尾才拿到，紧随其后的使用者必须停顿 1 个周期。</div>
+<div class="viz" id="viz-hazard">
+  <p class="viz-title">同一段代码，三种处理方式</p>
+  <p class="viz-hint">add 依赖 lw 的 x1，sub 依赖 add 的 x3，or 与它们都无关。橙色箭头表示数据从哪里送到哪里。</p>
+</div>
+<p>第三种方式是编译器的功劳：<b>指令调度</b>。它知道 load-use 会停顿，于是把一条无关的指令挪到 load 后面填空。程序的结果不变，停顿却消失了。这也说明，写高性能代码时“相邻指令之间的依赖”是实实在在的成本。</p>
+<details class="deep"><summary>深入：转发需要哪些硬件</summary><div>
+<p>转发单元比较当前 EX 级指令的源寄存器号（rs1、rs2）与 EX/MEM、MEM/WB 流水线寄存器中保存的目的寄存器号（rd）。如果相同且那条指令要写寄存器（RegWrite = 1，rd ≠ x0），就把 ALU 输入端 MUX 切换到转发来的值。较新的结果（EX/MEM）优先于较旧的结果（MEM/WB）。</p>
+<p>load-use 由<b>冒险检测单元</b>在 ID 级发现：若 EX 级是 load，且它的 rd 等于 ID 级指令的源寄存器，就把 PC 和 IF/ID 寄存器冻结一个周期，同时向 EX 级送入一条全 0 控制信号的“气泡”。</p>
+</div></details>
+</section>
+
+<section class="sec">
+<h2>控制冒险与分支预测</h2>
+<div class="key">分支指令的结果要到 EX 级才知道，而这时流水线已经取进了后面的指令。如果都停下来等，每个分支都要浪费若干周期。现代 CPU 的做法是<b>预测</b>：猜一个方向继续取指；猜对了没有损失，猜错了就把取错的指令全部<b>冲刷</b>（flush）掉，从正确地址重新取。预测器从分支的历史行为中学习。</div>
+<div class="viz" id="viz-bp">
+  <p class="viz-title">1 位与 2 位分支预测器</p>
+  <p class="viz-hint">T = 跳转（taken），N = 不跳转。上方是预测器的状态，下方是每次分支的实际结果和预测是否正确。</p>
+</div>
+<p>“循环”模式是一个跑 4 次的内层循环被反复执行：前 3 次跳回循环开头，第 4 次退出。1 位预测器每轮错两次（退出时错一次，下一轮第一次又错一次）；2 位预测器需要连错两次才改变预测，一次“意外”的退出不会让它忘记“这个分支通常跳转”，每轮只错一次。</p>
+<p>“交替”模式下两者都全军覆没——因为它们只记得这一个分支“最近怎么样”。现代预测器（如 TAGE）还会记录最近几十个分支的结果序列（全局历史），从而识别交替、嵌套循环等模式，在常见程序上准确率超过 95%。</p>
+<p>预测失败的代价随流水线加深而增大：5 级流水线约 2 个周期，现代处理器约 15–20 个周期。粗略估算：若 20% 的指令是分支、预测错误率 5%、每次代价 15 周期，CPI 将增加 0.2 × 0.05 × 15 = 0.15。</p>
+<pre data-lang="c">
+// 数据有序时，这个分支的行为是“先一直不跳，后一直跳”，几乎总能预测对；
+// 数据随机时，每次都是抛硬币，同样的循环可能慢好几倍。
+for (int i = 0; i < n; i++)
+    if (data[i] >= 128) sum += data[i];
+</pre>
+</section>
+
+<section class="sec">
+<h2>超标量与乱序执行</h2>
+<div class="key"><b>超标量</b>：每个周期取指、发射多条指令，配备多个执行单元，使 CPI 小于 1（这时改用 IPC，每周期指令数，衡量）。<b>乱序执行</b>：把取来的指令放进一个窗口，哪条的操作数先就绪就先执行哪条，不必死等前面被阻塞的指令；最后再由<b>重排序缓冲（ROB）</b>按程序原来的顺序提交结果，对程序员来说一切仍像是顺序执行的。</div>
+<div class="viz" id="viz-ooo">
+  <p class="viz-title">一次缓存未命中挡住了后面所有指令吗？</p>
+  <p class="viz-hint">lw 未命中缓存，要等 6 个周期。比较“顺序、单发射”与“乱序、双发射”。色条表示执行的时间段。</p>
+</div>
+<p>乱序执行还要解决<b>假依赖</b>。看这三条指令：</p>
+<pre data-lang="asm">
+add x1, x2, x3
+sub x4, x1, x5     # 读 x1：真依赖，必须等 add
+mul x1, x6, x7     # 写 x1：与前两条没有数据关系，只是“碰巧”用了同一个寄存器名
+</pre>
+<p>如果 mul 先执行，sub 就会读到错误的 x1。<b>寄存器重命名</b>把每一次写入映射到一个新的物理寄存器（如 mul 写 p42 而不是 x1），名字冲突就消失了，mul 可以和 add 同时执行。现代高性能核心有数百个物理寄存器、数百条指令的乱序窗口、每周期发射 6–8 条指令。</p>
+<div class="note" data-label="安全">乱序和推测执行会在猜错时执行“本不该执行”的指令。虽然结果会被丢弃，但它们在缓存中留下的痕迹可以被测量出来——2018 年公开的 Spectre 和 Meltdown 漏洞就是利用了这一点。性能优化与安全之间常常存在张力。</div>
+</section>
+
+<section class="sec">
+<h2>Amdahl 定律</h2>
+<div class="key">如果一项改进只能加速程序中比例为 p 的部分，加速倍数为 s，那么整体加速比为 <b>1 / ((1 − p) + p / s)</b>。无论 s 多大，整体加速比都不超过 <b>1 / (1 − p)</b>：没被加速的部分成了瓶颈。</div>
+<div class="viz" id="viz-amdahl">
+  <p class="viz-title">加速一部分，整体快多少</p>
+  <p class="viz-hint">上方条形是原来的运行时间（100%），下方是加速后的时间。注意 s 越来越大时，下方条形不再明显缩短。</p>
+</div>
+<div class="viz" id="viz-amdahl-chart">
+  <p class="viz-title">多核加速比：可并行比例决定上限</p>
+  <p class="viz-hint">横轴是核数，纵轴是加速比，两者都用对数刻度。每条曲线最终都会变平：平台的高度就是 1 / (1 − p)。悬停查看数值。</p>
+</div>
+<p>Amdahl 定律有两个实用推论：</p>
+<ul>
+  <li><b>先优化占比大的部分</b>。用性能分析器（profiler）找出时间到底花在哪里，再动手（「程序设计」第 6 章）。把只占 5% 的函数优化到无限快，程序也只快 5%。</li>
+  <li><b>并行化的上限由串行部分决定</b>。5% 的串行代码就让 1000 个核最多带来 20 倍加速。这是第 6 章多核与 GPU 话题的起点。</li>
+</ul>
+<details class="deep"><summary>深入：Gustafson 定律——换个角度看并行</summary><div>
+<p>Amdahl 定律假设问题规模固定。现实中，有了更多核，人们往往会去解<b>更大的问题</b>：更高分辨率的模拟、更大的模型。若并行部分随核数增长而串行部分不变，N 核上的“扩展加速比”约为 (1 − p) + p × N，可以接近线性。两条定律并不矛盾：一个回答“同样的活能干多快”，一个回答“同样的时间能干多少活”。</p>
+</div></details>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>性能公式</b>时间 = 指令数 × CPI × 周期。只看主频会被误导。</div>
+  <div><b>流水线</b>提高吞吐量而非缩短延迟；最慢一级决定节拍。</div>
+  <div><b>五级流水线</b>IF ID EX MEM WB；理想 CPI = 1；n 条指令需 5 + n − 1 周期。</div>
+  <div><b>数据冒险</b>停顿 → 转发；load-use 仍需 1 周期，可由编译器调度填补。</div>
+  <div><b>控制冒险</b>分支预测 + 猜错冲刷；2 位计数器、历史模式。</div>
+  <div><b>乱序执行</b>就绪先执行，ROB 顺序提交；寄存器重命名消除假依赖。</div>
+  <div><b>Amdahl</b>加速比 ≤ 1 / (1 − p)：先优化大头，串行部分是并行的上限。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>程序 A 在 3 GHz 的机器上执行 30 亿条指令，CPI 为 2。另一台 2 GHz 的机器 CPI 为 1.2。哪台更快？快多少？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>第一台：3×10⁹ × 2 / 3×10⁹ = 2 s。第二台：3×10⁹ × 1.2 / 2×10⁹ = 1.8 s。主频低的第二台反而快约 11%。</div></details></li>
+  <li><p>一条 5 级流水线各级延迟为 150、200、180、250、120 ps，流水线寄存器开销 20 ps。时钟周期是多少？执行 1000 条无相关的指令需要多长时间？与单周期设计（周期 = 各级之和）相比加速多少？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>周期 = 最慢一级 250 + 20 = 270 ps。1000 条指令需 5 + 999 = 1004 个周期，约 271 ns。单周期设计周期 900 ps，共 900 ns。加速约 3.3 倍。想继续提升，应该拆分那个 250 ps 的级。</div></details></li>
+  <li><p>在有转发的五级流水线中，下面这段代码需要停顿几个周期？怎样重排可以消除停顿？<pre data-lang="asm">
+lw   x1, 0(x10)
+lw   x2, 4(x10)
+add  x3, x1, x2
+sw   x3, 8(x10)
+lw   x4, 12(x10)
+</pre><span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>add 紧跟在 lw x2 之后使用 x2，是 load-use，停顿 1 个周期（x1 隔了一条，可以转发，没有问题）。add → sw 用 x3，ALU 结果可转发，不停顿。把第 5 条 <code>lw x4, 12(x10)</code> 挪到 add 之前（它与前面都无关），load-use 之间就隔了一条指令，停顿消失。</div></details></li>
+  <li><p>对模式 T T T T T T T N（跑 8 次的循环）反复执行，1 位和 2 位预测器的稳态准确率各是多少？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>1 位：每轮错 2 次（N 和下一轮的第一个 T），准确率 6/8 = 75%。2 位：每轮只错 N 那一次，准确率 7/8 = 87.5%。</div></details></li>
+  <li><p>一个程序 80% 的时间可以并行。用 4 核、16 核、无限多核分别能加速多少？要在 16 核上达到 10 倍加速，可并行比例至少是多少？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>4 核：1 / (0.2 + 0.2) = 2.5；16 核：1 / (0.2 + 0.05) = 4；无限：1 / 0.2 = 5。要求 1 / ((1 − p) + p / 16) = 10，即 1 − p + p/16 = 0.1，解得 p = 0.9 / (15/16) = 0.96。需要 96% 的时间可并行。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/cpu_time.py">cpu_time.py</a> <span class="muted">— 用性能公式计算 CPU 时间</span></li>
+  <li><a href="代码示例/branch_model.py">branch_model.py</a> <span class="muted">— 1 位预测器与预测失败代价的模型</span></li>
+  <li><a href="代码示例/amdahl.py">amdahl.py</a> <span class="muted">— Amdahl 定律与加速上限</span></li>
+  <li><a href="代码示例/benchmark_comparison.py">benchmark_comparison.py</a> <span class="muted">— 怎样正确地做一次基准测试：多次运行、取中位数</span></li>
+  <li><b>延伸</b> <span class="muted">— 《计算机组成与设计：硬件/软件接口》第 1、4 章；《深入理解计算机系统》第 4、5 章（处理器体系结构、优化程序性能）；Agner Fog 的微架构手册（了解真实 CPU 的流水线细节）。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 210,
+    groups: [{ x: 8, y: 10, w: 150, h: 190, label: "怎样衡量" }, { x: 170, y: 10, w: 450, h: 190, label: "流水线与冒险" }, { x: 632, y: 10, w: 220, h: 190, label: "更多并行与上限" }],
+    nodes: [
+      { s: 1, x: 83, y: 105, t: "性能公式", w: 120 },
+      { s: 2, x: 240, y: 105, t: "流水线思想", w: 110 },
+      { s: 3, x: 370, y: 105, t: "五级流水线", w: 110 },
+      { s: 4, x: 530, y: 62, t: "数据冒险", w: 120 },
+      { s: 5, x: 530, y: 150, t: "控制冒险", w: 120 },
+      { s: 6, x: 742, y: 62, t: "超标量与乱序", w: 150, cls: "accent" },
+      { s: 7, x: 742, y: 150, t: "Amdahl 定律", w: 150 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 3, b: 5 }, { a: 4, b: 6 }, { a: 5, b: 6 }, { a: 6, b: 7, line: true }]
+  });
+
+  /* 4.1 性能计算器 */
+  (function () {
+    const host = V.$("#viz-perf");
+    const row = V.controls(host), row2 = V.controls(host);
+    let IC = 20, CPI = 1.5, F = 3;
+    const sIC = V.slider(row, "指令数（亿）", 5, 40, IC, 1, v => { IC = v; draw(); });
+    const sCPI = V.slider(row, "CPI", 0.5, 4, CPI, 0.1, v => { CPI = v; draw(); }, v => v.toFixed(1));
+    const sF = V.slider(row, "主频 GHz", 1, 5, F, 0.1, v => { F = v; draw(); }, v => v.toFixed(1));
+    const set = (a, b, c) => { [[sIC, a], [sCPI, b], [sF, c]].forEach(([el, v]) => { el.value = v; el.dispatchEvent(new Event("input")); }); };
+    V.button(row2, "基准", () => set(20, 1.5, 3));
+    V.button(row2, "编译器优化：指令 −30%，CPI +10%", () => set(14, 1.7, 3));
+    V.button(row2, "超频到 4.5 GHz，但访存等待使 CPI 升到 2.2", () => set(20, 2.2, 4.5));
+    V.button(row2, "改进流水线：CPI 降到 1.0", () => set(20, 1.0, 3));
+    const svg = V.svg(host, 780, 150);
+    function draw() {
+      V.clear(svg);
+      const t = IC * 1e8 * CPI / (F * 1e9), t0 = 20e8 * 1.5 / 3e9;
+      const sc = 520 / 3;
+      V.text(svg, 150, 40, "基准", "sm b mute", "end");
+      V.rect(svg, 160, 26, t0 * sc, 28, "fill", 4); V.text(svg, 168 + t0 * sc, 40, t0.toFixed(2) + " s", "sm mono b", "start");
+      V.text(svg, 150, 84, "当前", "sm b", "end");
+      V.rect(svg, 160, 70, Math.min(t, 3) * sc, 28, "accent", 4); V.text(svg, 168 + Math.min(t, 3) * sc, 84, t.toFixed(2) + " s", "sm mono b", "start");
+      const sp = t0 / t;
+      V.text(svg, 390, 126, `${IC} 亿 × ${CPI.toFixed(1)} ÷ ${F.toFixed(1)} GHz = ${t.toFixed(2)} s　　` + (Math.abs(sp - 1) < 0.005 ? "与基准相同" : sp > 1 ? `比基准快 ${sp.toFixed(2)} 倍` : `比基准慢 ${(1 / sp).toFixed(2)} 倍`), "sm b " + (Math.abs(sp - 1) < 0.005 ? "" : sp > 1 ? "ok" : "bad"));
+    }
+    draw();
+  })();
+
+  /* 4.2 洗衣流水线 */
+  (function () {
+    const host = V.$("#viz-laundry");
+    const row = V.controls(host);
+    let mode = "seq", n = 4, slow = false;
+    V.seg(row, [["seq", "顺序"], ["pipe", "流水线"]], mode, v => { mode = v; draw(); });
+    V.slider(row, "份数", 1, 8, n, 1, v => { n = v; draw(); });
+    V.seg(row, [["0", "三步均为 30 分钟"], ["1", "烘干变慢：60 分钟"]], "0", v => { slow = v === "1"; draw(); });
+    const svg = V.svg(host, 780, 370);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const names = ["洗", "烘", "叠"], cls = ["info", "yellow", "ok"];
+    function draw() {
+      V.clear(svg);
+      const T = slow ? [30, 60, 30] : [30, 30, 30], sum = T[0] + T[1] + T[2];
+      const S = [];
+      for (let i = 0; i < n; i++) {
+        S.push([]);
+        let t = mode === "seq" ? i * sum : 0;
+        for (let s = 0; s < 3; s++) {
+          if (mode === "pipe") t = Math.max(s ? S[i][s - 1][1] : 0, i ? S[i - 1][s][1] : 0);
+          S[i].push([t, t + T[s]]);
+          t += T[s];
+        }
+      }
+      const total = S[n - 1][2][1], seqTotal = n * sum;
+      svg.setAttribute("viewBox", "0 0 780 " + (56 + n * 38));
+      const x0 = 90, sc = 640 / seqTotal, step = seqTotal <= 240 ? 30 : seqTotal <= 540 ? 60 : 120;
+      for (let m = 0; m <= seqTotal; m += step) { V.line(svg, x0 + m * sc, 24, x0 + m * sc, 30 + n * 38, "v-grid"); V.text(svg, x0 + m * sc, 16, m, "xs mono mute"); }
+      V.text(svg, x0 - 10, 16, "分钟", "xs mute", "end");
+      S.forEach((st, i) => {
+        const y = 32 + i * 38;
+        V.text(svg, x0 - 10, y + 15, "第 " + (i + 1) + " 份", "sm", "end");
+        st.forEach(([a, b], s) => { V.rect(svg, x0 + a * sc + 1, y, (b - a) * sc - 2, 30, cls[s], 4); V.text(svg, x0 + (a + b) / 2 * sc, y + 15, names[s], "sm b"); });
+      });
+      const X = x0 + total * sc;
+      V.line(svg, X, 26, X, 34 + n * 38, "hl dash");
+      V.text(svg, X + 4, 40 + n * 38, "全部完成：" + total + " 分钟", "sm b hl", X > 600 ? "end" : "start");
+      const bott = Math.max(...T);
+      out.innerHTML = mode === "seq"
+        ? `顺序：每份 ${sum} 分钟，${n} 份共 <b>${seqTotal}</b> 分钟。同一时刻只有一台机器在工作。`
+        : `流水线：第一份仍需 ${sum} 分钟（延迟不变），之后每 <b>${bott}</b> 分钟完成一份` + (slow ? "——由最慢的烘干决定，洗衣机洗完只能等着" : "") + `。${n} 份共 <b>${total}</b> 分钟，是顺序的 ${(seqTotal / total).toFixed(2)} 倍速度` + (n > 1 ? `；份数越多，越接近 ${(sum / bott).toFixed(1)} 倍。` : "。");
+    }
+    draw();
+  })();
+
+  /* 4.3 五级流水线 */
+  (function () {
+    const host = V.$("#viz-pipe");
+    const svg = V.svg(host, 790, 380);
+    const ins = ["lw  x1, 0(x10)", "add x2, x11, x12", "sub x3, x13, x14", "and x4, x15, x16", "sw  x5, 8(x10)"];
+    const ST = ["IF", "ID", "EX", "MEM", "WB"], SN = ["取指", "译码", "执行", "访存", "写回"], SC = ["info", "violet", "fill", "yellow", "ok"];
+    const steps = V.range(10).map(c => {
+      const inStage = ST.map((_, s) => { const i = c - 1 - s; return i >= 0 && i < 5 ? i : -1; });
+      const done = Math.max(0, Math.min(5, c - 4));
+      let text;
+      if (c === 0) text = "开始之前，流水线是空的。";
+      else if (c < 5) text = `第 ${c} 个周期：流水线正在“填充”，只有 ${c} 级在工作。`;
+      else if (c === 5) text = "第 5 个周期：流水线满了，5 条指令同时处于不同的级，第 1 条指令完成。此后每个周期完成一条。";
+      else if (c < 9) text = `第 ${c} 个周期：流水线在“排空”，已完成 ${done} 条指令。`;
+      else text = "第 9 个周期：最后一条指令完成。5 条指令共 9 个周期 = 5 + (5 − 1)。指令越多，平均每条越接近 1 个周期。";
+      return { c, inStage, text };
+    });
+    V.stepper(host, { steps, auto: 1100, start: 5, render(st) {
+      V.clear(svg);
+      ST.forEach((s, k) => {
+        const x = 30 + k * 152, i = st.inStage[k];
+        V.box(svg, x, 20, 120, 70, { label: s + " " + SN[k], sub: i >= 0 ? ins[i] : "（空）", cls: i >= 0 ? SC[k] : "ghost", labelCls: "b sm", subCls: "xs mono" + (i >= 0 ? " b" : " mute") });
+        if (k < 4) { V.rect(svg, x + 128, 16, 8, 78, "fill", 2); }
+      });
+      V.text(svg, 395, 108, "竖条是流水线寄存器：每个时钟沿把上一级的结果交给下一级", "xs mute");
+      const gx = 170, cw = 64, y0 = 150;
+      for (let c = 1; c <= 9; c++) {
+        V.text(svg, gx + (c - 0.5) * cw, y0 - 10, c, "xs mono " + (c === st.c ? "b hl" : "mute"));
+        if (c === st.c) V.rect(svg, gx + (c - 1) * cw, y0 - 2, cw, 5 * 40 + 4, "hl", 4).style.fillOpacity = 0.15;
+      }
+      V.text(svg, gx - 10, y0 - 10, "周期", "xs mute", "end");
+      ins.forEach((t, i) => {
+        const y = y0 + i * 40;
+        V.text(svg, gx - 10, y + 17, t, "xs mono b", "end");
+        ST.forEach((s, k) => {
+          const c = i + k + 1;
+          const on = c <= st.c;
+          V.rect(svg, gx + (c - 1) * cw + 2, y + 2, cw - 4, 32, on ? SC[k] : "ghost", 4);
+          V.text(svg, gx + (c - 0.5) * cw, y + 18, s, "xs b" + (on ? "" : " mute"));
+        });
+      });
+    } });
+  })();
+
+  /* 4.4 数据冒险与转发 */
+  (function () {
+    const host = V.$("#viz-hazard");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 250);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const I = {
+      lw: { t: "lw  x1, 0(x2)", d: "x1", s: ["x2"], load: true },
+      add: { t: "add x3, x1, x4", d: "x3", s: ["x1", "x4"] },
+      sub: { t: "sub x5, x3, x6", d: "x5", s: ["x3", "x6"] },
+      or: { t: "or  x7, x8, x9", d: "x7", s: ["x8", "x9"] }
+    };
+    let mode = "stall";
+    V.seg(row, [["stall", "无转发：停顿等写回"], ["fwd", "转发"], ["sched", "转发 + 编译器重排"]], mode, v => { mode = v; draw(); });
+    const SC = { IF: "info", ID: "violet", EX: "fill", MEM: "yellow", WB: "ok" };
+    function draw() {
+      V.clear(svg);
+      const prog = (mode === "sched" ? ["lw", "or", "add", "sub"] : ["lw", "add", "sub", "or"]).map(k => I[k]);
+      const fwd = mode !== "stall";
+      const R = [];
+      prog.forEach((p, i) => {
+        const r = { p, ifS: i ? R[i - 1].idS : 1, idS: i ? R[i - 1].ex : 2, deps: [] };
+        r.ex = r.idS + 1;
+        p.s.forEach(src => { for (let j = i - 1; j >= 0; j--) if (R[j].p.d === src) { const q = R[j]; r.deps.push(j); r.ex = Math.max(r.ex, fwd ? (q.p.load ? q.ex + 1 : q.ex) + 1 : q.ex + 2 + 1); break; } });
+        r.mem = r.ex + 1; r.wb = r.ex + 2;
+        R.push(r);
+      });
+      const total = R[R.length - 1].wb, gx = 170, cw = 50, y0 = 34;
+      for (let c = 1; c <= 12; c++) V.text(svg, gx + (c - 0.5) * cw, y0 - 14, c, "xs mono mute");
+      V.text(svg, gx - 10, y0 - 14, "周期", "xs mute", "end");
+      const cell = (i, c, lab, cls) => { V.rect(svg, gx + (c - 1) * cw + 2, y0 + i * 44 + 2, cw - 4, 34, cls, 4); V.text(svg, gx + (c - 0.5) * cw, y0 + i * 44 + 19, lab, "xs b" + (cls === "ghost" ? " mute" : "")); };
+      R.forEach((r, i) => {
+        V.text(svg, gx - 10, y0 + i * 44 + 19, r.p.t, "sm mono b", "end");
+        cell(i, r.ifS, "IF", SC.IF);
+        for (let c = r.ifS + 1; c < r.idS; c++) cell(i, c, "停顿", "ghost");
+        cell(i, r.idS, "ID", SC.ID);
+        for (let c = r.idS + 1; c < r.ex; c++) cell(i, c, "停顿", "ghost");
+        cell(i, r.ex, "EX", SC.EX); cell(i, r.mem, "MEM", SC.MEM); cell(i, r.wb, "WB", SC.WB);
+      });
+      R.forEach((r, i) => r.deps.forEach(j => {
+        const q = R[j];
+        const yA = y0 + j * 44 + 36, yB = y0 + i * 44 + 2;
+        if (fwd) {
+          const cA = q.p.load ? q.mem : q.ex;
+          V.arrow(svg, gx + (cA - 0.3) * cw, yA, gx + (r.ex - 0.75) * cw, yB, { cls: "hl" });
+        } else {
+          V.arrow(svg, gx + (q.wb - 0.5) * cw, yA, gx + (r.ex - 1.5) * cw, yB, { cls: "hl" });
+        }
+      }));
+      V.line(svg, gx + total * cw, y0 - 6, gx + total * cw, y0 + 4 * 44, "hl dash");
+      V.text(svg, gx + total * cw - 4, y0 + 4 * 44 + 14, "共 " + total + " 个周期（理想 8 个）", "sm b hl", "end");
+      out.innerHTML = {
+        stall: "没有转发时，使用者必须等生产者在 WB 级写回寄存器堆（同一周期内前半写、后半读），才能在 ID 级读到值。add 等 lw、sub 又等 add，<b>共停顿 4 个周期</b>。",
+        fwd: "有了转发，add 的结果在 EX 末尾就送给 sub 的 EX，不再停顿。但 lw 的数据要到 MEM 末尾才有，add 仍须<b>停顿 1 个周期</b>（load-use）。",
+        sched: "编译器把与前后都无关的 or 移到 lw 后面，load 与使用之间隔了一条指令，转发刚好赶上，<b>没有任何停顿</b>。"
+      }[mode];
+    }
+    draw();
+  })();
+
+  /* 4.5 分支预测器 */
+  (function () {
+    const host = V.$("#viz-bp");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 270);
+    let bits = 2, pat = "loop";
+    const PAT = { loop: "TTTN".repeat(4), alt: "TN".repeat(8), mostly: "TTTTTTNTTTTTTTTT" };
+    function sim() {
+      const seq = PAT[pat];
+      let s = bits === 2 ? 1 : 0;
+      const steps = [{ k: 0, s, res: [], text: bits === 2 ? "2 位饱和计数器：0、1 预测不跳，2、3 预测跳转。初始为 1（弱不跳）。" : "1 位预测器：记住上一次的结果，下一次就这么猜。初始为“不跳”。" }];
+      const res = [];
+      for (let k = 0; k < seq.length; k++) {
+        const T = seq[k] === "T", pred = bits === 2 ? s >= 2 : s === 1, ok = pred === T;
+        const s0 = s;
+        s = bits === 2 ? V.clamp(s + (T ? 1 : -1), 0, 3) : (T ? 1 : 0);
+        res.push({ pred, T, ok });
+        const hit = res.filter(r => r.ok).length;
+        steps.push({ k: k + 1, s, s0, res: res.slice(), text: `第 ${k + 1} 次：预测${pred ? "跳" : "不跳"}，实际${T ? "跳" : "不跳"} → ${ok ? "<b>正确</b>" : "<b>错误</b>，冲刷流水线"}。状态 ${s0} → ${s}。累计准确率 ${hit}/${k + 1} = ${Math.round(hit / (k + 1) * 100)}%。` });
+      }
+      return steps;
+    }
+    let st;
+    V.seg(row, [["1", "1 位"], ["2", "2 位"]], "2", v => { bits = +v; st.setSteps(sim(), 0); });
+    V.seg(row, [["loop", "循环（TTTN）"], ["alt", "交替（TN）"], ["mostly", "偶尔不跳"]], pat, v => { pat = v; st.setSteps(sim(), 0); });
+    st = V.stepper(host, { steps: sim(), auto: 700, render(S) {
+      V.clear(svg);
+      const lab2 = ["强不跳", "弱不跳", "弱跳", "强跳"], lab1 = ["不跳", "跳"];
+      const labs = bits === 2 ? lab2 : lab1;
+      const xs = bits === 2 ? [110, 300, 490, 680] : [250, 540];
+      labs.forEach((l, i) => {
+        V.box(svg, xs[i] - 60, 44, 120, 50, { label: l, sub: "状态 " + i, cls: i === S.s ? "hl" : (bits === 2 ? i >= 2 : i === 1) ? "violet" : "info", labelCls: "b sm", subCls: "xs mono" });
+        if (i < labs.length - 1) {
+          V.arrow(svg, xs[i] + 40, 44, xs[i + 1] - 40, 44, { cls: "thin", curve: -24, label: "T", ly: -4 });
+          V.arrow(svg, xs[i + 1] - 40, 94, xs[i] + 40, 94, { cls: "thin", curve: -24, label: "N", ly: 4 });
+        }
+      });
+      V.text(svg, xs[0], 134, "N：保持", "xs mute"); V.text(svg, xs[xs.length - 1], 134, "T：保持", "xs mute");
+      V.text(svg, 395, 134, bits === 2 ? "蓝色状态预测“不跳”，紫色状态预测“跳”；橙色是当前状态" : "上次跳 → 这次猜跳；上次不跳 → 这次猜不跳（橙色是当前状态）", "xs mute");
+      const seq = PAT[pat], x0 = 100, w = 40;
+      V.text(svg, x0 - 10, 182, "实际", "xs b mute", "end"); V.text(svg, x0 - 10, 222, "预测", "xs b mute", "end");
+      [...seq].forEach((c, k) => {
+        const x = x0 + k * (w + 2), r = S.res[k];
+        V.rect(svg, x, 166, w, 32, k === S.k - 1 ? "hl" : r ? "fill" : "ghost", 4);
+        V.text(svg, x + w / 2, 182, c, "sm mono b" + (r ? "" : " mute"));
+        if (r) { V.rect(svg, x, 206, w, 32, r.ok ? "ok" : "bad", 4); V.text(svg, x + w / 2, 222, (r.pred ? "T" : "N") + (r.ok ? " ✓" : " ✗"), "xs mono b"); }
+      });
+      const hit = S.res.filter(r => r.ok).length;
+      if (S.res.length) V.text(svg, x0 + 16 * (w + 2) - 2, 258, `准确率 ${hit}/${S.res.length} = ${Math.round(hit / S.res.length * 100)}%`, "sm b", "end");
+    } });
+  })();
+
+  /* 4.6 乱序执行 */
+  (function () {
+    const host = V.$("#viz-ooo");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 300);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const P = [
+      { t: "lw  x1, 0(x2)", lat: 6, d: "x1", s: ["x2"], cls: "info", note: "未命中" },
+      { t: "add x3, x1, x4", lat: 1, d: "x3", s: ["x1", "x4"], cls: "accent" },
+      { t: "mul x5, x6, x7", lat: 3, d: "x5", s: ["x6", "x7"], cls: "violet" },
+      { t: "add x8, x5, x9", lat: 1, d: "x8", s: ["x5", "x9"], cls: "accent" },
+      { t: "sub x10, x11, x12", lat: 1, d: "x10", s: ["x11", "x12"], cls: "accent" },
+      { t: "add x13, x3, x8", lat: 1, d: "x13", s: ["x3", "x8"], cls: "accent" }
+    ];
+    const deps = P.map((p, i) => p.s.map(r => { for (let j = i - 1; j >= 0; j--) if (P[j].d === r) return j; return -1; }).filter(j => j >= 0));
+    let mode = "in";
+    V.seg(row, [["in", "顺序、单发射"], ["ooo", "乱序、双发射"]], mode, v => { mode = v; draw(); });
+    function sched() {
+      const S = [], D = [];
+      if (mode === "in") {
+        P.forEach((p, i) => { S[i] = Math.max(i ? S[i - 1] + 1 : 0, ...deps[i].map(j => D[j]), 0); D[i] = S[i] + p.lat; });
+      } else {
+        let left = P.length;
+        for (let c = 0; left && c < 50; c++) {
+          let issued = 0;
+          P.forEach((p, i) => { if (S[i] == null && issued < 2 && deps[i].every(j => S[j] != null && D[j] <= c)) { S[i] = c; D[i] = c + p.lat; issued++; left--; } });
+        }
+      }
+      const Rt = []; P.forEach((p, i) => Rt[i] = Math.max(D[i], i ? Rt[i - 1] : 0));
+      return { S, D, Rt };
+    }
+    function draw() {
+      V.clear(svg);
+      const { S, D, Rt } = sched();
+      const gx = 190, cw = 38, y0 = 36;
+      for (let c = 0; c <= 14; c++) { V.line(svg, gx + c * cw, y0 - 6, gx + c * cw, y0 + 6 * 38, "v-grid"); V.text(svg, gx + c * cw, y0 - 14, c, "xs mono mute"); }
+      V.text(svg, gx - 10, y0 - 14, "周期", "xs mute", "end");
+      P.forEach((p, i) => {
+        const y = y0 + i * 38;
+        V.text(svg, gx - 10, y + 16, p.t, "sm mono b", "end");
+        V.rect(svg, gx + S[i] * cw + 1, y + 2, (D[i] - S[i]) * cw - 2, 28, p.cls, 4);
+        V.text(svg, gx + (S[i] + D[i]) / 2 * cw, y + 16, p.note || (p.lat > 1 ? p.lat + " 周期" : ""), "xs b");
+        if (mode === "ooo") V.text(svg, gx + Rt[i] * cw + 4, y + 16, "提交", "xs ok b", "start");
+      });
+      const total = Math.max(...D);
+      V.line(svg, gx + total * cw, y0 - 6, gx + total * cw, y0 + 6 * 38 + 4, "hl dash");
+      V.text(svg, gx + total * cw + 6, y0 + 6 * 38 + 16, "全部完成：" + total + " 个周期", "sm b hl", "start");
+      out.innerHTML = mode === "in"
+        ? "顺序执行：add x3 要等 lw 的数据，于是<b>后面所有指令都被堵住</b>，哪怕 mul、sub 与 lw 毫无关系。总共 13 个周期。"
+        : "乱序执行：lw 在等内存时，mul、sub、add x8 已经先执行完了。只有真正依赖 x1 的指令在等。总共 8 个周期。“提交”标记表示 ROB 仍按程序顺序把结果对外公布——注意 sub 很早就算完了，但要等到前面的 add 都提交后才轮到它。";
+    }
+    draw();
+  })();
+
+  /* 4.7 Amdahl 计算 */
+  (function () {
+    const host = V.$("#viz-amdahl");
+    const row = V.controls(host);
+    let p = 0.8, s = 4;
+    V.slider(row, "可加速比例 p", 0, 100, 80, 1, v => { p = v / 100; draw(); }, v => v + "%");
+    V.slider(row, "该部分加速 s 倍", 1, 100, 4, 1, v => { s = v; draw(); }, v => v + "×");
+    const svg = V.svg(host, 780, 170);
+    function draw() {
+      V.clear(svg);
+      const x0 = 110, W = 600;
+      V.text(svg, x0 - 10, 38, "原来", "sm b", "end");
+      V.rect(svg, x0, 22, (1 - p) * W, 32, "fill", 4); V.rect(svg, x0 + (1 - p) * W + 2, 22, Math.max(0, p * W - 2), 32, "accent", 4);
+      if (1 - p > 0.08) V.text(svg, x0 + (1 - p) * W / 2, 38, "不可加速 " + Math.round((1 - p) * 100) + "%", "xs b");
+      if (p > 0.08) V.text(svg, x0 + (1 - p) * W + p * W / 2, 38, "可加速 " + Math.round(p * 100) + "%", "xs b");
+      const t = (1 - p) + p / s;
+      V.text(svg, x0 - 10, 94, "加速后", "sm b", "end");
+      V.rect(svg, x0, 78, (1 - p) * W, 32, "fill", 4); V.rect(svg, x0 + (1 - p) * W + 2, 78, Math.max(1, p / s * W - 2), 32, "accent", 4);
+      V.text(svg, x0 + t * W + 8, 94, (t * 100).toFixed(1) + "%", "sm mono b", "start");
+      const lim = p < 1 ? (1 / (1 - p)).toFixed(1) + " 倍" : "无穷";
+      V.text(svg, 390, 146, `整体加速比 = 1 / (${(1 - p).toFixed(2)} + ${p.toFixed(2)} / ${s}) = ${(1 / t).toFixed(2)} 倍　　上限（s → ∞）= ${lim}`, "sm b acc");
+    }
+    draw();
+  })();
+
+  /* 4.7 Amdahl 曲线 */
+  (function () {
+    const ps = [0.5, 0.75, 0.9, 0.95, 0.99];
+    const N = V.range(11).map(k => 2 ** k);
+    V.chart("#viz-amdahl-chart", { w: 760, h: 320,
+      x: { min: 1, max: 1024, log: true, label: "核数 N", name: "N", ticks: [1, 4, 16, 64, 256, 1024], fmt: v => v },
+      y: { min: 1, max: 100, log: true, label: "加速比（对数）", ticks: [1, 2, 5, 10, 20, 50, 100], fmt: v => v + "×", tipFmt: v => v.toFixed(1) + "×" },
+      series: ps.map((p, k) => ({ name: "p = " + Math.round(p * 100) + "%", slot: k + 1, pts: N.map(n => [n, 1 / ((1 - p) + p / n)]) })),
+      margin: { r: 96 }
+    });
+  })();
+});
+</script>
+</body>
+</html>

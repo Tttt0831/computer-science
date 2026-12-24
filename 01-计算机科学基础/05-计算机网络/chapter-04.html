@@ -1,0 +1,656 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 4 章 网络层：IP 与路由 · 计算机网络 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="05" data-chapter="4">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">计算机网络 · 第 4 章</p>
+  <h1>网络层：IP 与路由</h1>
+  <p class="lead">传输层只运行在两端的主机上，而网络层存在于路径上的每一台路由器中。它要解决两个问题：每台路由器收到一个包时，从哪个接口送出去（<b>转发</b>）；以及这些转发规则从哪里来，怎样在成千上万个网络组成的互联网上算出一条路径（<b>路由</b>）。这一章先看 IP 地址和数据报的格式，再看路由器如何查表转发，最后看路由算法、BGP，以及 NAT、DHCP、ICMP、IPv6 这些让互联网真正运转起来的配套机制。</p>
+  <p class="question"><b>核心问题</b>数据包怎样从一个网络跳到另一个网络，最终找到目的地？</p>
+  <div class="chips"><span class="chip">约 140 分钟</span><span class="chip">8 节</span><span class="chip">交互：逐跳转发 · 子网计算器 · IP 首部与分片 · 最长前缀匹配 · Dijkstra · 距离向量 · BGP 选路 · NAT · traceroute · IPv6 压缩</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>转发与路由</h2>
+<div class="key">网络层的功能分成两个层面。<b>数据平面</b>负责<b>转发</b>：路由器收到一个包，查自己的<b>转发表</b>，把它从合适的接口送出去——这是每台路由器的本地动作，要在纳秒级完成。<b>控制平面</b>负责<b>路由</b>：通过路由协议在路由器之间交换信息，计算出端到端的路径，并据此填写各台路由器的转发表——这是全网范围的过程，以秒计。</div>
+<div class="viz" id="viz-fwd">
+  <p class="viz-title">一个包的逐跳旅程</p>
+  <p class="viz-hint">主机 A（10.0.1.5）发包给主机 B（10.0.3.9）。单步观察每一跳查的转发表。再断开 R1–R2 链路试试。</p>
+</div>
+<p>注意每台路由器只决定“下一跳”，没有谁掌握完整的路径；而且 IP 包头里的源地址和目的地址一路都不变（NAT 除外，见第 7 节）。这种逐跳转发的设计让互联网没有中心，任何一台路由器的故障都只影响局部，路由协议会绕开它。</p>
+<p>IP 提供的是<b>尽力而为</b>的服务：不保证送达、不保证顺序、不保证时延。路由器队列满了就丢包，路由变化可能导致乱序。可靠性留给端系统的传输层（第 3 章）——这就是第 1 章讲的<b>端到端原则</b>。</p>
+</section>
+
+<section class="sec">
+<h2>IP 地址与 CIDR</h2>
+<div class="key">IPv4 地址是 32 位，写成 4 个十进制数（点分十进制），如 192.168.10.37。地址分成两部分：前面的<b>网络前缀</b>标识一个子网，后面的<b>主机部分</b>标识子网中的接口。<b>CIDR</b> 记法用 <code>/n</code> 表示前缀有 n 位：192.168.10.0/26 表示前 26 位是网络，剩下 6 位可以分配给 64 个地址。</div>
+<div class="viz" id="viz-cidr">
+  <p class="viz-title">子网计算器</p>
+  <p class="viz-hint">输入一个地址，拖动前缀长度。蓝色是网络前缀，黄色是主机部分。</p>
+</div>
+<p>每个子网有两个地址不能分配给主机：主机部分全 0 的<b>网络地址</b>，以及全 1 的<b>广播地址</b>。所以 /26 子网可用 62 个地址（<code>subnet.py</code>）。前缀越长，子网越小；/32 就是单个地址。CIDR 取代了早期按 A、B、C 类固定划分的方式，让地址块可以按需切分，也让多个连续的小块能合并成一个大前缀对外宣告（<b>路由聚合</b>），大大减小了路由表。</p>
+<table>
+  <thead><tr><th>地址块</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td>10.0.0.0/8、172.16.0.0/12、192.168.0.0/16</td><td><b>私有地址</b>：只在内部网络使用，不在公网上路由，需要经过 NAT 访问互联网</td></tr>
+    <tr><td>127.0.0.0/8</td><td><b>环回地址</b>：发给本机，127.0.0.1 即 localhost</td></tr>
+    <tr><td>169.254.0.0/16</td><td>链路本地地址：没有 DHCP 时操作系统自动分配</td></tr>
+    <tr><td>100.64.0.0/10</td><td>运营商级 NAT 使用的共享地址</td></tr>
+    <tr><td>255.255.255.255</td><td>本地网络广播</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2>IP 数据报</h2>
+<div class="key">IPv4 首部通常 20 字节。最重要的字段：<b>源地址</b>和<b>目的地址</b>；<b>TTL</b>（生存时间），每经过一台路由器减 1，减到 0 就丢弃，防止包在路由环路中永远打转；<b>协议</b>字段说明载荷交给哪个上层协议（6 是 TCP，17 是 UDP，1 是 ICMP）。每台路由器都要修改 TTL，所以也要重新计算<b>首部校验和</b>。</div>
+<div class="viz" id="viz-iphdr">
+  <p class="viz-title">IPv4 首部</p>
+  <p class="viz-hint">每行 32 位。点击字段查看说明。</p>
+</div>
+<p>每条链路能承载的最大包长叫 <b>MTU</b>（以太网是 1500 字节）。IPv4 包比下一条链路的 MTU 大时，路由器可以把它<b>分片</b>，各个分片独立传输，到目的主机再重组。标识、标志、片偏移三个字段就是为此设计的。</p>
+<div class="viz" id="viz-frag">
+  <p class="viz-title">一个 4000 字节的数据报经过小 MTU 链路</p>
+  <p class="viz-hint">首部 20 字节，数据 3980 字节。片偏移以 8 字节为单位，所以除最后一片外，每片数据长度必须是 8 的倍数。</p>
+</div>
+<p>分片代价很高：任何一片丢失，整个数据报都要重传；中间设备也难以处理不带端口号的后续分片。所以现代系统尽量避免分片：发送方设置“不分片”（DF）标志，遇到过小的链路时路由器丢包并返回一个 ICMP 消息告知 MTU，发送方据此减小包长——这叫<b>路径 MTU 发现</b>。IPv6 干脆禁止路由器分片。</p>
+</section>
+
+<section class="sec">
+<h2>最长前缀匹配</h2>
+<div class="key">转发表不可能为每个地址列一行，它存的是<b>前缀</b>。一个目的地址可能同时匹配好几个前缀，路由器选择<b>最长</b>（最具体）的那个。这使得“大块走默认路线、其中某一小块走特殊路线”的规则可以自然地共存：<code>0.0.0.0/0</code> 匹配一切，是<b>默认路由</b>。</div>
+<div class="viz" id="viz-lpm">
+  <p class="viz-title">查转发表</p>
+  <p class="viz-hint">输入目的地址或点击预设。每一行只比较前缀长度那么多位；绿色表示这些位都相同，红色是第一个不同的位。</p>
+</div>
+<pre data-lang="python" data-title="longest_prefix.py（节选）">
+routes = [('0.0.0.0/0', 'default'), ('10.0.0.0/8', 'internal'),
+          ('10.1.2.0/24', 'local-gateway')]
+target = ipaddress.ip_address('10.1.2.9')
+matches = [(ipaddress.ip_network(prefix), hop) for prefix, hop in routes
+           if target in ipaddress.ip_network(prefix)]       # 三条都匹配
+network, hop = max(matches, key=lambda item: item[0].prefixlen)
+# 结果：10.1.2.0/24 local-gateway
+</pre>
+<p>骨干路由器的转发表有近百万条前缀，每秒要查上亿次，逐行比较根本来不及。实际实现使用前缀树（trie）的压缩变体，或者专用硬件 <b>TCAM</b>（三态内容寻址存储器），一个时钟周期就能并行比较所有表项。</p>
+</section>
+
+<section class="sec">
+<h2>路由算法</h2>
+<div class="key">把网络看成带权图，路由就是求最短路径。两类经典算法：<b>链路状态</b>（如 OSPF）——每台路由器向全网广播自己的链路，人人都拥有完整的拓扑图，各自运行 <b>Dijkstra</b> 算法；<b>距离向量</b>（如 RIP）——每台路由器只告诉邻居“我到各个目的地的距离”，按 <b>Bellman-Ford</b> 方程 D<sub>x</sub>(y) = min<sub>v</sub>{ c(x,v) + D<sub>v</sub>(y) } 反复更新，直到收敛。</div>
+<div class="viz" id="viz-dij">
+  <p class="viz-title">从 u 出发运行 Dijkstra</p>
+  <p class="viz-hint">单步执行。每一步把距离最小的未确定节点加入集合 N′（绿色），并更新它的邻居。橙色边构成最短路径树。</p>
+</div>
+<p>距离向量算法不需要全局信息，但有一个著名的缺陷：<b>好消息传得快，坏消息传得慢</b>。下面的三个路由器 x、y、z 中，c(x,y) = 4、c(y,z) = 1、c(x,z) = 50，起初 y 到 x 的距离是 4，z 经过 y 到 x 的距离是 5。现在 x–y 链路的费用突然改变：</p>
+<div class="viz" id="viz-dv">
+  <p class="viz-title">距离向量的计数到无穷</p>
+  <p class="viz-hint">y 和 z 轮流根据对方的通告更新自己到 x 的距离。</p>
+</div>
+<p>链路状态与距离向量的对比：链路状态收敛快、不会出现计数到无穷，但每台路由器要存储全网拓扑、广播开销较大；距离向量实现简单、只与邻居通信，但收敛慢、可能出现暂时的路由环路。企业和运营商内部最常用的是链路状态协议 OSPF 和 IS-IS。</p>
+</section>
+
+<section class="sec">
+<h2>互联网的路由：自治系统与 BGP</h2>
+<div class="key">互联网由约 7 万多个<b>自治系统</b>（AS）组成，每个 AS 是一个由单一机构管理的网络（运营商、大学、云服务商），有一个全球唯一的 AS 号。AS 内部自选路由协议（如 OSPF）；AS 之间统一使用 <b>BGP</b>。BGP 是<b>路径向量</b>协议：宣告一个前缀时附带完整的 <b>AS 路径</b>，既能检测环路，又让每个 AS 可以按自己的<b>策略</b>（而不只是距离）选择路线。</div>
+<div class="viz" id="viz-bgp">
+  <p class="viz-title">AS 500 要把流量送到 203.0.113.0/24</p>
+  <p class="viz-hint">AS 100 宣告了这个前缀，宣告沿着 AS 之间的连接传播。切换 AS 500 的选路方式。</p>
+</div>
+<p>BGP 的选择首先看<b>本地偏好</b>，体现的是商业关系：经过客户的路线能赚钱，经过对等伙伴的路线免费，经过上游提供商的路线要付费。AS 路径长度只是其后的判断依据之一。这也意味着互联网上的实际路径常常不是最短的。</p>
+<div class="warn">BGP 默认信任邻居的宣告。2008 年，一个运营商错误地宣告了 YouTube 地址块中一个更具体的前缀，由于最长前缀匹配，全球大量流量被引向了它，YouTube 中断了约两个小时。现在 RPKI 等机制用数字签名验证“谁有权宣告哪个前缀”。</div>
+</section>
+
+<section class="sec">
+<h2>NAT 与 DHCP</h2>
+<div class="key">IPv4 只有约 43 亿个地址，早已分配完毕。<b>NAT</b>（网络地址转换）让一个家庭或公司的所有设备共用一个公网 IP：路由器把出去的包的源地址和端口改写成自己的公网地址和一个新端口，并在 <b>NAT 表</b>中记下映射；回来的包按表改写回去。设备的私有地址则通常由 <b>DHCP</b> 自动分配。</div>
+<div class="viz" id="viz-nat">
+  <p class="viz-title">家庭路由器的 NAT</p>
+  <p class="viz-hint">单步观察包头的改写和 NAT 表的变化。</p>
+</div>
+<p>NAT 的副作用是外部主机不能主动连接内部设备：没有出站流量建立的映射，入站的包无处可去。这在客观上起到了防火墙的作用，但也让 P2P 应用（视频通话、联机游戏）必须借助“打洞”技术或中继服务器。家用路由器上的“端口转发”就是手工添加一条静态映射。</p>
+<div class="viz" id="viz-dhcp">
+  <p class="viz-title">DHCP：新设备接入时的四步</p>
+  <p class="viz-hint">设备刚连上网络，连自己的 IP 地址都没有，所以前两步都用广播。</p>
+</div>
+<p>DHCP 除了分配 IP 地址，还会告诉设备子网掩码、<b>默认网关</b>（第一跳路由器）和 DNS 服务器的地址——这正是一台设备上网所需的全部网络层配置。地址是<b>租用</b>的，到期前设备要续租，否则地址会被收回分给别人。</p>
+</section>
+
+<section class="sec">
+<h2>ICMP 与 IPv6</h2>
+<div class="key"><b>ICMP</b> 是网络层的“控制消息”协议，封装在 IP 包里，用于报告错误和诊断：目的不可达、TTL 超时、需要分片……<code>ping</code> 发送 ICMP 回显请求，<code>traceroute</code> 则巧妙地利用 TTL 超时消息找出路径上的每一台路由器。<b>IPv6</b> 把地址扩展到 128 位，并简化了首部。</div>
+<div class="viz" id="viz-trace">
+  <p class="viz-title">traceroute 是怎样工作的</p>
+  <p class="viz-hint">依次发送 TTL = 1, 2, 3, … 的探测包。单步观察每个探测包在哪里“死掉”，谁回报了消息。</p>
+</div>
+<p>IPv6 地址写成 8 组 16 位的十六进制数，用冒号分隔。为了书写方便，每组的前导 0 可以省略，连续的全 0 组可以用 <code>::</code> 代替（只能用一次）。</p>
+<div class="viz" id="viz-v6">
+  <p class="viz-title">IPv6 地址的压缩与展开</p>
+  <p class="viz-hint">输入一个 IPv6 地址（完整或压缩形式都可以）。</p>
+</div>
+<p>IPv6 的主要变化：地址空间大到可以给每台设备分配全局地址，不再需要 NAT；首部固定 40 字节，去掉了校验和与分片字段，路由器处理更快；用“流标签”标识同一数据流。从 IPv4 到 IPv6 的过渡已经持续了二十多年：大多数系统同时运行两套协议（<b>双栈</b>），或者把 IPv6 包封装在 IPv4 包里穿过只支持 IPv4 的网络（<b>隧道</b>）。目前全球访问 Google 的流量中约有一半使用 IPv6。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>转发与路由</b>数据平面逐跳查表转发；控制平面计算路径、填写转发表。</div>
+  <div><b>CIDR</b>a.b.c.d/n：前 n 位网络前缀；网络地址与广播地址不可分配。</div>
+  <div><b>IP 数据报</b>TTL 防环、协议字段指明上层；超过 MTU 要分片，现代系统用路径 MTU 发现。</div>
+  <div><b>最长前缀匹配</b>多个前缀同时匹配时选最具体的；/0 是默认路由。</div>
+  <div><b>路由算法</b>链路状态用 Dijkstra；距离向量用 Bellman-Ford，可能计数到无穷。</div>
+  <div><b>BGP</b>AS 之间的路径向量协议；按策略选路；默认信任，可能被劫持。</div>
+  <div><b>NAT 与 DHCP</b>多台设备共享公网地址；DHCP 自动配置地址、网关、DNS。</div>
+  <div><b>ICMP 与 IPv6</b>ping、traceroute 基于 ICMP；IPv6 128 位地址，首部更简单。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>子网 172.16.40.0/21 的子网掩码、地址范围、可分配主机数各是多少？172.16.47.200 在这个子网里吗？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>/21 的掩码为 255.255.248.0。第三个字节 40 = 00101000，前 5 位 00101 属于网络部分，后 3 位加上第四个字节共 11 位是主机部分。地址范围 172.16.40.0 – 172.16.47.255，共 2048 个地址，可分配 2046 个。172.16.47.200 的第三字节 47 = 00101111，前 5 位也是 00101，所以在子网内。</div></details></li>
+  <li><p>一个 IP 包的 TTL 为 64。它经过 10 台路由器到达目的主机时 TTL 是多少？如果网络中出现了两台路由器互相指向对方的环路，这个包最终会怎样？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>每台路由器减 1，到达时 TTL = 54。出现环路时包在两台路由器之间来回转发，每次 TTL 减 1，减到 0 时被丢弃，丢弃它的路由器向源主机发送 ICMP 超时消息。没有 TTL 的话，环路中的包会越积越多，最终耗尽链路带宽。</div></details></li>
+  <li><p>转发表：10.0.0.0/8 → A，10.1.0.0/16 → B，10.1.128.0/17 → C，0.0.0.0/0 → D。分别给出 10.1.200.5、10.1.100.5、10.2.0.1、11.0.0.1 的出口。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>10.1.200.5：第三字节 200 = 11001000，最高位为 1，匹配 10.1.128.0/17，出口 C。10.1.100.5：100 = 01100100，最高位为 0，不匹配 /17，最长匹配为 10.1.0.0/16，出口 B。10.2.0.1：只匹配 /8，出口 A。11.0.0.1：只匹配默认路由，出口 D。</div></details></li>
+  <li><p>一个 IP 数据报总长 3000 字节（首部 20 字节），要通过 MTU 为 1000 字节的链路。会分成几片？每片的数据长度、片偏移、MF 标志各是多少？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>数据共 2980 字节。每片首部 20 字节，最多能带 980 字节数据；但片偏移以 8 字节为单位，除最后一片外每片的数据长度必须是 8 的倍数，980 不是，只能取 976。于是分成 4 片：数据 976、976、976、52 字节，片偏移分别为 0、122、244、366（976 ÷ 8 = 122），前 3 片 MF = 1，最后一片 MF = 0。</div></details></li>
+  <li><p>家里的笔记本（192.168.1.10）通过 NAT 路由器（公网 203.0.113.7）访问网站时一切正常，但朋友无法直接连接你笔记本上运行的游戏服务器（端口 25565）。解释原因，并给出两种解决办法。<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>朋友只能连接你的公网地址 203.0.113.7:25565，但路由器的 NAT 表中没有这个端口的映射（映射只在内部主动发起连接时建立），于是入站的包被丢弃；私有地址 192.168.1.10 在公网上不可路由，朋友也无法直接使用。解决办法：(1) 在路由器上配置端口转发：203.0.113.7:25565 → 192.168.1.10:25565；(2) 借助双方都能主动连接的中继服务器，或使用 NAT 打洞技术。注意：如果运营商还有一层运营商级 NAT（你拿到的“公网”地址是 100.64.x.x），端口转发也无效。使用 IPv6 则可以直接分配全局地址，只需在防火墙上放行。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/ip_addresses.py">ip_addresses.py</a> <span class="muted">— 用 ipaddress 模块解析 IPv4 与 IPv6 地址</span></li>
+  <li><a href="代码示例/subnet.py">subnet.py</a> <span class="muted">— 子网的网络地址、广播地址与可用主机</span></li>
+  <li><a href="代码示例/longest_prefix.py">longest_prefix.py</a> <span class="muted">— 在多条匹配的路由中选出最长前缀</span></li>
+  <li><b>延伸</b> <span class="muted">— 《计算机网络：自顶向下方法》第 4、5 章；在自己的电脑上运行 <code>ip route</code>（Windows 用 <code>route print</code>）查看本机路由表，用 <code>traceroute</code>（Windows 用 <code>tracert</code>）观察到某个网站的路径；bgp.he.net 可以查询任意 AS 和前缀的 BGP 信息。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 294,
+    groups: [{ x: 196, y: 10, w: 656, h: 86, label: "数据平面：地址与转发" }, { x: 196, y: 104, w: 656, h: 86, label: "控制平面：路由" }, { x: 196, y: 198, w: 656, h: 86, label: "边缘与辅助" }],
+    nodes: [
+      { s: 1, x: 96, y: 156, t: "转发与路由", w: 160, cls: "accent" },
+      { s: 2, x: 320, y: 62, t: "IP 地址与 CIDR", w: 190 },
+      { s: 3, x: 530, y: 62, t: "IP 数据报", w: 170 },
+      { s: 4, x: 740, y: 62, t: "最长前缀匹配", w: 190, cls: "accent" },
+      { s: 5, x: 320, y: 156, t: "路由算法", w: 190, cls: "accent" },
+      { s: 6, x: 530, y: 156, t: "自治系统与 BGP", w: 170 },
+      { s: 7, x: 320, y: 250, t: "NAT 与 DHCP", w: 190 },
+      { s: 8, x: 530, y: 250, t: "ICMP 与 IPv6", w: 170 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 1, b: 5 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 5, b: 6 }, { a: 7, b: 8 }]
+  });
+
+  /* 4.1 逐跳转发 */
+  (function () {
+    const host = V.$("#viz-fwd");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 370);
+    const P = { A: [60, 140], R1: [220, 140], R2: [420, 60], R4: [420, 220], R3: [620, 140], B: [740, 140] };
+    const L = [["A", "R1"], ["R1", "R2"], ["R1", "R4"], ["R2", "R3"], ["R4", "R3"], ["R3", "B"]];
+    let broken = false;
+    function steps() {
+      const T = {
+        A: [["10.0.1.0/24", "直连"], ["0.0.0.0/0", "默认网关 R1"]],
+        R1: [["10.0.1.0/24", "直连 → A"], ["10.0.3.0/24", broken ? "下一跳 R4" : "下一跳 R2"], ["0.0.0.0/0", "下一跳 R4"]],
+        R2: [["10.0.1.0/24", "下一跳 R1"], ["10.0.3.0/24", "下一跳 R3"]],
+        R4: [["10.0.1.0/24", "下一跳 R1"], ["10.0.3.0/24", "下一跳 R3"], ["0.0.0.0/0", "上游 ISP"]],
+        R3: [["10.0.1.0/24", broken ? "下一跳 R4" : "下一跳 R2"], ["10.0.3.0/24", "直连 → B"]]
+      };
+      const path = broken ? ["A", "R1", "R4", "R3", "B"] : ["A", "R1", "R2", "R3", "B"];
+      const hitRow = { A: 1, R1: 1, R2: 1, R4: 1, R3: 1 };
+      const res = path.slice(0, -1).map((n, k) => ({ at: n, nxt: path[k + 1], table: T[n], hit: hitRow[n], path, text:
+        n === "A" ? "目的 10.0.3.9 不在 A 自己的子网 10.0.1.0/24 内，于是交给默认网关 R1。" :
+        n === "R3" ? "R3 发现 10.0.3.9 就在自己直连的子网里，直接交给 B（还需要用 ARP 查出 B 的 MAC 地址，见第 5 章）。" :
+        `${n} 查转发表：10.0.3.9 匹配 10.0.3.0/24，交给${n === "R1" && broken ? "R4（R1–R2 链路已断，路由协议重新计算了路径）" : "下一跳 " + path[k + 1]}。路由器只看目的地址，不关心这个包从哪里来。` }));
+      res.push({ at: "B", path, text: "到达 B。一共经过 3 台路由器，每台只做了一次本地查表。" + (broken ? "链路断开后，转发表被控制平面更新，数据平面的查表过程完全不变。" : "") });
+      return res;
+    }
+    const st = V.stepper(host, { steps: steps(), auto: 1600, render(S) {
+      V.clear(svg);
+      L.forEach(([a, b]) => {
+        const dead = broken && a === "R1" && b === "R2";
+        const used = S.nxt && ((S.at === a && S.nxt === b) || (S.at === b && S.nxt === a));
+        V.line(svg, P[a][0], P[a][1], P[b][0], P[b][1], used ? "hl" : dead ? "bad dash" : "thin");
+        if (dead) V.text(svg, (P[a][0] + P[b][0]) / 2, (P[a][1] + P[b][1]) / 2 - 4, "✕ 断开", "xs b");
+      });
+      if (S.nxt) V.arrow(svg, P[S.at][0], P[S.at][1], P[S.nxt][0], P[S.nxt][1], { cls: "hl" });
+      Object.entries(P).forEach(([n, [x, y]]) => {
+        const isHost = n === "A" || n === "B";
+        V.box(svg, x - (isHost ? 44 : 34), y - 20, isHost ? 88 : 68, 40, { label: isHost ? "主机 " + n : n, sub: n === "A" ? "10.0.1.5" : n === "B" ? "10.0.3.9" : "", cls: n === S.at ? "hl" : S.path.indexOf(n) >= 0 && S.path.indexOf(n) < S.path.indexOf(S.at) ? "ok" : isHost ? "violet" : "info", labelCls: "sm b", subCls: "xs mono" });
+      });
+      if (S.table) {
+        V.text(svg, 60, 276, S.at + " 的转发表", "xs b mute", "start");
+        S.table.forEach(([p, h], k) => {
+          const y = 288 + k * 26;
+          V.rect(svg, 60, y, 420, 24, k === S.hit ? "hl" : "fill", 4);
+          V.text(svg, 76, y + 12, p, "sm mono", "start"); V.text(svg, 260, y + 12, h, "sm", "start");
+        });
+        V.text(svg, 510, 300, "目的地址 10.0.3.9", "sm b", "start");
+        V.text(svg, 510, 324, "→ 命中 " + S.table[S.hit][0], "sm", "start");
+      }
+    } });
+    V.seg(row, [["0", "R1–R2 链路正常"], ["1", "R1–R2 链路断开"]], "0", v => { broken = v === "1"; st.setSteps(steps()); });
+  })();
+
+  /* 4.2 子网计算器 */
+  (function () {
+    const host = V.$("#viz-cidr");
+    const row = V.controls(host);
+    let addr = "192.168.10.37", p = 26;
+    const svg = V.svg(host, 790, 196);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    V.input(row, "地址", addr, v => { addr = v.trim(); draw(); }, { style: "width:150px" });
+    V.slider(row, "前缀长度 /", 0, 32, p, 1, v => { p = v; draw(); });
+    const parse = s => { const m = s.split("."); if (m.length !== 4 || m.some(x => !/^\d{1,3}$/.test(x) || +x > 255)) return null; return m.reduce((a, x) => a * 256 + +x, 0); };
+    const fmt = n => [24, 16, 8, 0].map(s => Math.floor(n / 2 ** s) % 256).join(".");
+    const bitsOf = n => V.range(32).map(i => Math.floor(n / 2 ** (31 - i)) % 2);
+    function draw() {
+      V.clear(svg);
+      const n = parse(addr);
+      if (n === null) { V.text(svg, 395, 90, "请输入形如 192.168.10.37 的 IPv4 地址", "sm mute"); out.innerHTML = "地址格式不正确。"; return; }
+      const size = 2 ** (32 - p), net = Math.floor(n / size) * size, bc = net + size - 1, mask = 2 ** 32 - size;
+      const rows = [["地址", n], ["子网掩码", mask], ["网络地址", net], ["广播地址", bc]];
+      const X0 = 160, CW = 18, gx = i => X0 + i * CW + Math.floor(i / 8) * 10;
+      V.range(4).forEach(o => V.text(svg, gx(o * 8) + 4 * CW - 2, 12, "第 " + (o + 1) + " 字节", "xs mute"));
+      rows.forEach(([lab, v], r) => {
+        const y = 24 + r * 42;
+        V.text(svg, X0 - 14, y + 10, lab, "xs b", "end");
+        V.text(svg, X0 - 14, y + 26, fmt(v), "xs mono mute", "end");
+        bitsOf(v).forEach((b, i) => {
+          V.rect(svg, gx(i), y, CW - 2, 32, i < p ? "info" : "yellow", 3);
+          V.text(svg, gx(i) + CW / 2 - 1, y + 16, b, "xs mono");
+        });
+      });
+      if (p > 0 && p < 32) { const x = gx(p) - (p % 8 === 0 ? 6 : 1); V.line(svg, x, 20, x, 192, "hl"); }
+      const hosts = p >= 31 ? (p === 32 ? 1 : 2) : size - 2;
+      out.innerHTML = `${fmt(net)}/${p}：共 <b>${size.toLocaleString()}</b> 个地址，可分配给主机 <b>${hosts.toLocaleString()}</b> 个` +
+        (p < 31 ? `（${fmt(net + 1)} – ${fmt(bc - 1)}）。网络地址 ${fmt(net)}，广播地址 ${fmt(bc)}。` : p === 31 ? "（/31 用于点对点链路，两端各一个地址）。" : "（单个主机）。") +
+        ` 判断某地址是否在子网内：把它和掩码按位与，看结果是否等于网络地址。`;
+    }
+    draw();
+  })();
+
+  /* 4.3 IPv4 首部 */
+  (function () {
+    const host = V.$("#viz-iphdr");
+    const svg = V.svg(host, 790, 314);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const F = [
+      [0, 0, 4, "版本", "IPv4 为 4，IPv6 为 6。路由器据此决定如何解析后面的内容。"],
+      [0, 4, 8, "首部长度", "以 4 字节为单位，通常为 5（20 字节）；有选项时更长。"],
+      [0, 8, 16, "区分服务", "前 6 位 DSCP 标记服务等级（如语音优先），后 2 位 ECN 用于显式拥塞通知：路由器可以打标记代替丢包。"],
+      [0, 16, 32, "总长度", "整个数据报（首部 + 数据）的字节数，最大 65535。"],
+      [1, 0, 16, "标识", "同一个数据报的所有分片具有相同的标识，接收方据此把分片重新组装。"],
+      [1, 16, 19, "标志", "DF（不分片）和 MF（后面还有分片）。设置了 DF 的包太大时，路由器丢弃它并返回 ICMP 消息。"],
+      [1, 19, 32, "片偏移", "这个分片的数据在原数据报中的位置，以 8 字节为单位。"],
+      [2, 0, 8, "TTL", "生存时间。每经过一台路由器减 1，为 0 时丢弃并发送 ICMP 超时消息。常见初值 64 或 128。"],
+      [2, 8, 16, "协议", "载荷属于哪个上层协议：1 = ICMP、6 = TCP、17 = UDP。相当于网络层的“端口号”。"],
+      [2, 16, 32, "首部校验和", "只覆盖首部。因为 TTL 每跳都变，每台路由器都要重新计算。IPv6 去掉了这个字段。"],
+      [3, 0, 32, "源 IP 地址", "发送方的地址。一路上保持不变（经过 NAT 时除外）。"],
+      [4, 0, 32, "目的 IP 地址", "接收方的地址。路由器转发时只看这个字段。"],
+      [5, 0, 32, "选项（通常没有）", "记录路由、时间戳等，很少使用，许多路由器会把带选项的包放到慢速路径处理。"],
+      [6, 0, 32, "数据（TCP / UDP 报文段、ICMP 消息……）", "上层协议的数据，由“协议”字段说明是什么。"]
+    ];
+    let sel = 7;
+    const X0 = 90, BW = 19, RH = 40;
+    function draw() {
+      V.clear(svg);
+      [0, 8, 16, 24, 31].forEach(b => V.text(svg, X0 + b * BW + BW / 2, 14, b, "xs mono mute"));
+      F.forEach(([r, a, b, name], i) => {
+        const g = V.box(svg, X0 + a * BW, 24 + r * RH, (b - a) * BW, RH, { label: name, cls: i === sel ? "hl" : r === 6 ? "ok" : r === 5 ? "ghost" : "info", labelCls: b - a < 8 ? "xs b" : "sm b" });
+        g.style.cursor = "pointer"; g.addEventListener("click", () => { sel = i; draw(); });
+      });
+      V.line(svg, X0 - 12, 24, X0 - 12, 24 + 5 * RH, "acc"); V.text(svg, X0 - 18, 24 + 2.5 * RH, "20 字节", "xs b", "end");
+      out.innerHTML = "<b>" + F[sel][3] + "</b>（" + (F[sel][2] - F[sel][1]) + " 位）：" + F[sel][4];
+    }
+    draw();
+  })();
+
+  /* 4.3b 分片 */
+  (function () {
+    const host = V.$("#viz-frag");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 170);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let mtu = 1500;
+    V.seg(row, [["1500", "MTU 1500（以太网）"], ["1000", "MTU 1000"], ["576", "MTU 576"]], "1500", v => { mtu = +v; draw(); });
+    const DATA = 3980;
+    function draw() {
+      V.clear(svg);
+      const per = Math.floor((mtu - 20) / 8) * 8, fr = [];
+      for (let off = 0; off < DATA; off += per) fr.push([off, Math.min(per, DATA - off)]);
+      const X0 = 40, W = 710, sc = W / DATA;
+      V.text(svg, X0, 14, "原数据报的数据部分（3980 字节）", "xs b mute", "start");
+      V.rect(svg, X0, 22, W, 26, "fill", 4);
+      fr.forEach(([o, l], k) => {
+        const x = X0 + o * sc, w = l * sc;
+        V.line(svg, x, 22, x, 48, "thin");
+        V.rect(svg, x + 2, 78, w - 4, 70, k % 2 ? "violet" : "info", 6);
+        V.text(svg, x + w / 2, 92, "分片 " + (k + 1), "xs b");
+        V.text(svg, x + w / 2, 108, "数据 " + l, "xs");
+        V.text(svg, x + w / 2, 122, "偏移 " + o / 8, "xs");
+        V.text(svg, x + w / 2, 136, "MF = " + (k < fr.length - 1 ? 1 : 0), "xs");
+        V.line(svg, x + w / 2, 48, x + w / 2, 76, "thin dash");
+      });
+      svg.setAttribute("viewBox", "0 0 790 156");
+      out.innerHTML = `每片最多 ${mtu} − 20 = ${mtu - 20} 字节数据，取 8 的倍数为 <b>${per}</b> 字节，共分成 <b>${fr.length}</b> 片。每片都带一个完整的 20 字节首部，标识相同；片偏移 = 数据起点 ÷ 8。` +
+        (mtu === 1000 ? " 注意 980 不是 8 的倍数，只能用 976。" : "");
+    }
+    draw();
+  })();
+
+  /* 4.4 最长前缀匹配 */
+  (function () {
+    const host = V.$("#viz-lpm");
+    const row = V.controls(host);
+    const pre = V.h("div", { style: "display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px" }); host.appendChild(pre);
+    const svg = V.svg(host, 790, 250);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const RT = [["0.0.0.0", 0, "默认路由 → ISP"], ["10.0.0.0", 8, "→ 内网核心"], ["10.1.0.0", 16, "→ 园区 A"], ["10.1.2.0", 24, "→ 本地网关"], ["10.1.2.128", 25, "→ 服务器区"]];
+    let dst = "10.1.2.9";
+    const inp = V.input(row, "目的地址", dst, v => { dst = v.trim(); draw(); }, { style: "width:150px" });
+    ["10.1.2.9", "10.1.2.200", "10.1.9.9", "10.200.0.1", "8.8.8.8"].forEach(a => V.button(pre, a, () => { dst = a; inp.value = a; draw(); }));
+    const parse = s => { const m = s.split("."); if (m.length !== 4 || m.some(x => !/^\d{1,3}$/.test(x) || +x > 255)) return null; return m.reduce((a, x) => a * 256 + +x, 0); };
+    const bitsOf = n => V.range(32).map(i => Math.floor(n / 2 ** (31 - i)) % 2);
+    function draw() {
+      V.clear(svg);
+      const n = parse(dst);
+      if (n === null) { V.text(svg, 395, 100, "请输入合法的 IPv4 地址", "sm mute"); out.innerHTML = "地址格式不正确。"; return; }
+      const X0 = 160, CW = 15, gx = i => X0 + i * CW + Math.floor(i / 8) * 6;
+      const db = bitsOf(n);
+      V.text(svg, X0 - 12, 22, "目的 " + dst, "xs b", "end");
+      db.forEach((b, i) => { V.rect(svg, gx(i), 10, CW - 2, 24, "violet", 2); V.text(svg, gx(i) + CW / 2 - 1, 22, b, "xs mono"); });
+      let best = -1;
+      const res = RT.map(([a, len], k) => {
+        const pb = bitsOf(parse(a)); let miss = -1;
+        for (let i = 0; i < len; i++) if (pb[i] !== db[i]) { miss = i; break; }
+        if (miss < 0) best = k;
+        return { pb, len, miss };
+      });
+      RT.forEach(([a, len, hop], k) => {
+        const y = 52 + k * 38, R = res[k];
+        if (k === best) V.rect(svg, 8, y - 5, 776, 34, "hl", 6);
+        V.text(svg, X0 - 12, y + 12, a + "/" + len, "xs mono b", "end");
+        if (len === 0) V.text(svg, X0, y + 12, "（0 位，不比较，任何地址都匹配）", "xs mute", "start");
+        for (let i = 0; i < len; i++) {
+          const cls = R.miss < 0 || i < R.miss ? "ok" : i === R.miss ? "bad" : "fill";
+          V.rect(svg, gx(i), y, CW - 2, 24, cls, 2); V.text(svg, gx(i) + CW / 2 - 1, y + 12, R.pb[i], "xs mono");
+        }
+        const match = R.miss < 0;
+        V.text(svg, 676, y + 12, match ? (k === best ? "✓ 最长匹配" : "✓ 匹配") : "✗ 不匹配", match ? "xs b" : "xs mute", "start");
+      });
+      out.innerHTML = `${dst} 共匹配 ${res.filter(r => r.miss < 0).length} 条前缀，最长的是 <b>${RT[best][0]}/${RT[best][1]}</b>，转发方向：<b>${RT[best][2].replace("→ ", "")}</b>。`;
+    }
+    draw();
+  })();
+
+  /* 4.5 Dijkstra */
+  (function () {
+    const host = V.$("#viz-dij");
+    const svg = V.svg(host, 790, 270);
+    const tbl = V.h("table", { class: "tbl center", style: "margin-top:8px;font-size:13.5px" }); host.appendChild(tbl);
+    const NP = { u: [70, 135], v: [230, 45], w: [450, 45], x: [230, 225], y: [450, 225], z: [610, 135] };
+    const E = [["u", "v", 2], ["u", "x", 1], ["u", "w", 5], ["v", "x", 2], ["v", "w", 3], ["x", "w", 3], ["x", "y", 1], ["w", "y", 1], ["w", "z", 5], ["y", "z", 2]];
+    const others = ["v", "w", "x", "y", "z"];
+    const cost = (a, b) => { const e = E.find(e => (e[0] === a && e[1] === b) || (e[0] === b && e[1] === a)); return e ? e[2] : Infinity; };
+    const steps = [];
+    (function run() {
+      const D = {}, P = {}, N = ["u"];
+      others.forEach(n => { D[n] = cost("u", n); P[n] = D[n] < Infinity ? "u" : null; });
+      steps.push({ N: N.slice(), D: { ...D }, P: { ...P }, added: "u", changed: others.filter(n => D[n] < Infinity), text: "初始化：N′ = {u}。u 的邻居 v、w、x 的距离就是直连费用，y、z 暂时不可达（∞）。" });
+      while (N.length < 6) {
+        const cand = others.filter(n => !N.includes(n)).sort((a, b) => D[a] - D[b] || a.localeCompare(b));
+        const m = cand[0]; N.push(m);
+        const changed = [];
+        others.filter(n => !N.includes(n)).forEach(n => { const c = D[m] + cost(m, n); if (c < D[n]) { D[n] = c; P[n] = m; changed.push(n); } });
+        steps.push({ N: N.slice(), D: { ...D }, P: { ...P }, added: m, changed, text: `未确定节点中 ${m} 的距离最小（${D[m]}），把它加入 N′，它的最短距离就此确定。` + (changed.length ? "经过 " + m + " 更新了：" + changed.map(n => `${n} → ${D[n]}`).join("、") + "。" : "没有邻居因此变得更近。") });
+      }
+      const nh = n => { let c = n; while (P[c] !== "u") c = P[c]; return c; };
+      steps[steps.length - 1].text += " 全部确定。u 的转发表：" + others.map(n => `${n} → 下一跳 ${nh(n)}`).join("，") + "。";
+    })();
+    V.stepper(host, { steps, auto: 1800, render(S, i) {
+      V.clear(svg);
+      const tree = new Set(S.N.filter(n => n !== "u").map(n => [n, S.P[n]].sort().join("")));
+      E.forEach(([a, b, c]) => {
+        const [x1, y1] = NP[a], [x2, y2] = NP[b];
+        const on = tree.has([a, b].sort().join(""));
+        V.line(svg, x1, y1, x2, y2, on ? "hl" : "thin");
+        const mx = (x1 + x2) / 2, my = (y1 + y2) / 2, dx = x2 - x1, dy = y2 - y1, L = Math.hypot(dx, dy);
+        V.text(svg, mx - dy / L * 11, my + dx / L * 11, c, "sm b");
+      });
+      Object.entries(NP).forEach(([n, [x, y]]) => {
+        const inN = S.N.includes(n);
+        V.circle(svg, x, y, 22, n === S.added ? "hl" : inN ? "ok" : S.changed.includes(n) ? "yellow" : "fill");
+        V.text(svg, x, y, n, "sm b");
+        if (n !== "u") V.text(svg, x, y + (y < 135 ? -32 : 36), S.D[n] === Infinity ? "∞" : S.D[n] + "（经 " + S.P[n] + "）", inN ? "xs b" : "xs mute");
+      });
+      V.text(svg, 680, 40, "N′ =", "xs b mute", "start");
+      V.text(svg, 680, 60, "{" + S.N.join(", ") + "}", "sm b mono", "start");
+      V.text(svg, 680, 100, "黄色：本步距离", "xs mute", "start");
+      V.text(svg, 680, 116, "被更新的节点", "xs mute", "start");
+      tbl.innerHTML = "<thead><tr><th>步骤</th><th>N′</th>" + others.map(n => `<th>D(${n}), p(${n})</th>`).join("") + "</tr></thead><tbody>" +
+        steps.slice(0, i + 1).map((s, k) => `<tr${k === i ? ' style="background:var(--hl-bg,rgba(255,170,60,.15))"' : ""}><td>${k}</td><td>${s.N.join("")}</td>` +
+          others.map(n => { const prevIn = k > 0 && steps[k - 1].N.includes(n); return `<td>${prevIn ? "" : s.D[n] === Infinity ? "∞" : s.D[n] + ", " + s.P[n]}</td>`; }).join("") + "</tr>").join("") + "</tbody>";
+    } });
+  })();
+
+  /* 4.5b 距离向量 */
+  (function () {
+    const host = V.$("#viz-dv");
+    const row = V.controls(host);
+    const out = V.h("div", { class: "viz-out" });
+    let mode = "bad";
+    V.seg(row, [["good", "x–y 费用降为 1（好消息）"], ["bad", "x–y 费用升为 60（坏消息）"], ["pr", "坏消息 + 毒性逆转"]], mode, v => { mode = v; draw(); });
+    const ch = V.chart(host, { w: 790, h: 260, margin: { r: 20 }, endLabels: false, x: { min: 0, max: 50, label: "更新轮次", name: "第", ticks: [0, 10, 20, 30, 40, 50], tipFmt: v => v + " 轮" }, y: { min: 0, max: 60, label: "到 x 的距离", ticks: [0, 10, 20, 30, 40, 50, 60] } });
+    host.appendChild(out);
+    function draw() {
+      const cxy = mode === "good" ? 1 : 60, cxz = 50, cyz = 1;
+      let Dy = 4, Dz = 5, viaZ = false; // y 当前是否经 z
+      let zViaY = true;
+      const Y = [[0, Dy]], Z = [[0, Dz]];
+      let k = 0, stable = 0;
+      while (k < 50 && stable < 2) {
+        k++;
+        if (k % 2 === 1) { // y 更新
+          const zAdv = mode === "pr" && zViaY ? Infinity : Dz;
+          const n = Math.min(cxy, cyz + zAdv); viaZ = cyz + zAdv < cxy;
+          stable = n === Dy ? stable + 1 : 0; Dy = n;
+        } else { // z 更新
+          const yAdv = mode === "pr" && viaZ ? Infinity : Dy;
+          const n = Math.min(cxz, cyz + yAdv); zViaY = cyz + yAdv < cxz;
+          stable = n === Dz ? stable + 1 : 0; Dz = n;
+        }
+        Y.push([k, Dy]); Z.push([k, Dz]);
+      }
+      ch.update([{ name: "y 到 x 的距离 D_y(x)", slot: 1, pts: Y }, { name: "z 到 x 的距离 D_z(x)", slot: 2, pts: Z }]);
+      out.innerHTML = mode === "good" ? `费用下降后，y 立刻把自己的距离改为 1，z 下一轮就更新为 2，<b>${k - 2} 轮</b>内收敛。`
+        : mode === "bad" ? `y 发现直连费用变成 60，但 z 曾通告“我到 x 只要 5”——y 不知道 z 的这条路正是经过自己的，于是选择经 z，距离 6。两者轮流抬价，每轮只涨一点，直到第 <b>${k - 2}</b> 轮才收敛到 y = 51、z = 50。在此期间，发往 x 的包在 y 和 z 之间来回兜圈。如果没有 50 这条备用链路，就会一直数到无穷。`
+        : `毒性逆转：z 经过 y 到达 x，所以 z 向 y 通告“我到 x 的距离是 ∞”。y 就不会再走回头路，<b>${k - 2} 轮</b>内收敛。但这只能解决两个节点之间的环路，三个以上节点的环路仍可能计数到无穷。`;
+    }
+    draw();
+  })();
+
+  /* 4.6 BGP */
+  (function () {
+    const host = V.$("#viz-bgp");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 330);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let mode = "short";
+    V.seg(row, [["short", "选最短 AS 路径"], ["pref", "本地偏好：优先走对等伙伴"], ["hijack", "AS 666 宣告了更具体的前缀"]], mode, v => { mode = v; draw(); });
+    const N = { 100: [100, 160, "AS 100", "203.0.113.0/24 的所有者"], 200: [380, 60, "AS 200", "我们的上游提供商（付费）"], 300: [290, 270, "AS 300", ""], 400: [530, 270, "AS 400", "我们的对等伙伴（免费）"], 500: [690, 160, "AS 500", "我们"], 666: [690, 300, "AS 666", "攻击者 / 配置错误"] };
+    const LK = [[100, 200], [100, 300], [300, 400], [200, 500], [400, 500]];
+    function draw() {
+      V.clear(svg);
+      const lks = mode === "hijack" ? LK.concat([[666, 400]]) : LK;
+      const route = mode === "short" ? [500, 200, 100] : mode === "pref" ? [500, 400, 300, 100] : [500, 400, 666];
+      const on = new Set(); for (let i = 0; i + 1 < route.length; i++) on.add([route[i], route[i + 1]].sort().join("-"));
+      lks.forEach(([a, b]) => V.line(svg, N[a][0], N[a][1], N[b][0], N[b][1], on.has([a, b].sort().join("-")) ? "hl" : "thin"));
+      Object.entries(N).forEach(([k, [x, y, t, sub]]) => {
+        if (k === "666" && mode !== "hijack") return;
+        V.box(svg, x - 70, y - 24, 140, 48, { label: t, sub, cls: k === "500" ? "accent" : k === "100" ? "ok" : k === "666" ? "bad" : route.includes(+k) ? "yellow" : "fill", labelCls: "sm b", subCls: "xs" });
+      });
+      V.text(svg, 560, 78, "宣告 203.0.113.0/24", "xs", "middle");
+      V.text(svg, 560, 94, "AS 路径 [200 100]", "xs b", "middle");
+      V.text(svg, 650, 222, "宣告 203.0.113.0/24", "xs", "start");
+      V.text(svg, 650, 238, "AS 路径 [400 300 100]", "xs b", "start");
+      if (mode === "hijack") { V.text(svg, 650, 256, "以及 /25，路径 [400 666]", "xs b", "start"); V.text(svg, 600, 312, "宣告 203.0.113.0/25 [666]", "xs b", "end"); }
+      out.innerHTML = mode === "short" ? "AS 500 收到两条通往 203.0.113.0/24 的路线：[200 100] 和 [400 300 100]。在没有其他偏好时选择 AS 路径较短的，经 AS 200 转发。AS 路径还能防环：如果某 AS 在路径中看到了自己的编号，就丢弃这条宣告。"
+        : mode === "pref" ? "AS 500 给经过对等伙伴 AS 400 的路线设置了更高的<b>本地偏好</b>：走 AS 200 要按流量付费，走 AS 400 不花钱。于是即使 AS 路径更长，也选择 [400 300 100]。商业策略优先于路径长度。"
+        : "AS 666 宣告了 203.0.113.0/25，经 AS 400 传播到 AS 500。由于<b>最长前缀匹配</b>，发往 203.0.113.0–127 的流量都会选择这条更具体的路线，被送到 AS 666——这就是<b>前缀劫持</b>。BGP 本身无法验证 AS 666 是否有权宣告这个前缀。";
+    }
+    draw();
+  })();
+
+  /* 4.7 NAT */
+  (function () {
+    const host = V.$("#viz-nat");
+    const svg = V.svg(host, 790, 330);
+    const steps = [
+      { at: "h1", hdr: ["192.168.1.10:51000", "93.184.215.14:443"], tbl: [], text: "笔记本（192.168.1.10）用临时端口 51000 访问网站。源地址是私有地址，在公网上无法路由。" },
+      { at: "wan", hdr: ["203.0.113.7:40001", "93.184.215.14:443"], tbl: [["203.0.113.7:40001", "192.168.1.10:51000"]], hl: 0, text: "路由器把源地址改写为自己的公网地址，并分配一个新端口 40001，在 NAT 表中记下对应关系。IP 和 TCP 的校验和也要随之重新计算。" },
+      { at: "h2", hdr: ["192.168.1.11:51000", "93.184.215.14:443"], tbl: [["203.0.113.7:40001", "192.168.1.10:51000"]], text: "手机（192.168.1.11）恰好也用了端口 51000 访问同一个网站。" },
+      { at: "wan", hdr: ["203.0.113.7:40002", "93.184.215.14:443"], tbl: [["203.0.113.7:40001", "192.168.1.10:51000"], ["203.0.113.7:40002", "192.168.1.11:51000"]], hl: 1, text: "路由器为它分配另一个公网端口 40002。从服务器看来，两个连接都来自 203.0.113.7，只是端口不同。一个公网地址理论上可以同时支持约 6 万个连接。" },
+      { at: "srv", back: true, hdr: ["93.184.215.14:443", "203.0.113.7:40001"], tbl: [["203.0.113.7:40001", "192.168.1.10:51000"], ["203.0.113.7:40002", "192.168.1.11:51000"]], hl: 0, text: "服务器回复，目的地址是 203.0.113.7:40001。路由器查 NAT 表……" },
+      { at: "h1", back: true, hdr: ["93.184.215.14:443", "192.168.1.10:51000"], tbl: [["203.0.113.7:40001", "192.168.1.10:51000"], ["203.0.113.7:40002", "192.168.1.11:51000"]], hl: 0, text: "……把目的地址改写回 192.168.1.10:51000，交给笔记本。笔记本完全不知道 NAT 的存在。" },
+      { at: "drop", back: true, hdr: ["198.51.100.66:50123", "203.0.113.7:22"], tbl: [["203.0.113.7:40001", "192.168.1.10:51000"], ["203.0.113.7:40002", "192.168.1.11:51000"]], text: "外部主机主动连接 203.0.113.7 的 22 端口。NAT 表中没有这个端口的映射，路由器不知道该交给谁，只能丢弃。" }
+    ];
+    const POS = { h1: [110, 70], h2: [110, 200], lan: [330, 135], wan: [430, 135], srv: [690, 135], drop: [470, 135] };
+    V.stepper(host, { steps, auto: 2000, render(S) {
+      V.clear(svg);
+      V.rect(svg, 20, 14, 300, 244, "region", 12); V.text(svg, 32, 30, "家庭网络 192.168.1.0/24（私有）", "xs b mute", "start");
+      V.rect(svg, 470, 14, 300, 244, "region", 12); V.text(svg, 482, 30, "互联网", "xs b mute", "start");
+      V.box(svg, 50, 46, 140, 48, { label: "笔记本", sub: "192.168.1.10", cls: S.at === "h1" ? "hl" : "info", labelCls: "sm b", subCls: "xs mono" });
+      V.box(svg, 50, 176, 140, 48, { label: "手机", sub: "192.168.1.11", cls: S.at === "h2" ? "hl" : "info", labelCls: "sm b", subCls: "xs mono" });
+      V.box(svg, 330, 100, 100, 70, { label: "NAT 路由器", sub: "", cls: S.at === "wan" || S.hl != null && S.back ? "yellow" : "fill", labelCls: "sm b" });
+      V.text(svg, 380, 186, "内 192.168.1.1", "xs mono mute"); V.text(svg, 380, 202, "外 203.0.113.7", "xs mono mute");
+      V.box(svg, 610, 100, 140, 70, { label: "网站服务器", sub: "93.184.215.14", cls: S.at === "srv" ? "hl" : "info", labelCls: "sm b", subCls: "xs mono" });
+      V.box(svg, 645, 196, 115, 48, { label: "陌生主机", sub: "198.51.100.66", cls: S.at === "drop" ? "bad" : "fill", labelCls: "sm b", subCls: "xs mono" });
+      V.line(svg, 190, 70, 330, 125, "thin"); V.line(svg, 190, 200, 330, 145, "thin"); V.line(svg, 430, 135, 610, 135, "thin"); V.line(svg, 430, 150, 645, 220, "thin");
+      // 包
+      const pk = { h1: [200, 56], h2: [200, 214], wan: [450, 70], srv: [450, 70], drop: [448, 214] }[S.at];
+      const cls = S.at === "drop" ? "bad" : S.back ? "ok" : "hl";
+      V.box(svg, pk[0], pk[1] - 26, 190, 46, { cls });
+      V.text(svg, pk[0] + 8, pk[1] - 12, "源 " + S.hdr[0], "xs mono", "start");
+      V.text(svg, pk[0] + 8, pk[1] + 6, "目的 " + S.hdr[1], "xs mono", "start");
+      if (S.at === "drop") V.text(svg, 543, 250, "✕ NAT 表中无映射，丢弃", "xs b");
+      // NAT 表
+      V.text(svg, 160, 278, "NAT 表", "xs b mute", "start");
+      V.text(svg, 230, 278, "公网端", "xs b", "start"); V.text(svg, 440, 278, "内网端", "xs b", "start");
+      if (!S.tbl.length) V.text(svg, 230, 302, "（空）", "xs mute", "start");
+      S.tbl.forEach(([a, b], k) => { V.rect(svg, 220, 288 + k * 20, 400, 18, k === S.hl ? "yellow" : "fill", 3); V.text(svg, 230, 297 + k * 20, a, "xs mono", "start"); V.text(svg, 440, 297 + k * 20, b, "xs mono", "start"); });
+    } });
+  })();
+
+  /* 4.7b DHCP */
+  (function () {
+    const host = V.$("#viz-dhcp");
+    const svg = V.svg(host, 790, 250);
+    V.seq(svg, { lanes: [{ x: 200, name: "新设备", w: 110 }, { x: 590, name: "DHCP 服务器", w: 120 }], top: 8, bottom: 240, msgs: [
+      { a: 0, b: 1, t0: 72, t1: 72, label: "① Discover：有 DHCP 服务器吗？（源 0.0.0.0，广播）" },
+      { a: 1, b: 0, t0: 118, t1: 118, label: "② Offer：可以用 192.168.1.10，租期 24 小时" },
+      { a: 0, b: 1, t0: 164, t1: 164, label: "③ Request：我要 192.168.1.10（广播）" },
+      { a: 1, b: 0, t0: 210, t1: 210, label: "④ ACK：确认。网关 192.168.1.1，DNS 192.168.1.1" }
+    ] });
+    V.text(svg, 190, 210, "配置完成", "xs b", "end");
+  })();
+
+  /* 4.8 traceroute */
+  (function () {
+    const host = V.$("#viz-trace");
+    const svg = V.svg(host, 790, 190);
+    const term = V.h("pre", { class: "viz-out mono", style: "white-space:pre;margin-top:8px;min-height:9em" }); host.appendChild(term);
+    const R = [["你的电脑", ""], ["家庭路由器", "192.168.1.1", 1], ["运营商接入", "100.64.0.1", 5], ["运营商骨干", "202.97.12.9", 12], ["国际出口", null, 0], ["对端骨干", "129.250.3.7", 30], ["目的服务器", "93.184.215.14", 35]];
+    const TX = [
+      "第一个探测包 TTL = 1。家庭路由器把 TTL 减为 0，丢弃它，并回送一个 ICMP “超时”消息。这个消息的源地址暴露了第一跳路由器的身份，从发出到收到的时间就是到它的往返时延。",
+      "TTL = 2：探测包通过第一跳，在第二跳处 TTL 减到 0，于是我们认识了第二跳。每个 TTL 通常发 3 个探测包，所以每行有 3 个时间。",
+      "TTL = 3：第三跳，延迟明显增加，包已经进入运营商的骨干网。",
+      "TTL = 4：这台路由器出于安全或负载考虑不回应 ICMP，traceroute 等待超时后打印 * * *。这并不代表网络在这里中断——后面的跳仍然正常。",
+      "TTL = 5：越过国际出口之后的一跳，延迟跳升到 30 ms，说明包经过了一段长距离链路。",
+      "TTL = 6：探测包到达目的主机。Linux 的 traceroute 把探测包发往一个不太可能被使用的高 UDP 端口，目的主机回应 ICMP “端口不可达”，traceroute 就知道到头了（Windows 的 tracert 改用 ICMP 回显请求）。"
+    ];
+    const steps = V.range(6).map(k => ({ ttl: k + 1, text: TX[k] }));
+    const X = i => 56 + i * 113;
+    V.stepper(host, { steps, auto: 1500, render(S, i) {
+      V.clear(svg);
+      const dead = S.ttl;
+      R.forEach(([t, ip], k) => {
+        V.box(svg, X(k) - 50, 70, 100, 54, { label: t, sub: ip === null ? "不回应" : ip, cls: k === dead ? (ip === null ? "bad" : "hl") : k === 0 ? "accent" : k < dead ? "ok" : "fill", labelCls: "xs b", subCls: "xs mono" });
+        if (k) V.line(svg, X(k - 1) + 50, 97, X(k) - 50, 97, "thin");
+      });
+      V.arrow(svg, X(0), 64, X(dead) - 6, 64, { curve: -14, cls: "acc", label: "探测包 TTL = " + S.ttl, ly: -18 });
+      if (R[dead][1] !== null) V.arrow(svg, X(dead), 130, X(0) + 6, 130, { curve: -14, cls: "ok", label: dead === 6 ? "到达：ICMP 端口不可达" : "ICMP 超时（TTL 减到 0）", ly: 26 });
+      else V.text(svg, X(dead), 150, "丢弃，但不回 ICMP", "xs b");
+      const lines = ["$ traceroute 93.184.215.14"].concat(R.slice(1, i + 2).map(([t, ip, ms], k) => ` ${k + 1}  ` + (ip === null ? "* * *" : `${ip.padEnd(15)} ${ms}.${(k * 3) % 10} ms  ${ms + 1}.${(k * 7) % 10} ms  ${ms}.${(k * 5) % 10} ms`)));
+      term.textContent = lines.join("\n");
+    } });
+  })();
+
+  /* 4.8b IPv6 压缩 */
+  (function () {
+    const host = V.$("#viz-v6");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 140);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let s = "2001:0db8:0000:0000:0000:ff00:0042:8329";
+    const inp = V.input(row, "地址", s, v => { s = v.trim(); draw(); }, { style: "width:330px" });
+    ["2001:0db8:0000:0000:0000:ff00:0042:8329", "::1", "fe80::1c2b:3aff:fe4d:5e6f", "2001:db8:0:1:0:0:0:1"].forEach(a => V.button(row, a.length > 20 ? a.slice(0, 18) + "…" : a, () => { s = a; inp.value = a; draw(); }));
+    function expand(a) {
+      a = a.toLowerCase();
+      if (!/^[0-9a-f:]+$/.test(a) || (a.match(/::/g) || []).length > 1) return null;
+      let parts;
+      if (a.includes("::")) {
+        const [l, r] = a.split("::"), L = l ? l.split(":") : [], Rr = r ? r.split(":") : [];
+        if (L.length + Rr.length > 7) return null;
+        parts = L.concat(Array(8 - L.length - Rr.length).fill("0"), Rr);
+      } else parts = a.split(":");
+      if (parts.length !== 8 || parts.some(p => !/^[0-9a-f]{1,4}$/.test(p))) return null;
+      return parts.map(p => p.padStart(4, "0"));
+    }
+    function compress(g) {
+      const short = g.map(p => p.replace(/^0+(?=.)/, ""));
+      let bs = -1, bl = 0;
+      for (let i = 0; i < 8;) { if (short[i] === "0") { let j = i; while (j < 8 && short[j] === "0") j++; if (j - i > bl && j - i >= 2) { bs = i; bl = j - i; } i = j; } else i++; }
+      if (bs < 0) return { str: short.join(":"), bs, bl };
+      const l = short.slice(0, bs).join(":"), r = short.slice(bs + bl).join(":");
+      return { str: l + "::" + r, bs, bl };
+    }
+    function draw() {
+      V.clear(svg);
+      const g = expand(s);
+      if (!g) { V.text(svg, 395, 60, "无法解析这个 IPv6 地址", "sm mute"); out.innerHTML = "格式不正确：应为 8 组 1–4 位十六进制数，“::” 最多出现一次。"; return; }
+      const C = compress(g);
+      V.text(svg, 20, 18, "完整形式（8 组 × 16 位）", "xs b mute", "start");
+      g.forEach((p, i) => { const inRun = i >= C.bs && i < C.bs + C.bl; V.box(svg, 20 + i * 94, 28, 86, 36, { label: p, cls: inRun ? "yellow" : "info", labelCls: "sm mono b" }); });
+      V.text(svg, 20, 92, "压缩形式", "xs b mute", "start");
+      V.text(svg, 20, 120, C.str, "lg mono b", "start");
+      out.innerHTML = `去掉每组的前导 0，再把最长的一串连续全 0 组（黄色${C.bl ? "，共 " + C.bl + " 组" : "，这里没有"}）替换为 <code>::</code>，得到 <b>${C.str}</b>。` + (g[0] === "fe80" ? " fe80::/10 是链路本地地址，每个接口都会自动生成一个，只在本链路内有效。" : g.join("") === "0".repeat(31) + "1" ? " ::1 是 IPv6 的环回地址，相当于 127.0.0.1。" : "");
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>试验台：从 0 到 1 造一台计算机 · 计算机组成原理 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+<link rel="stylesheet" href="lab/lab.css">
+</head>
+<body data-page="lab" data-course="03" data-lab="cpu">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">计算机组成原理 · 试验台</p>
+  <h1>从 0 到 1 造一台计算机</h1>
+  <p class="lead">先造一台最简陋的原型：一块内存、一个加法器、一个寄存器，由你亲手按按钮控制。之后每一版只解决一个具体问题，也只加一个部件。走完九个版本，它就有了寄存器组、条件跳转、指针、栈、设备、缓存和流水线，也就是真实 CPU 的骨架。</p>
+  <p class="question"><b>核心问题</b>一台能自动运行程序的计算机，最少需要什么？每多一个部件，又换来了什么？</p>
+  <div class="chips"><span class="chip">9 个版本</span><span class="chip">同一台模拟机逐步升级</span><span class="chip">可编辑汇编</span><span class="chip">配合第 2–6 章</span></div>
+</header>
+
+<div class="chapter-map" id="evo"><p class="map-title">进化路线：每一版解决上一版的一个问题</p></div>
+
+<section class="sec">
+<h2 id="how">怎样使用这个试验台</h2>
+<p>每一版都按同一个顺序展开：<b>上一版遇到的问题 → 这一版加入的部件 → 在机器上运行 → 自己改一改</b>。所有版本共用同一个模拟器，只是开放的部件不同；新加入的部件在图上标着橙色的“新”字。</p>
+<ul>
+  <li><b>下一步</b>前进一个微步：取指、译码或执行中的一个动作。橙色标签是这一步在总线上传送的真实数值。</li>
+  <li><b>执行完这条指令</b>跳到下一条指令开始；<b>运行</b>连续播放，可以选快慢；<b>上一步</b>可以倒回去看。</li>
+  <li>右侧是程序清单：橙色行是正在执行的指令，蓝色行是这一步读写的数据。数据行的“机器字”一栏显示它<b>此刻</b>的值。</li>
+  <li><b>✎ 改程序</b>打开汇编编辑器。可以改数据、改指令，点“汇编并装入”重新运行；写了这一版还没有的指令，会提示需要哪一版的硬件。</li>
+</ul>
+<p>下表列出每个部件在哪一版出现：</p>
+<div id="matrix"></div>
+</section>
+
+<section class="sec" id="v0">
+<h2>v0 手动计算器：你来当控制器</h2>
+<div class="adds"><span>内存</span><span>ALU</span><span>累加器 A</span><span>地址总线 · 数据总线</span></div>
+<div class="key">最小的“计算机”只需要三样东西：存数的<b>内存</b>、做加减法的 <b>ALU</b>、临时放一个数的<b>累加器 A</b>。它们之间靠两组导线相连：<b>地址总线</b>告诉内存“访问哪一格”，<b>数据总线</b>搬运“那一格里的数”。这一版没有控制器，由你决定每一步做什么。</div>
+<div class="viz" id="v0-bench">
+  <p class="viz-title">手动计算 3 + 4</p>
+  <p class="viz-hint">目标：算出 内存[8] + 内存[9]，结果存进内存[10]，再输出。先在“地址”框里填地址，再点要做的动作。做错了可以撤销。</p>
+</div>
+<p>做完以后看右边的记录。你的每个动作都可以用两条信息说清楚：<b>做什么</b>（读入、加、写回、输出），<b>对哪个地址</b>。把“做什么”编成一个 4 位的<b>操作码</b>（读入 = 1、写回 = 2、加 = 3、减 = 4、输出 = 5），把地址放在低 8 位，一个动作就变成了一个 16 位的数。例如“读入 内存[8]”就是 <code>0x1008</code>。</p>
+<div class="next-problem"><b>问题</b>每一步都要人来按。算一道题按四次还行，算一万次就不行了。能不能把这串数字存起来，再造一个部件替你按按钮？</div>
+</section>
+
+<section class="sec" id="v1">
+<h2>v1 存储程序：让机器自己取指令</h2>
+<div class="adds"><span>PC 程序计数器</span><span>IR 指令寄存器</span><span>控制器</span><span class="prob">解决：每步都要人操作</span></div>
+<div class="key">把编码后的动作存进<b>同一块内存</b>，这就是<b>存储程序</b>（冯·诺依曼结构）。再加三个部件：<b>PC</b> 记住下一条指令的地址；<b>IR</b> 保存刚取出的指令；<b>控制器</b>把指令翻译成你刚才手动做的那些动作。机器从此不停地重复<b>取指 → 译码 → 执行</b>，直到遇到 HALT。</div>
+<table>
+  <thead><tr><th>指令</th><th>机器字</th><th>做什么</th></tr></thead>
+  <tbody>
+    <tr><td><code>LOAD [a]</code></td><td><code>0x1</code>·<code>0</code>·<code>a</code></td><td>A ← 内存[a]</td></tr>
+    <tr><td><code>STORE [a]</code></td><td><code>0x2</code>·<code>0</code>·<code>a</code></td><td>内存[a] ← A</td></tr>
+    <tr><td><code>ADD [a]</code> / <code>SUB [a]</code></td><td><code>0x3</code> / <code>0x4</code>·<code>0</code>·<code>a</code></td><td>A ← A ± 内存[a]</td></tr>
+    <tr><td><code>OUT</code></td><td><code>0x5000</code></td><td>把 A 送到输出设备</td></tr>
+    <tr><td><code>HALT</code></td><td><code>0x0000</code></td><td>停机。全 0 的字就是 HALT，跑进一片空内存会停下来</td></tr>
+  </tbody>
+</table>
+<div class="viz" id="v1-bench">
+  <p class="viz-title">v1：会自己运行的累加器机</p>
+  <p class="viz-hint">先单步看“3 + 4”：每条指令都要先取指（访存一次），再译码，再执行。数一数访存次数。</p>
+</div>
+<p>试一试：</p>
+<ol>
+  <li>“3 + 4”共执行 5 条指令，访存 8 次：5 次取指，读 2 次数据，写 1 次。<b>取指本身就是访存</b>，这一点在 v7 会变得很重要。</li>
+  <li>切换到“(a + b) − (c + d)”。A 只有一个，算完 c + d 后 A 马上要被占用，只好先 <code>STORE</code> 进临时单元 t，最后再 <code>SUB [t]</code> 取回来。16 次访存里，这一存一取纯属“搬来搬去”。</li>
+  <li>指令和数据在同一块内存里，机器分不清谁是谁。打开“改程序”，删掉 <code>HALT</code> 再装入：PC 会一路走进数据区，把 <code>3</code>（<code>0x0003</code>）当成指令，然后报告非法指令。</li>
+</ol>
+<div class="note" data-label="谁把程序放进内存">这里由试验台替你把程序装进内存。真实计算机上电时，CPU 从一个固定地址开始执行只读存储器（ROM）里的<b>引导程序</b>，由它把操作系统从磁盘读进内存，再跳过去执行（「操作系统」第 1 章）。</div>
+<div class="next-problem"><b>问题</b>算式稍微复杂一点，中间结果就没地方放，只能在内存里存了又取。内存比 CPU 慢得多（第 5 章），这样很浪费。</div>
+</section>
+
+<section class="sec" id="v2">
+<h2>v2 寄存器组：少跑几趟内存</h2>
+<div class="adds"><span>寄存器 R0–R3</span><span>寄存器之间的 ADD / SUB / MOV</span><span>立即数 LDI</span><span class="prob">解决：中间结果没地方放</span></div>
+<div class="key">在 CPU 里多放几个寄存器 R0–R3（原来的 A 就是 R0）。寄存器紧挨着 ALU，读写几乎不花时间。中间结果留在寄存器里，就省掉了“存回内存再取出来”。指令里多了两个 2 位字段 ra、rb，用来指明用哪个寄存器。</div>
+<div class="viz" id="v2-bench">
+  <p class="viz-title">v2：四个寄存器</p>
+  <p class="viz-hint">同一个算式 (a + b) − (c + d)，对比 v1 的访存次数。“x × 10”演示寄存器之间的运算和立即数。</p>
+</div>
+<table>
+  <thead><tr><th>(a + b) − (c + d)</th><th>指令数</th><th>取指</th><th>数据读写</th><th>访存合计</th></tr></thead>
+  <tbody>
+    <tr><td>v1：一个累加器</td><td>9</td><td>9</td><td>7（含临时单元一存一取）</td><td>16</td></tr>
+    <tr><td>v2：四个寄存器</td><td>7</td><td>7</td><td>4（只读 a、b、c、d）</td><td>11</td></tr>
+  </tbody>
+</table>
+<p>代价也很具体。寄存器编号要占指令里的位：本机 16 位指令里，两个寄存器字段用掉 4 位，地址和立即数只剩 8 位，所以 <code>LDI</code> 只能装 −128…127。寄存器越多，编号越长，留给其他字段的位越少。RISC-V 有 32 个寄存器，所以干脆用 32 位长的指令（第 3 章）。</p>
+<div class="next-problem"><b>问题</b>程序只能从第一条走到最后一条。要算 1 + 2 + … + 100，就得写 100 条 ADD；要根据数据的大小走不同的路，根本做不到。</div>
+</section>
+
+<section class="sec" id="v3">
+<h2>v3 跳转与标志：循环和判断</h2>
+<div class="adds"><span>标志位 Z / N</span><span>JMP · JZ · JNZ · JN</span><span>CMP · ADDI</span><span class="prob">解决：只能顺序执行</span></div>
+<div class="key">让 PC 可以被改写：<b>跳转指令</b>把目标地址直接写进 PC，下一次取指就从那里开始。再加一组<b>标志位</b>，记住上一次写寄存器的结果是否为 0（Z）、是否为负（N）。<b>条件跳转</b>根据标志决定跳不跳。“条件 + 往回跳”就是循环，“条件 + 往前跳”就是 if。</div>
+<div class="viz" id="v3-bench">
+  <p class="viz-title">v3：会循环、会判断</p>
+  <p class="viz-hint">看“1 + 2 + … + n”里 JNZ 怎样把 PC 改回 loop。注意标志位在每次 ADDI 之后的变化。</p>
+</div>
+<div class="code-pair">
+<pre data-lang="c" data-title="C">
+int sum = 0, i = n;
+do {
+    sum += i;
+    i -= 1;
+} while (i != 0);
+</pre>
+<pre data-lang="tasm">
+        LDI  R0, #0
+        LOAD R1, [n]
+loop:   ADD  R0, R1
+        ADDI R1, #-1   ; 顺便设置 Z
+        JNZ  loop      ; Z = 0 就跳回去
+</pre>
+</div>
+<p>试一试：</p>
+<ol>
+  <li>打开“改程序”，把 <code>n</code> 改成 0。第一圈结束时 i 变成 −1，不是 0，于是一直循环下去：−2、−3……16 位数一路减到 −32768，再回绕成 32767（第 1 章的补码），要转 65536 圈才回到 0。模拟器执行 3000 条指令后会停下来。</li>
+  <li>“先检查 n = 0”的版本在进入循环前多一条 <code>JZ done</code>。这就是 C 里 <code>do-while</code> 与 <code>while</code> 的区别：后者先判断再进入。</li>
+  <li>“max(a, b)”用 <code>CMP</code> 算 a − b 但不保存结果，只看符号。改一改 a、b 的值，看走哪一条路。</li>
+</ol>
+<div class="next-problem"><b>问题</b>想对一个数组求和。<code>LOAD R3, [arr]</code> 的地址写死在指令里，循环每一圈访问的都是同一格。数组有几个元素就得写几条指令，长度一变，程序就得重写。</div>
+</section>
+
+<section class="sec" id="v4">
+<h2>v4 间接寻址：让地址也能计算</h2>
+<div class="adds"><span>地址加法器</span><span>LDR · STR：内存[寄存器 + 偏移]</span><span class="prob">解决：地址写死在指令里</span></div>
+<div class="key">新增 <code>LDR R3, [R1]</code>：要访问的地址不在指令里，而在寄存器 R1 里，运行时由<b>地址加法器</b>算出“寄存器 + 偏移”。存放地址的寄存器就是<b>指针</b>。每圈把 R1 加 1，同一条指令就能依次访问数组的每一格。C 语言的 <code>a[i]</code>、<code>p-&gt;next</code>、函数里的局部变量，背后都是这种寻址方式。</div>
+<div class="viz" id="v4-bench">
+  <p class="viz-title">v4：用指针遍历数组</p>
+  <p class="viz-hint">单步看 LDR：先在地址加法器里算出地址，再访存。程序清单里蓝色的数据行一格格向后移。</p>
+</div>
+<p>试一试：把 <code>len</code> 改成 3，或者往 <code>arr</code> 里加几个数（记得同时改 len），程序本身一个字都不用改。“复制数组”同时用两个指针，一个读、一个写。</p>
+<div class="next-problem"><b>问题</b>“求平方”这样的计算，程序里好几处都要用。复制粘贴太笨；跳过去执行一段公共代码很容易，可执行完以后怎么知道该跳回哪里？</div>
+</section>
+
+<section class="sec" id="v5">
+<h2>v5 栈与子程序：跳过去，还能回来</h2>
+<div class="adds"><span>栈指针 SP</span><span>CALL · RET</span><span>PUSH · POP</span><span class="prob">解决：公共代码没法复用</span></div>
+<div class="key"><code>CALL f</code> 先把<b>返回地址</b>（CALL 下一条的地址）存起来，再跳到 f；<code>RET</code> 把它取出来写回 PC。返回地址存在哪里？如果只用一个寄存器，f 再调用 g 时就会把它覆盖。所以拿出内存顶端的一段作为<b>栈</b>：SP 指向栈顶，存的时候 SP 先减 1 再写，取的时候先读再加 1。栈“后进先出”，正好对应“最后被调用的，最先返回”。</div>
+<div class="viz" id="v5-bench">
+  <p class="viz-title">v5：调用与返回</p>
+  <p class="viz-hint">内存图里紫色的格子是栈，▲ 标出 SP。看“递归”时，栈怎样一层层长高，又一层层退回。</p>
+</div>
+<p>寄存器只有四个，子程序要用，调用者也要用，两边得事先约定：哪些寄存器由子程序负责保存、哪些由调用者自己保存。这就是<b>调用约定</b>。“嵌套调用”里，f 在调用 sq 之前用 <code>PUSH R1</code> 保存 b，回来后再 <code>POP</code>。递归时每一层都要保存自己的 n，所以栈的深度随 n 增长：n = 4 时最深用到 9 格。</p>
+<p>试一试：把递归程序的 n 改成 20。每层占 2 格（返回地址 + 保存的 n），栈一路向下长，撞上了程序和数据，这就是<b>栈溢出</b>。本机只是报个错；真实系统会在栈的下方留一个不可访问的页，越界时触发保护错误（「操作系统」第 4 章）。</p>
+<div class="next-problem"><b>问题</b>到目前为止，结果只能从 OUT 送出一个数。怎样让程序画图、读键盘？每接一种设备就加一种新指令吗？</div>
+</section>
+
+<section class="sec" id="v6">
+<h2>v6 设备：输入和输出也是读写内存</h2>
+<div class="adds"><span>屏幕（地址 56–63）</span><span>键盘（地址 48）</span><span class="prob">解决：没法与外界交互</span></div>
+<div class="key">不增加新指令，而是把设备“挂”在地址上：地址 56–63 不再是内存，而是屏幕的 8 行，每行 8 个像素对应低 8 位；地址 48 是键盘的数据口。写这些地址就是控制设备，读就是取得输入。这叫<b>内存映射 I/O</b>：CPU 用同样的 LOAD / STORE 和所有设备打交道。</div>
+<div class="viz" id="v6-bench">
+  <p class="viz-title">v6：屏幕与键盘</p>
+  <p class="viz-hint">“在屏幕上画图”是一个复制循环。“读 3 个按键”和“按键画条形图”运行后，点下面的数字键：按下的数进入键盘缓冲，程序读地址 48 时取走一个。</p>
+</div>
+<p>读键盘的程序有一个明显的问题：没有按键时，它在 <code>LOAD R1, [48]</code> 和 <code>JZ</code> 之间来回转圈，一遍遍地问“有键吗”。这叫<b>轮询</b>。运行一会儿再看访存统计，绝大部分都花在了这两条指令上。</p>
+<div class="viz" id="irq">
+  <p class="viz-title">轮询与中断</p>
+  <p class="viz-hint">同样两次按键，三种处理方式。比较 CPU 能用来计算的时间，以及从按键到开始处理的延迟。</p>
+</div>
+<p><b>中断</b>把“CPU 去问设备”改成“设备通知 CPU”：设备拉高一条中断信号线，CPU 每执行完一条指令就检查一下这条线。若有中断，就把 PC 和标志压栈（用的正是 v5 的栈），跳到预先约定好的<b>中断处理程序</b>，处理完用一条“中断返回”指令恢复现场。磁盘、网卡这类要搬大量数据的设备，还会用 <b>DMA</b>：设备自己把数据写进内存，搬完了只发一次中断（第 6 章）。</p>
+<div class="next-problem"><b>问题</b>到目前为止我们假设访存只要一步。真实的内存要几十到上百个时钟周期，而这台机器每条指令至少访存一次（取指）。CPU 绝大部分时间都会在等内存。</div>
+</section>
+
+<section class="sec" id="v7">
+<h2>v7 缓存：把常用的数据放近一点</h2>
+<div class="adds"><span>缓存（4 行，每行 2 个字）</span><span class="prob">解决：每次访存都很慢</span></div>
+<div class="key">看前面程序的访存序列：大部分是<b>取指</b>，而且循环反复取同一批指令（<b>时间局部性</b>）；数组则按地址顺序访问（<b>空间局部性</b>）。在 CPU 和内存之间放一块小而快的<b>缓存</b>，保存最近用过的几块数据。访问时先查缓存：在里面（<b>命中</b>）只要 1 个周期，不在（<b>缺失</b>）才去内存取，并把整块装进缓存。下面假设命中 1 个周期，缺失再加 10 个周期。</div>
+<div class="viz" id="cache">
+  <p class="viz-title">同一个程序，加不加缓存</p>
+  <p class="viz-hint">访存序列来自程序的真实运行。绿色 = 命中，红色 = 缺失。逐步播放，看地址怎样拆成标记、索引、偏移，以及缓存里装着什么。</p>
+</div>
+<p>几个值得注意的现象：</p>
+<ul>
+  <li>“1 + 2 + … + n”几乎只有取指。循环的 3 条指令进了缓存就一直留着，缺失只发生在第一次访问每一块时（<b>冷启动缺失</b>），命中率 80%，访存耗时从 200 降到 60 个周期。</li>
+  <li>“数组求和”用直接映射时，命中率只有 53%。循环代码（地址 3–7）和数组（地址 10–15）恰好落在同样的几组：读一次数组就把一段循环代码挤出去，下一圈取指又把数组挤出去。这是<b>冲突缺失</b>。换成 2 路组相联，每组能同时放两块，代码和数组可以共存，命中率升到 64%。</li>
+  <li>每行 4 个字时，一次缺失顺带装进相邻的 3 个字，顺序取指和顺序读数组都受益，命中率升到 89%。不过行数没变、每行变大，总容量也翻了一倍，不能全归功于“行更大”。</li>
+</ul>
+<p>真实处理器通常把缓存分成<b>指令缓存</b>和<b>数据缓存</b>，各自独立，这样取指和读写数据可以在同一个周期进行，下一版的流水线正依赖这一点。更多层次（L1、L2、L3）、写策略和替换策略见第 5 章。</p>
+<div class="next-problem"><b>问题</b>访存快了，但 CPU 仍然一次只做一条指令：取指的时候 ALU 闲着，执行的时候取指部件闲着。</div>
+</section>
+
+<section class="sec" id="v8">
+<h2>v8 流水线：同时处理几条指令</h2>
+<div class="adds"><span>五级流水：IF · ID · EX · MEM · WB</span><span>转发</span><span>分支预测</span><span class="prob">解决：部件轮流闲置</span></div>
+<div class="key">一条指令要经过五个阶段：取指（IF）、译码并读寄存器（ID）、运算（EX）、访存（MEM）、写回寄存器（WB），每个阶段由不同的部件完成。让它们像工厂流水线一样重叠：第 1 条在 EX 时，第 2 条在 ID，第 3 条在 IF。理想情况下<b>每个周期完成一条指令</b>。但下一条要用上一条还没算完的结果（<b>数据冒险</b>），或跳转的去向还没确定（<b>控制冒险</b>）时，就只能等待，或者把已经取进来的指令作废。</div>
+<div class="viz" id="pipe">
+  <p class="viz-title">真实指令序列的流水线时空图</p>
+  <p class="viz-hint">每一行是一条执行过的指令，每一列是一个时钟周期。切换“转发”和“分支策略”，看停顿与作废怎样变化。</p>
+</div>
+<ul>
+  <li><b>转发</b>：EX 算出的结果不必等写回寄存器，直接接到下一条的 EX 输入端。关掉转发，每对相邻的依赖指令都要多等 2 个周期。</li>
+  <li><b>访存指令的结果更晚</b>：<code>LDR</code>、<code>LOAD</code> 的数据要到 MEM 结束才有，紧跟着使用它的指令即使有转发也要等 1 个周期。编译器会尽量在中间插入无关的指令。</li>
+  <li><b>跳转</b>：本机在 EX 级才确定条件跳转是否成立。“预测不跳转”继续按顺序取指，猜错就作废 2 条；循环末尾的 <code>JNZ</code> 几乎每次都跳，所以总是猜错。真实 CPU 用历史记录来预测，循环跳转的准确率可以超过 95%（第 4 章）。</li>
+</ul>
+<div class="next-problem"><b>还能怎样更快</b>一个周期发射多条指令（超标量）、不按程序顺序执行（乱序执行）、在一个芯片上放多个核、让一条指令处理一组数据（SIMD）……这些分别是第 4 章和第 6 章的内容。它们都建立在这九个版本的基础上。</div>
+</section>
+
+<section class="sec" id="free">
+<h2>自由实验台</h2>
+<p>选一个版本和程序，或者自己写一个。所有预置程序都能在更高的版本上运行：A 就是 R0，省略寄存器的 <code>LOAD [a]</code> 默认用 R0。</p>
+<div class="viz" id="free-bench">
+  <p class="viz-title">自由实验台</p>
+  <p class="viz-hint">切换版本会重新装入当前程序。</p>
+</div>
+<h3>指令表</h3>
+<div id="isa"></div>
+<h3>机器约定</h3>
+<ul>
+  <li>字长 16 位，内存 64 个字（地址 0–63），按字编址。指令和数据共用内存；“哪些是指令、哪些是数据”只是程序自己的约定。</li>
+  <li>机器字格式：<code>操作码 4 位 | ra 2 位 | rb 2 位 | 地址 / 立即数 / 偏移 8 位</code>。立即数和偏移按有符号 8 位解释（−128…127）。</li>
+  <li>所有写寄存器的指令都会按结果更新 Z（为 0）和 N（为负）；<code>CMP</code> 只更新标志。加减按 16 位补码回绕。</li>
+  <li>栈从地址 48 向下生长，SP 初值 48；栈顶不能低于程序和数据的末尾，否则报告栈溢出。v6 起地址 48 是键盘、56–63 是屏幕，栈仍从 47 往下用。</li>
+  <li>“一步”是教学用的功能动作，不是真实的时钟周期。缓存和流水线是对同一执行轨迹的独立分析模型，并不改变主模拟器的执行规则。</li>
+</ul>
+</section>
+
+<section class="end" id="summary">
+<h2>小结</h2>
+<div class="summary-grid">
+  <div><b>存储程序</b>：指令也是数据，存在同一块内存里。PC + IR + 控制器不断重复取指、译码、执行，机器就能自动运行。</div>
+  <div><b>寄存器</b>让中间结果留在 CPU 里；<b>跳转 + 标志</b>带来循环和判断；<b>间接寻址</b>让地址在运行时计算，有了指针和数组。</div>
+  <div><b>栈</b>保存返回地址和局部数据，支持任意深度的调用和递归；<b>内存映射 I/O</b> 让设备也变成一段地址，<b>中断</b>省掉轮询。</div>
+  <div><b>缓存</b>利用局部性掩盖内存的慢；<b>流水线</b>让各个部件同时工作。代价是冒险：要停顿、转发和预测。</div>
+</div>
+</section>
+
+<section class="end" id="exercises">
+<h2>练习</h2>
+<ol class="exercises">
+  <li><p>不用 v2 的寄存器指令，只用 v1 的 6 条指令，写一个程序计算 a − b − c 并输出。它需要临时单元吗？为什么 (a + b) − (c + d) 需要？</p><span class="lvl e">基础</span>
+    <details><summary>参考答案</summary><p><code>LOAD [a]</code>、<code>SUB [b]</code>、<code>SUB [c]</code>、<code>OUT</code>、<code>HALT</code>，不需要临时单元。a − b − c 可以从左到右在累加器里一直算下去；(a + b) − (c + d) 的右半部分必须先单独算出来，而 A 正被左半部分占着，所以要找个地方暂存。</p></details></li>
+  <li><p>在 v3 上写一个程序：内存里有 a 和 b（都为正），输出 a 除以 b 的商（用重复减法）。先想清楚循环什么时候结束。</p><span class="lvl m">进阶</span>
+    <details><summary>参考答案</summary><p>思路：R0 = 商 = 0，R1 = a；循环里先 <code>LOAD</code> b 到 R2，再 <code>SUB R1, R2</code>，若结果为负（<code>JN</code>）就结束，否则 <code>ADDI R0, #1</code> 再回去。要先减再判断符号，否则 a 恰好整除时会少算或多算一次。用 a = 17、b = 5（商 3）和 a = 15、b = 5（商 3）两组数检查边界。</p></details></li>
+  <li><p>v5 的递归求和，栈的最大深度与 n 是什么关系？本机程序和数据占 13 个字，n 最大能取多少？</p><span class="lvl m">进阶</span>
+    <details><summary>参考答案</summary><p>main 的 CALL 占 1 格，n ≥ 1 的每一层再占 2 格（保存的 n + 返回地址），n = 0 那层只占它的返回地址，已计入上一层。最深 2n + 1 格。栈从 47 往下，最多可用 48 − 13 = 35 格，2n + 1 ≤ 35，n ≤ 17。用 n = 17 和 18 验证。</p></details></li>
+  <li><p>缓存实验里，“数组求和”用“直接映射 4 行 × 2 字”时命中率是多少？逐步播放，找出哪些缺失是第一次访问造成的（冷启动），哪些是被别的块挤出去造成的（冲突）。为什么 2 路组相联能减少后一种？</p><span class="lvl h">挑战</span>
+    <details><summary>参考答案</summary><p>36 次访存命中 19 次（53%）。每一块第一次被访问时的缺失是冷启动缺失。进入循环后，数组的块 5、6、7（地址 10–15）分别映射到第 1、2、3 组，与循环代码的块 1、2、3（地址 2–7）抢同一组，于是“读数组挤掉代码 → 取指再缺失、挤掉数组”反复发生，这是冲突缺失（图中标出了被替换的块）。2 路组相联每组能同时放两块，代码和数组可以共存，命中率升到 23/36（64%）。</p></details></li>
+  <li><p>流水线实验里，关掉转发后“1 + 2 + … + n”的周期数增加了多少？逐条看停顿发生在哪里，说明为什么 <code>ADDI R1, #-1</code> 后面紧跟 <code>JNZ</code> 会停顿。</p><span class="lvl h">挑战</span>
+    <details><summary>参考答案</summary><p>有转发 32 个周期，无转发 43 个周期，多出 11 个。<code>JNZ</code> 依赖 ADDI 刚算出的标志 Z。有转发时，ADDI 在 EX 级算出的标志直接送给下一条，不用等；没有转发时，要等 ADDI 写回（WB）后 JNZ 才能在 ID 级读到，每圈停 2 个周期，5 圈共 10 个。另外循环前的 <code>LOAD R1</code> 紧接着被 <code>ADD R0, R1</code> 使用：有转发时停 1 个周期，没有转发时停 2 个，又多 1 个。</p></details></li>
+</ol>
+</section>
+
+<section class="end" id="more">
+<h2>延伸</h2>
+<ul class="resources">
+  <li><a href="chapter-02.html">第 2 章 数字逻辑：从门到 ALU</a> <span class="muted">— 加法器、多路选择器和寄存器是怎样用门电路搭出来的</span></li>
+  <li><a href="chapter-03.html">第 3 章 指令集与处理器</a> <span class="muted">— 真实的 RISC-V 指令编码、数据通路和控制单元</span></li>
+  <li><a href="chapter-04.html">第 4 章 流水线与性能</a> · <a href="chapter-05.html">第 5 章 存储层次与缓存</a> · <a href="chapter-06.html">第 6 章 并行与加速器</a></li>
+  <li><a href="https://www.bilibili.com/video/BV1wi4y157D3/" target="_blank" rel="noopener">从 0 到 1 设计一台计算机（Ele 实验室，视频）</a> <span class="muted">— 用 Logisim 一步步搭出寄存器、运算器、指令和跳转</span></li>
+  <li><a href="https://www.bilibili.com/video/BV1tQH96XEgH/" target="_blank" rel="noopener">一小时速通《计算机组成原理》（B 站视频）</a> <span class="muted">— 学完后整体回顾</span></li>
+  <li><a href="https://www.nand2tetris.org/" target="_blank" rel="noopener">Nand2Tetris</a> <span class="muted">— 从与非门一路造到能运行游戏的计算机，本试验台的思路与它一致</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script src="lab/cpu.js"></script>
+<script src="lab/programs.js"></script>
+<script src="lab/analysis.js"></script>
+<script>
+V.ready(function () {
+  /* 进化路线 */
+  const nodes = CPU.VERS.map((v, k) => ({ id: "v" + v.v, x: 60 + k * 110, y: 82, w: 100, h: 54, label: "v" + v.v + " " + v.name, sub: v.key, href: "#v" + v.v, cls: k === 0 ? "" : "accent" }));
+  V.diagram("#evo", { w: 1000, h: 128,
+    groups: [
+      { x: 6, y: 18, w: 218, h: 100, label: "能自动运行" },
+      { x: 226, y: 18, w: 438, h: 100, label: "能表达复杂的程序" },
+      { x: 666, y: 18, w: 108, h: 100, label: "能交互" },
+      { x: 776, y: 18, w: 218, h: 100, label: "更快" }],
+    nodes,
+    edges: nodes.slice(1).map((n, k) => ({ a: nodes[k].id, b: n.id }))
+  });
+
+  /* 部件演化表 */
+  const parts = [["内存 · ALU · 总线", 0], ["累加器 A", 0], ["PC · IR · 控制器", 1], ["寄存器组 R0–R3", 2], ["立即数", 2], ["标志位 · 条件跳转", 3], ["地址加法器（指针）", 4], ["栈指针 SP · 调用", 5], ["内存映射设备", 6], ["缓存", 7], ["流水线", 8]];
+  V.table("#matrix", ["部件"].concat(CPU.VERS.map(v => "v" + v.v)), parts.map(([p, a]) => [p].concat(CPU.VERS.map(v => v.v === a ? '<span class="new">新</span>' : v.v > a ? '<span class="on">●</span>' : ""))), { cls: "matrix" });
+
+  /* 各版本 */
+  CPU.manual("#v0-bench", {});
+  CPU.bench("#v1-bench", { ver: 1, programs: ["v1-add", "v1-expr"] });
+  CPU.bench("#v2-bench", { ver: 2, programs: ["v2-expr", "v2-x10"] });
+  CPU.bench("#v3-bench", { ver: 3, programs: ["v3-sum", "v3-sum0", "v3-max", "v3-mul"] });
+  CPU.bench("#v4-bench", { ver: 4, programs: ["v4-arrsum", "v4-max", "v4-copy"] });
+  CPU.bench("#v5-bench", { ver: 5, programs: ["v5-call", "v5-nest", "v5-rec"] });
+  CPU.bench("#v6-bench", { ver: 6, programs: ["v6-draw", "v6-sum", "v6-bar"] });
+  LAB.irq("#irq");
+  LAB.cache("#cache", { programs: ["v4-arrsum", "v3-sum", "v4-copy", "v5-rec"] });
+  LAB.pipe("#pipe", { programs: ["v3-sum", "v4-arrsum", "v4-max", "v5-call"] });
+
+  /* 自由实验台 */
+  const fb = V.$("#free-bench");
+  const row = V.controls(fb); row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0";
+  const holder = V.h("div");
+  let fver = 6;
+  V.seg(row, [1, 2, 3, 4, 5, 6].map(v => [v, "v" + v]), fver, v => { fver = v; mk(); });
+  function mk() {
+    holder.innerHTML = "";
+    const ids = Object.keys(CPU.PROGRAMS).filter(id => CPU.PROGRAMS[id].ver <= fver);
+    CPU.bench(holder, { ver: fver, programs: ids, prog: ids[ids.length - 1], newMark: false });
+  }
+  fb.appendChild(holder);
+  mk();
+
+  /* 指令表 */
+  V.table("#isa", ["指令", "操作码", "版本", "作用"], CPU.ISA.map(e => {
+    const f = { "": "", "r,[a]": " R, [a]", "r": " R", "r,#i": " R, #imm", "r,r": " Rd, Rs", "a": " a", "r,[r+o]": " Rd, [Rs + off]" }[e.f];
+    return ["<code>" + e.m + f + "</code>", "<code>" + e.op.toString(16).toUpperCase() + (e.fn != null ? " / " + e.fn : e.c != null ? " / " + e.c : "") + "</code>", "v" + e.v, e.d];
+  }));
+});
+</script>
+</body>
+</html>

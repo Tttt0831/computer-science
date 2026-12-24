@@ -1,0 +1,996 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>试验台：从脚本到系统 · 项目实践 · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="lab" data-course="07" data-lab="proj">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">项目实践 · 试验台</p>
+  <h1>从脚本到系统</h1>
+  <p class="lead">任务很简单：给一段课程文字，猜它出自哪门课。先写一个 30 行的脚本，它能跑出一个准确率，可这个数每次都不一样，换个目录就跑不起来。之后每个版本只解决上一版暴露出的一个问题：配置与种子、数据清单与按章划分、测试、实验记录、制品与服务、监控与持续集成。模型从头到尾都是同一个朴素贝叶斯，变的是它周围的东西：走完七个版本，代码从 30 行长到 1168 行，模型本身只占 5%。页面上的数字都来自本机的实际运行。</p>
+  <p class="question"><b>核心问题</b>一个在自己电脑上能跑出准确率的脚本，离一个可以放心交给别人用的系统，还差什么？</p>
+  <div class="chips"><span class="chip">7 个版本</span><span class="chip">同一个分类器逐步升级</span><span class="chip">每个版本都能单独运行</span><span class="chip">配合第 1、2 章</span></div>
+</header>
+
+<div class="chapter-map" id="evo"><p class="map-title">进化路线：每一版解决上一版的一个问题</p></div>
+
+<section class="sec">
+<h2 id="how">怎样使用这个试验台</h2>
+<p>代码在 <code>07-项目实践/代码示例/lab/</code> 下，每个版本一个目录，每个目录都是完整可运行的：进入 <code>lab/v3</code>，运行 <code>python train.py</code> 即可。只依赖 Python 3 和 NumPy，v0 到 v2 连 NumPy 都不用。数据是 03-数据工程 清洗好的 2593 个段落，来自 12 门课：计算机科学基础的 6 门和 PyTorch 的 6 门，每门课 3 到 6 章。</p>
+<p>每一版都按同一个顺序展开：<b>上一版的问题 → 这一版加了什么 → 运行的输出 → 自己改一改</b>。页面上的输出都由 <code>lab_demo.py</code> 一次跑出来：它把七个版本依次运行一遍，v4 以后的版本会写文件，先复制到临时目录再运行。</p>
+<p>下表列出每个部件在哪一版出现：</p>
+<div id="matrix"></div>
+</section>
+
+<section class="sec" id="v0">
+<h2>v0 一个脚本</h2>
+<div class="adds"><span>30 行（不算空行）</span><span>随机分两成做测试</span><span>字的 1、2-gram + 朴素贝叶斯</span></div>
+<div class="key">最直接的做法是一个脚本从头写到尾：读数据、打乱、切分、训练、评估、打印。分类器用朴素贝叶斯，它是最简单的文本分类器之一：数一数每门课里每个字、每两个相邻的字（n-gram）各出现了几次；新段落里的 n-gram 在哪门课里常见，就猜哪门课。这正是第 1 章说的最小可行版本：先让整条路跑通，再看哪里不够。</div>
+<pre data-lang="py" data-title="lab/v0/train.py"># 课程段落分类器 v0：一个脚本。读入段落，随机分两成做测试，
+# 用字的 1、2-gram 训练朴素贝叶斯，打印测试集上的准确率。
+import json
+import math
+import random
+from collections import Counter, defaultdict
+
+PATH = "../../../../03-数据工程/代码示例/data/paragraphs-clean.jsonl"
+rows = [json.loads(line) for line in open(PATH, encoding="utf-8")]
+random.shuffle(rows)
+cut = int(len(rows) * 0.8)
+train, test = rows[:cut], rows[cut:]
+
+
+def grams(text):
+    t = " ".join(text.split())
+    return [t[i:i + n] for n in (1, 2) for i in range(len(t) - n + 1)]
+
+
+count = defaultdict(Counter)        # 每门课里，每个 n-gram 出现了几次
+docs = Counter()                    # 每门课有几段
+for r in train:
+    docs[r["course"]] += 1
+    count[r["course"]].update(grams(r["text"]))
+vocab = {g for c in count.values() for g in c}
+total = {c: sum(cnt.values()) for c, cnt in count.items()}
+
+
+def predict(text):
+    def score(c):
+        s = math.log(docs[c] / len(train))
+        for g in grams(text):
+            s += math.log((count[c][g] + 0.1) / (total[c] + 0.1 * len(vocab)))
+        return s
+    return max(count, key=score)
+
+
+right = sum(predict(r["text"]) == r["course"] for r in test)
+print(f"测试集 {len(test)} 段，准确率 {right / len(test):.1%}")</pre>
+<pre data-lang="out" data-title="lab_demo.py 的输出（第 1 部分）">1) v0 一个脚本：在它自己的目录里运行三次，再从上一级目录运行一次
+   $ python train.py
+   测试集 519 段，准确率 82.7%
+   $ python train.py
+   测试集 519 段，准确率 82.3%
+   $ python train.py
+   测试集 519 段，准确率 81.3%
+   $ python v0/train.py
+   FileNotFoundError: [Errno 2] No such file or directory:
+         '../../../../03-数据工程/代码示例/data/paragraphs-clean.jsonl'</pre>
+<p>能跑，准确率八成多，看起来不错。但这几行输出已经暴露了两个问题。同一个脚本连跑三次，准确率是 82.7%、82.3%、81.3%：<code>random.shuffle</code> 没有固定种子，每次的测试集都是另一批段落。从上一级目录运行就找不到数据：相对路径是相对<b>当前目录</b>解析的，不是相对脚本所在的目录。</p>
+<p>试一试：</p>
+<ol>
+  <li>把两处 0.1 改成 1.0 再跑几次。准确率变了，可这是 alpha 的作用，还是换了一批测试段落？分不清。</li>
+  <li>在最后加一行 <code>print(len(vocab))</code>：几万个不同的 n-gram。词表从哪些 n-gram 来、alpha 取多少，全写死在代码里，想换一组参数就得改代码。</li>
+  <li>在 lab 目录下运行 <code>python v0/train.py</code>，看报错里的路径是相对哪里算的。</li>
+</ol>
+<div class="next-problem"><b>问题</b>结果每次都不一样，参数散落在代码里。改了一个参数以后准确率变了 1 个百分点，说不清是改动的作用还是运气。</div>
+</section>
+
+<section class="sec" id="v1">
+<h2>v1 配置与种子：同样的输入，同样的结果</h2>
+<div class="adds"><span>config.json</span><span>固定的随机种子</span><span>--set 临时改参数</span><span>键名和类型检查</span><span class="prob">解决：每次结果不同</span></div>
+<div class="key">把所有会影响结果的东西都写进一个配置文件：数据在哪、种子、测试集比例、n-gram 范围、alpha。随机数生成器用配置里的种子初始化。相对路径按配置文件所在的目录解析，在哪个目录下运行都一样。临时改参数用 <code>--set</code>；键名写错、类型不对就报错退出，而不是悄悄用默认值跑完。</div>
+<pre data-lang="py" data-title="lab/v1/config.json">{
+  "data": "../../../../03-数据工程/代码示例/data/paragraphs-clean.jsonl",
+  "seed": 0,
+  "test_ratio": 0.2,
+  "ngram": [1, 2],
+  "alpha": 0.1
+}</pre>
+<pre data-lang="py" data-title="lab/v1/train.py：读配置">def load_config(argv):
+    with open(os.path.join(HERE, "config.json"), encoding="utf-8") as f:
+        cfg = json.load(f)
+    sets = argv[argv.index("--set") + 1:] if "--set" in argv else []
+    for item in sets:
+        key, _, text = item.partition("=")
+        if key not in cfg:
+            sys.exit(f"没有这个参数：{key}（可以用的有 {', '.join(cfg)}）")
+        value = json.loads(text) if text[:1] in "[0123456789-" else text
+        if type(value) is not type(cfg[key]) and not (
+                isinstance(value, int) and isinstance(cfg[key], float)):
+            sys.exit(f"{key} 应该是 {type(cfg[key]).__name__}，给的是 {text}")
+        cfg[key] = value
+    cfg["data"] = os.path.normpath(os.path.join(HERE, cfg["data"]))
+    return cfg</pre>
+<pre data-lang="out" data-title="lab_demo.py 的输出（第 2 部分）">2) v1 配置与种子：运行两次结果一样；换 10 个种子；参数写错
+   $ python train.py
+   训练集 2074 段，测试集 519 段，准确率 80.0%
+   $ python train.py
+   训练集 2074 段，测试集 519 段，准确率 80.0%
+   seed=0…9：准确率从 77.5% 到 84.2%，平均 80.6%
+   $ python train.py --set aplha=0.5
+   没有这个参数：aplha（可以用的有 data, seed, test_ratio, ngram, alpha）
+   $ python train.py --set alpha=x
+   alpha 应该是 float，给的是 x</pre>
+<div class="viz" id="viz-seeds">
+  <p class="viz-title">种子不同，准确率不同</p>
+  <p class="viz-hint">每个点是一次运行，鼠标停在点上能看到是哪一次。</p>
+</div>
+<p>固定种子以后，同样的配置跑两次，结果完全一样。但换一个种子，测试集就换了一批段落：10 个种子的准确率从 77.5% 到 84.2%，相差将近 7 个百分点。这是评估方法本身的误差，和模型好坏无关。一个改动如果只让准确率高了 1 个百分点，用一个种子根本看不出来，至少要在好几个种子上一起比（04-实验管理与评测 第 2 章）。</p>
+<p>试一试：</p>
+<ol>
+  <li><code>python train.py --set seed=3 alpha=0.5</code>：一次改两项。</li>
+  <li><code>python train.py --set ngram=[1,2,3]</code>：列表也能改，类型照样检查。</li>
+  <li>在 lab 目录下运行 <code>python v1/train.py</code>：这回能找到数据了。</li>
+</ol>
+<div class="next-problem"><b>问题</b>随机划分时，测试段落的“邻居”（同一章的其他段落）就在训练集里，用词几乎一样，准确率被抬高了。另外，数据文件要是被人改过（重新清洗、多删了几行），代码不会知道，前后两次的数字就没法比。</div>
+</section>
+
+<section class="sec" id="v2">
+<h2>v2 数据清单与按章划分：诚实的数字</h2>
+<div class="adds"><span>data.json：路径 · 哈希 · 行数</span><span>按章划分</span><span>代码拆成 clf/ 包</span><span class="prob">解决：成绩虚高、数据被悄悄改动</span></div>
+<div class="key">两处改动。<b>数据清单</b>记下数据文件的路径、sha256 哈希和行数，训练前先核对，对不上就拒绝训练。<b>按章划分</b>：每门课挑一整章做测试，同一章的段落不会拆到训练集和测试集两边。分类器上线以后要面对的是新写的章节，按章划分模拟的正是这种情况。挑哪一章由 sha256 决定，不依赖 Python 的随机数，换一台机器、换一个 Python 版本，挑出来的都一样。</div>
+<pre data-lang="py" data-title="lab/v2/data.json">{
+  "path": "../../../../03-数据工程/代码示例/data/paragraphs-clean.jsonl",
+  "sha256": "c63daba585f285a3c161ffa2a7029c656778ebdfdb1cfd137fb9f70b283b628b",
+  "rows": 2593,
+  "fields": ["id", "course", "chapter", "text"],
+  "note": "03-数据工程 clean.py 清洗后的段落；数据改了，哈希也要改"
+}</pre>
+<pre data-lang="py" data-title="lab/v2/clf/data.py">def load(manifest_path):
+    """读清单 data.json，找到数据文件，核对哈希和行数，不对就拒绝训练。"""
+    with open(manifest_path, encoding="utf-8") as f:
+        man = json.load(f)
+    here = os.path.dirname(manifest_path)
+    path = os.path.normpath(os.path.join(here, man["path"]))
+    with open(path, "rb") as f:
+        raw = f.read()
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != man["sha256"]:
+        raise SystemExit(f"数据和清单对不上：清单记的是 {man['sha256'][:12]}，"
+                         f"文件实际是 {digest[:12]}")
+    rows = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
+    if len(rows) != man["rows"]:
+        raise SystemExit(f"清单说有 {man['rows']} 行，文件里有 {len(rows)} 行")
+    return rows, digest
+
+def bucket(key, seed):
+    """稳定的哈希：同样的 key 和 seed，在哪台机器上都得到同一个 0 到 1 之间的数。"""
+    h = hashlib.sha256(f"{seed}:{key}".encode("utf-8")).digest()
+    return int.from_bytes(h[:8], "big") / 2 ** 64
+
+def split(rows, how, seed, test_ratio=0.2):
+    """random：逐段随机分。chapter：每门课挑一整章做测试，同一章不会拆到两边。"""
+    if how == "random":
+        rows = rows[:]
+        random.Random(seed).shuffle(rows)
+        cut = int(len(rows) * (1 - test_ratio))
+        return rows[:cut], rows[cut:]
+    chapters = {}
+    for r in rows:
+        chapters.setdefault(r["course"], set()).add(r["chapter"])
+    test_ch = {c: min(chs, key=lambda ch: bucket(f"{c}#{ch}", seed))
+               for c, chs in chapters.items()}
+    train = [r for r in rows if r["chapter"] != test_ch[r["course"]]]
+    test = [r for r in rows if r["chapter"] == test_ch[r["course"]]]
+    return train, test</pre>
+<pre data-lang="out" data-title="lab_demo.py 的输出（第 3 部分）">3) v2 数据清单与划分：按章划分和随机划分；换 10 个种子；数据被改动
+   $ python train.py
+   数据 c63daba585f2，2593 段；划分方式 chapter
+   训练集 1994 段，测试集 599 段，准确率 48.1%（0.4 秒）
+   $ python train.py --set split=random
+   训练集 2074 段，测试集 519 段，准确率 80.0%（0.4 秒）
+   按章，seed=0…9：准确率从 41.8% 到 59.6%，平均 48.7%
+   把第 101 行的一个句号改成逗号，清单不改：
+   $ python train.py
+   数据和清单对不上：清单记的是 c63daba585f2，文件实际是 c9fb22639e5e</pre>
+<div class="viz" id="viz-split">
+  <p class="viz-title">两种划分</p>
+  <p class="viz-hint">每一格是一门课的一章，数字是段数，橙色是测试集。拖动种子，看每门课被挑出来做测试的是哪一章；切换到随机划分对比。下方是两种划分在 10 个种子上的准确率。</p>
+</div>
+<p>准确率从 80.0% 掉到 48.1%，模型并没有变差，是之前的数字虚高了。同一章的相邻段落讲的是同一个主题，用的是同一批专有名词：随机划分时，模型靠记住这些名词就能猜对。按章划分以后，测试章里的专有名词训练时一个都没见过，只能靠一门课通用的用词。</p>
+<p>按章划分也带来了新的麻烦：测试集只有 12 章，换一个种子就换一批章，准确率从 41.8% 到 59.6%，比随机划分晃得厉害得多。章是一个整体，有的章容易、有的章难，12 章的平均值本身就不稳。v4 用交叉验证来缓解这个问题。</p>
+<p>输出的最后一段：把数据文件第 101 行的一个句号改成逗号，清单不改，代码立刻拒绝训练，并报出两个哈希的前 12 位。</p>
+<p>试一试：</p>
+<ol>
+  <li><code>python train.py --set split=random seed=1</code>，和按章划分的同一个种子比较。</li>
+  <li>在上面的图里把种子拖到 1，准确率是 59.6%。它给各门课挑的是哪几章？和种子 0 比，哪些课换了章？</li>
+  <li>打开 data.json 看 note 字段：数据更新以后，哈希和行数要跟着改，而且应该和用到新数据的代码改动一起提交。</li>
+</ol>
+<div class="next-problem"><b>问题</b>纯 Python 的模型太慢，想改写成 NumPy；以后还要调参数、改代码。改完以后准确率从 48.1% 变成 48.4%，这是改进，还是改出了 bug？</div>
+</section>
+
+<section class="sec" id="v3">
+<h2>v3 测试：怎样知道没改坏</h2>
+<div class="adds"><span>NumPy 版模型</span><span>参照实现 reference.py</span><span>手算的小例子</span><span>换进程比较模型指纹</span><span class="prob">解决：改了代码不知道有没有改坏</span></div>
+<div class="key">模型改写成 NumPy：计数变成矩阵，打分变成矩阵运算。为了确认改写没出错，加了三种测试。<b>已知答案</b>：两类、两个字的小例子，概率可以手算。<b>和参照实现比</b>：v2 的纯 Python 版本保留下来当参照，在真实数据上逐段比较分数和预测。<b>性质</b>：换两个哈希种子各训练一次，模型指纹（全部参数的哈希）必须相同。</div>
+<pre data-lang="py" data-title="lab/v3/tests/test_model.py（节选）">class ToyExample(unittest.TestCase):
+    """两类、两个字，概率可以手算。alpha = 1，只用单字，词表 {a, b}：
+    x 类只有一段 "aab"：a 2 次、b 1 次   P(a|x) = 3/5   P(b|x) = 2/5
+    y 类只有一段 "b"  ：b 1 次           P(a|y) = 1/3   P(b|y) = 2/3
+    两类各一段，先验都是 1/2。"""
+
+    def setUp(self):
+        self.nb = model.NaiveBayes(ngram=[1], alpha=1).fit(["aab", "b"], ["x", "y"])
+
+    def test_known_answer(self):
+        want = [1 / 2 * 3 / 5 * 2 / 5, 1 / 2 * 1 / 3 * 2 / 3]
+        np.testing.assert_allclose(np.exp(self.nb.scores("ab")), want)
+        self.assertEqual(self.nb.predict("ab"), "x")
+
+    def test_unseen_gram(self):
+        """训练时没见过的字 c 也要算进去：分子是 alpha，分母和别的字一样。"""
+        want = [1 / 2 * 1 / 5, 1 / 2 * 1 / 3]
+        np.testing.assert_allclose(np.exp(self.nb.scores("c")), want)
+
+class SameInEveryProcess(unittest.TestCase):
+    """每个 Python 进程的字符串哈希都不一样（由 PYTHONHASHSEED 决定），
+    集合和字典的遍历顺序也跟着变。换两个哈希种子各训练一次，模型指纹必须相同。"""
+
+    def test_fingerprint(self):
+        prints = set()
+        for seed in ("1", "2"):
+            env = dict(os.environ, PYTHONHASHSEED=seed, PYTHONIOENCODING="utf-8")
+            cmd = [sys.executable, os.path.join(ROOT, "train.py")]
+            out = subprocess.run(cmd, env=env, capture_output=True, text=True,
+                                 encoding="utf-8").stdout
+            prints |= set(re.findall(r"模型指纹 ([0-9a-f]+)", out))
+        both = " 和 ".join(sorted(prints))
+        self.assertEqual(len(prints), 1, f"两个进程的模型指纹不同：{both}")</pre>
+<pre data-lang="out" data-title="lab_demo.py 的输出（第 4、5 部分）">4) v3 测试：模型改写成 NumPy，跑全部测试
+   $ python train.py
+   数据 c63daba585f2，2593 段；划分方式 chapter
+   训练集 1994 段，测试集 599 段，准确率 48.1%
+   模型指纹 f9f4c7c10a91（0.2 秒）
+   $ python -m unittest
+   Ran 17 tests in 5.754s
+   
+   OK
+
+5) v3 测试：第一次改写时可能犯的三个错，各自让准确率和测试怎样变化
+   正确的改写
+         准确率 48.1%；没通过的测试：全部通过
+   词表用 list(set(...))，没有排序
+         准确率 48.1%；没通过的测试：fingerprint
+   平滑的分母用了每一类自己的词表大小
+         准确率 45.9%；没通过的测试：same_predictions、same_scores、known_answer、
+         unseen_gram
+   切 n-gram 时少切最后一个
+         准确率 48.4%；没通过的测试：same_predictions、same_scores、known_answer、
+         unseen_gram</pre>
+<div class="viz" id="viz-bugs">
+  <p class="viz-title">三个 bug，分别被谁抓住</p>
+  <p class="viz-hint">第 5 部分的结果按测试的种类整理。点一行，看这个改动和它的后果。</p>
+</div>
+<p>三个 bug 各说明一件事。只看准确率，有的 bug 完全看不出来（词表顺序），有的像是参数没调好（平滑），有的甚至像一次改进（n-gram 少切一个）。三种测试各管一类：手算的例子抓公式错误，和参照实现比抓“和原来不一样”，换进程比指纹抓不确定性。它们都很便宜，17 个测试 6 秒跑完。</p>
+<p>试一试：</p>
+<ol>
+  <li><code>python -m unittest -v</code>，看每个测试的名字。</li>
+  <li>把 ToyExample 里的 alpha 改成 0.5，重新手算 P(a|x) 和 P(b|y)，改好 want 让测试通过。</li>
+  <li>在 clf/reference.py 里故意改错一处，看哪些测试失败。参照实现自己错了怎么办？这正是还要有手算例子的原因。</li>
+</ol>
+<div class="next-problem"><b>问题</b>有了测试，可以放心地调参数了。可是试了二十组参数以后，哪个数字是哪组参数、哪版代码、哪版数据跑出来的？每次都看测试集的结果来挑参数，测试集也就不再是“没见过的数据”了。</div>
+</section>
+
+<section class="sec" id="v4">
+<h2>v4 实验记录与交叉验证</h2>
+<div class="adds"><span>runs/&lt;编号&gt;/</span><span>编号 = 配置 + 数据 + 代码 + 评估方式</span><span>按章的 2 折交叉验证</span><span>--final 才看测试集</span><span>sweep.py · compare.py</span><span class="prob">解决：结果对不上号、在测试集上调参</span></div>
+<div class="key">每次运行写一个目录 <code>runs/&lt;编号&gt;/</code>，里面是 record.json（配置、数据哈希、代码哈希、指标、耗时、环境）和每一段的预测。编号就是这四样东西的哈希：四样都一样，就是同一个实验，直接读旧记录，不用重跑；代码改了一个字，编号就变。调参数只看训练集内部的<b>交叉验证</b>（同样按章分折），测试集只在最后用 <code>--final</code> 看一次。</div>
+<pre data-lang="py" data-title="lab/v4/train.py：跑一次，或者读出以前那次">def run(cfg, final=False):
+    """跑一次（或者读出以前那次）。返回 (记录, 是否读的旧记录)。"""
+    rows, digest = data.load(cfg["data"])
+    spec = {"config": {k: v for k, v in cfg.items() if k != "data"}, "data": digest,
+            "code": runs.code_digest(HERE), "eval": "test" if final else "cv"}
+    rid = runs.run_id(spec)
+    old = runs.load(HERE, rid)
+    if old:
+        return old, True
+    t0 = time.perf_counter()
+    train, test = data.split(rows, cfg["split"], cfg["seed"], cfg["test_ratio"])
+    if final:
+        pairs = [(test, fit_predict(cfg, train, test))]
+    else:
+        pairs = [(va, fit_predict(cfg, tr, va))
+                 for tr, va in data.folds(train, cfg["cv_folds"], cfg["seed"])]
+    accs = [accuracy(r, p) for r, p in pairs]
+    metrics = {"acc": sum(accs) / len(accs), "folds": accs}
+    preds = [(r["id"], r["course"], p) for rs, ps in pairs for r, p in zip(rs, ps)]
+    rec = runs.save(HERE, rid, spec, metrics, preds, time.perf_counter() - t0)
+    return rec, False</pre>
+<pre data-lang="py" data-title="lab/v4/clf/runs.py：代码哈希和实验编号">def code_digest(root):
+    """train.py 和 clf/ 下所有 .py 的哈希：改了一个字，代码哈希就变。"""
+    files = sorted(glob.glob(os.path.join(root, "clf", "*.py")))
+    files.append(os.path.join(root, "train.py"))
+    h = hashlib.sha256()
+    for p in files:
+        h.update(os.path.relpath(p, root).replace("\\", "/").encode("utf-8"))
+        with open(p, "rb") as f:
+            h.update(f.read())
+    return h.hexdigest()
+
+def run_id(spec):
+    text = json.dumps(spec, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:10]</pre>
+<pre data-lang="out" data-title="lab_demo.py 的输出（第 6、7 部分）">6) v4 实验记录：跑一次、再跑一次；20 组参数；列表比较
+   $ python train.py
+   记录 runs/b258be75b8
+   数据 c63daba585f2，代码 baf7d81f8b9e，ngram [1, 2]，alpha 0.1
+   2 折交叉验证准确率 49.6%（各折 50.0%、49.3%）
+   $ python train.py
+   记录 runs/b258be75b8（已经跑过，直接读记录）
+   数据 c63daba585f2，代码 baf7d81f8b9e，ngram [1, 2]，alpha 0.1
+   2 折交叉验证准确率 49.6%（各折 50.0%、49.3%）
+   $ python sweep.py
+   20 组参数：新跑 19 组，读旧记录 1 组，用时 7.2 秒
+   $ python sweep.py
+   20 组参数：新跑 0 组，读旧记录 20 组，用时 0.3 秒
+   $ python compare.py
+   共 20 条记录：交叉验证 20 条，测试集 0 条
+     记录        alpha  ngram         准确率   各折
+     fdf94130f9    0.3  1,2,3          50.2%   50.6%  49.7%
+     b258be75b8    0.1  1,2            49.6%   50.0%  49.3%
+     c54d0b5460   0.01  1,2            49.5%   50.0%  49.0%
+     36141e341e    0.3  1,2            49.4%   50.2%  48.6%
+     4ab85063de   0.03  1,2            48.9%   49.5%  48.4%
+     0e1cc3bd6d    0.1  1,2,3          48.9%   49.6%  48.1%
+   ……（后面还有 13 行）
+
+7) v4 实验记录：测试集只用一次；如果拿测试集挑参数会怎样
+   $ python train.py --final
+   测试集准确率 48.1%
+   $ python train.py --final --set alpha=0.3 ngram=[1,2,3]
+   测试集准确率 48.2%
+   20 组参数都在测试集上评估（不该这样做）：最好的是 alpha=0.01 ngram=[1, 2]，49.2%
+   按验证集挑的那组在测试集上是 48.2%；20 组的测试集准确率从 40.4% 到 49.2%</pre>
+<div class="viz" id="viz-sweep">
+  <p class="viz-title">20 组参数</p>
+  <p class="viz-hint">颜色越深，准确率越高。切换交叉验证和测试集；实线框是按交叉验证挑出来的那组，虚线框是测试集上最好的那组。</p>
+</div>
+<p>按交叉验证挑出来的是 alpha 0.3、1 到 3 字：交叉验证 50.2%，测试集 48.2%。如果直接在测试集上挑，最好的是 alpha 0.01、1 到 2 字，49.2%。两种挑法选中的不是同一组，而且 49.2% 是从 20 个数里挑出来的最大值。测试集只有 599 段，最好的 8 组答对的段数在 288 到 295 之间，只差 7 段，挑最大值就把运气也挑了进去。报告这个数，就高估了模型在新数据上的表现。</p>
+<p>实验记录还有一个好处：第二次运行 sweep.py 只用了 0.3 秒，20 组全是读的旧记录。</p>
+<p>试一试：</p>
+<ol>
+  <li>在 clf/model.py 里加一行注释，再运行 <code>python train.py</code>：代码哈希变了，编号也跟着变，会重新跑一遍。</li>
+  <li><code>python compare.py --all</code> 列出全部记录。只用单字（ngram [1]）的几组都排在最后，为什么？</li>
+  <li>把 config.json 里的 cv_folds 改成 3 再跑 sweep.py：哪组参数最好？和 2 折时一样吗？</li>
+</ol>
+<div class="next-problem"><b>问题</b>模型只存在于训练脚本的内存里，别人要用，只能来跑你的代码。而且它报的概率不可信：九成以上的段落它都说“99% 有把握”，实际只对了一半。</div>
+</section>
+
+<section class="sec" id="v5">
+<h2>v5 制品与推理服务</h2>
+<div class="adds"><span>artifacts/&lt;指纹&gt;/：6 个文件</span><span>manifest.json</span><span>温度校准</span><span>serve.py：/health · /predict</span><span>smoke.py 冒烟测试</span><span class="prob">解决：只能在训练脚本里用</span></div>
+<div class="key"><b>制品</b>是一个目录：参数存成 .npy，类别和词表存成 JSON，manifest.json 记下每个文件的哈希、模型指纹、数据和代码的哈希、测试集上的指标。读制品时先核对哈希，被改过就拒绝加载。<b>服务</b>只用标准库：读一个制品，开一个 HTTP 端口。<b>冒烟测试</b>真的把服务启动起来，把测试集的每一段都发一遍，结果必须和离线预测逐段一致；再发几个坏请求，看是不是都被拒绝。</div>
+<pre data-lang="py" data-title="lab/v5/clf/artifact.py：读制品">def load(art_dir):
+    with open(os.path.join(art_dir, "manifest.json"), encoding="utf-8") as f:
+        man = json.load(f)
+    for name, digest in man["files"].items():
+        if sha256(os.path.join(art_dir, name)) != digest:
+            raise ValueError(f"制品里的 {name} 被改过：哈希和 manifest 对不上")
+    head = {k: man[k] for k in ("ngram", "alpha", "temperature")}
+    for name in ("labels", "vocab"):
+        with open(os.path.join(art_dir, name + ".json"), encoding="utf-8") as f:
+            head[name] = json.load(f)
+    arrays = {n: np.load(os.path.join(art_dir, n + ".npy"))
+              for n in ("prior", "unk", "logp")}
+    nb = NaiveBayes.from_parts(head, arrays)
+    if nb.fingerprint() != man["fingerprint"]:
+        raise ValueError("读回来的模型指纹和 manifest 记的不一样")
+    return nb, man</pre>
+<pre data-lang="py" data-title="lab/v5/serve.py：处理一个预测请求">        def do_POST(self):
+            if self.path != "/predict":
+                return self.reply(404, {"error": "没有这个路径"})
+            size = int(self.headers.get("Content-Length") or 0)
+            if size &gt; MAX_BODY:
+                return self.reply(413, {"error": f"请求太大，最多 {MAX_BODY} 字节"})
+            try:
+                body = json.loads(self.rfile.read(size).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return self.reply(400, {"error": "请求不是合法的 JSON"})
+            if not isinstance(body, dict) or not isinstance(body.get("text"), str):
+                return self.reply(400, {"error": "要有字符串字段 text"})
+            text = body["text"]
+            if not text.strip():
+                return self.reply(400, {"error": "text 不能为空"})
+            p = nb.proba(text)
+            top = sorted(range(len(p)), key=lambda i: -p[i])[:3]
+            self.reply(200, {"course": nb.labels[top[0]],
+                             "confidence": float(p[top[0]]),
+                             "top3": [[nb.labels[i], float(p[i])] for i in top],
+                             "model": model_id})</pre>
+<p>导出时还做了一件事：<b>校准置信度</b>。朴素贝叶斯把每个 n-gram 都当作独立的证据。一段 100 字的文字有约 200 个 n-gram，相邻的 n-gram 其实高度相关，却被当成 200 条独立的证据连乘，各类分数之间的差距被放大了许多倍，softmax 以后几乎总有一类接近 1。温度校准把分数除以一个温度 T 再做 softmax：哪一类最大不变，只改置信度。T 用交叉验证的预测来拟合，让对数损失最小，没有用到测试集。</p>
+<pre data-lang="py" data-title="lab/v5/export.py：拟合温度">def fit_temperature(scores, y):
+    """找一个温度 T，让 softmax(分数 / T) 在验证集上的平均对数损失最小。"""
+    S, y = np.array(scores), np.array(y)
+    best = (np.inf, 1.0)
+    for T in np.geomspace(1, 300, 241):
+        p = softmax(S / T)[np.arange(len(y)), y]
+        loss = float(np.mean(-np.log(p + 1e-300)))
+        best = min(best, (loss, float(T)))
+    return best[1]</pre>
+<pre data-lang="out" data-title="lab_demo.py 的输出（第 8、9 部分）">8) v5 推理服务：导出制品
+   $ python export.py
+   制品 artifacts/3bf90e0efa1b，6 个文件，15.4 MB
+   温度 T = 44.8（用交叉验证的预测拟合，没用测试集）
+   测试集准确率 48.2%；平均置信度：原始 0.98，校准后 0.42
+   置信度超过 0.99 的预测：原始 88%，校准后 1%
+
+9) v5 推理服务：冒烟测试
+   $ python smoke.py artifacts/3bf90e0efa1b
+   服务启动用了 0.3 秒，/health → 200，模型 3bf90e0efa1b
+   测试集 599 段：服务的结果和离线不同的有 0 段
+   坏请求：坏 JSON → 400，缺 text → 400，text 为空 → 400，未知路径 → 404
+   延迟（毫秒）：p50 2.86  p90 3.22  p99 4.15  最大 4.87
+   冒烟测试通过</pre>
+<div class="viz" id="viz-calib">
+  <p class="viz-title">置信度说的是实话吗</p>
+  <p class="viz-hint">把测试集的 599 个预测按置信度分成 10 组。左图的柱子是每组实际答对的比例，短横线是这组的平均置信度，两者重合说明置信度可信；右图是每组有多少段。</p>
+</div>
+<p>校准前，599 段里有 563 段的置信度在 0.9 以上，这些段实际只对了 48.8%。校准后，置信度和实际正确率大致对得上：按段数加权，每组的平均置信度和实际正确率平均相差 0.14，校准前是 0.50。有了可信的置信度，才能做第 1 章说的“只在有把握时自动分类，其余交给人”。</p>
+<pre data-lang="out" data-title="lab_demo.py 的输出（第 10 部分）">10) v5 推理服务：服务里悄悄把输入截到前 128 个字，冒烟测试会怎样
+   $ python smoke.py artifacts/3bf90e0efa1b
+   测试集 599 段：服务的结果和离线不同的有 195 段
+   冒烟测试失败：195 段和离线结果不同
+   同一个服务，客户端给 socket 设 10 秒超时和不设超时，各发测试集的 599 段：
+   不设超时：p50 2.89  p90 3.24  p99 3.79 毫秒
+   超时 10 秒：p50 3.18  p90 19.48  p99 28.32 毫秒</pre>
+<p>冒烟测试抓住了一种很隐蔽的问题。服务里为了“控制延迟”，悄悄把输入截到前 128 个字：离线评估用的是完整段落，服务用的是截断后的段落，两边的模型一模一样，结果却不一样。这叫<b>训练与服务的偏差</b>（training-serving skew）。</p>
+<div class="viz" id="viz-skew">
+  <p class="viz-title">截断影响了哪些段落</p>
+  <p class="viz-hint">测试集段落的长度分布，每根柱子 16 个字宽。128 字右边的段落都被截断了，置信度全都变了；橙色是连预测的课程都变了的。</p>
+</div>
+<p>长于 128 字的 195 段，置信度全都变了，其中 28 段连课程都变了。如果只看服务的准确率，28 段只占测试集的 5%，很容易当成正常波动。逐段和离线结果比，一段都不放过，才能抓住它。</p>
+<p>输出最后两行是量延迟时踩到的一个坑：客户端给 socket 设了 10 秒超时，p90 就从 3.24 毫秒变成 19.48 毫秒。服务并没有变慢，变的是客户端：在这台 Windows 机器上，带超时的读取走的是另一条等待路径，计时以系统时钟的刻度为单位，一部分请求被凑到了下一个刻度。测量工具本身也要验证。smoke.py 最后改成不设超时，另开一个看门狗线程，120 秒还没结束就强制退出。</p>
+<p>试一试：</p>
+<ol>
+  <li><code>python serve.py artifacts/&lt;编号&gt;</code>，另开一个终端，用 Python 向 <code>http://127.0.0.1:8401/predict</code> 发 <code>{"text": "进程和线程有什么区别"}</code>，看返回的 top3 和置信度。</li>
+  <li>用文本编辑器改掉 <code>artifacts/&lt;编号&gt;/labels.json</code> 里的一个字，再启动服务：会被拒绝。</li>
+  <li>发一个 70 KB 的请求，应该得到 413。</li>
+</ol>
+<div class="next-problem"><b>问题</b>服务上线以后，你不在它旁边。用户发来的内容会变，比如课程表上加了新课：模型不会报错，只会安静地给出错误的答案。而每次改代码、发新版本时，测试、比较准确率、冒烟测试这些步骤，全靠人记得去做。</div>
+</section>
+
+<section class="sec" id="v6">
+<h2>v6 监控与持续集成</h2>
+<div class="adds"><span>请求日志（不记原文）</span><span>制品里的预测画像</span><span>monitor.py：PSI · 错误率 · p99</span><span>ci.py：6 步检查</span><span>releases/ · CURRENT · 保留 3 个版本</span><span class="prob">解决：上线后不知道好不好、发布靠记性</span></div>
+<div class="key"><b>监控</b>：服务把每个请求的预测、置信度和耗时写进日志，不记原文。上线以后拿不到正确答案，但可以看<b>预测的分布</b>有没有变：导出制品时顺便记下模型在测试集上各类预测的占比（画像）；监控每 100 个请求算一次和画像的差距（PSI），超过 0.25 就报警。<b>持续集成</b>：任何改动都要依次通过单元测试、构建、质量门槛、可复现、冒烟测试，全部通过才发布。发布就是原子地改写 CURRENT 里记的版本号，旧版本保留 3 个，回滚只要改回去。</div>
+<pre data-lang="py" data-title="lab/v6/monitor.py：PSI">def psi(p, q):
+    """两个分布的 PSI = Σ (p - q) · ln(p / q)。两边都先加一点平滑，避免 0。"""
+    keys = sorted(set(p) | set(q))
+    a = [p.get(k, 0) + 1e-3 for k in keys]
+    b = [q.get(k, 0) + 1e-3 for k in keys]
+    sa, sb = sum(a), sum(b)
+    a, b = [x / sa for x in a], [y / sb for y in b]
+    return sum((x - y) * math.log(x / y) for x, y in zip(a, b))</pre>
+<pre data-lang="out" data-title="lab_demo.py 的输出（第 11 部分）">11) v6 监控：带日志开服务，发三段流量（新内容 0%、30%、70%），再看监控
+   $ python traffic.py artifacts/3bf90e0efa1b
+   发了 1200 个请求，新内容 400 个；日志 logs/requests.jsonl
+   $ python monitor.py logs/requests.jsonl artifacts/3bf90e0efa1b
+   基准（测试集）：最多的预测 性能与分布式 20%，平均置信度 0.42
+   窗口    PSI  最多的预测        平均置信度  错误率  p99 毫秒  报警
+      1   0.06  性能与分布式 16%        0.45      0%      0.81
+      2   0.14  性能与分布式 26%        0.40      0%      1.00
+      3   0.16  性能与分布式 26%        0.45      0%      1.20
+      4   0.10  性能与分布式 17%        0.40      0%      0.88
+      5   0.08  性能与分布式 19%        0.37      0%      0.87
+      6   0.22  部署与推理   17%        0.40      0%      1.04
+      7   0.10  性能与分布式 18%        0.36      0%      0.92
+      8   0.13  性能与分布式 16%        0.36      0%      0.98
+      9   0.55  程序设计     21%        0.38      0%      0.85  PSI
+     10   0.36  程序设计     24%        0.37      0%      1.10  PSI
+     11   0.55  程序设计     31%        0.36      0%      1.05  PSI
+     12   0.79  程序设计     25%        0.35      0%      0.89  PSI
+   12 个窗口里有 4 个报警：第 9、10、11、12 个</pre>
+<div class="viz" id="viz-monitor">
+  <p class="viz-title">监控：每个窗口和画像差多少</p>
+  <p class="viz-hint">1200 个请求分三段，新内容（03-工程实践 的段落，模型没见过的课）分别占 0%、30%、70%。柱子是每个窗口的 PSI，超过阈值就报警（橙色）。换窗口大小，拖动阈值，鼠标停在柱子上看细节。</p>
+</div>
+<p>第 1 段流量和画像来自同一批段落，PSI 本该是 0，实际在 0.06 到 0.16 之间晃：100 个请求分到 12 类，每类平均不到 9 个，抽样误差就有这么大。第 3 段（七成新内容）PSI 跳到 0.36–0.79，从第 9 个窗口起报警，占比最多的预测变成了程序设计：模型没见过命令行、Git 这些课，就把它们归到最像的旧课里。第 2 段（三成新内容）一次也没报警，最高 0.22。</p>
+<p>在图里把窗口换成 200：抽样噪声小了，第 1 段只有 0.02、0.03，第 2 段是 0.08、0.06，把阈值降到 0.05 就能抓住第 2 段，而且不误报。代价是每 200 个请求才判断一次，报警来得更晚。窗口换成 50 正好相反：反应快，可第 1 段就有 4 次误报。窗口大小和阈值要一起选。</p>
+<p>平均置信度在表里只看、不报警：第 1 段在 0.40 到 0.45 之间，第 3 段在 0.35 到 0.38 之间，差得不多。对没见过的内容，这个模型照样会给出不低的置信度，用它报警不可靠。</p>
+<pre data-lang="py" data-title="lab/v6/ci.py：质量门槛和可复现检查">def step_gate(ctx):
+    acc = ctx["man"]["metrics"]["test_acc"]
+    if acc &lt; MIN_ACC:
+        return False, f"准确率 {acc:.1%}，低于底线 {MIN_ACC:.0%}"
+    cur = current()
+    if cur:
+        old = manifest(os.path.join(REL, cur))["metrics"]["test_acc"]
+        if acc &lt; old - MAX_DROP:
+            drop = (old - acc) * 100
+            return False, (f"准确率 {acc:.1%}，比正在用的 {cur} 的 {old:.1%} "
+                           f"低了 {drop:.1f} 个百分点")
+        return True, f"{acc:.1%}，正在用的版本是 {old:.1%}"
+    return True, f"{acc:.1%}，还没有发布过的版本，只看底线 {MIN_ACC:.0%}"
+
+def step_repro(ctx):
+    other = build("b", "2")
+    a, b = ctx["art"], other
+    names = sorted(set(os.listdir(a)) | set(os.listdir(b)))
+    digest = lambda p: sha256(p) if os.path.exists(p) else None
+    diff = [n for n in names
+            if digest(os.path.join(a, n)) != digest(os.path.join(b, n))]
+    if diff or os.path.basename(a) != os.path.basename(b):
+        return False, f"两次构建不一样：{', '.join(diff) or '编号不同'}"
+    return True, f"两次构建的 {len(names)} 个文件逐字节相同"</pre>
+<pre data-lang="out" data-title="lab_demo.py 的输出（第 12 部分）">12) v6 持续集成：先正常跑一次并发布，再试四种有问题的改动，每次都从正常的代码改起
+   ── 第一次运行
+   $ python ci.py
+   [1/6] 单元测试  通过  24 个测试全部通过（8.9 秒）
+   [2/6] 构建　　  通过  制品 3bf90e0efa1b，测试集准确率 48.2%（1.5 秒）
+   [3/6] 质量门槛  通过  48.2%，还没有发布过的版本，只看底线 40%（0.0 秒）
+   [4/6] 可复现　  通过  两次构建的 6 个文件逐字节相同（1.6 秒）
+   [5/6] 冒烟测试  通过  服务和离线结果逐段一致；延迟 p50 3.08 毫秒（2.8 秒）
+   [6/6] 发布　　  通过  CURRENT → 3bf90e0efa1b，保留 1 个版本（0.0 秒）
+   全部通过，用时 15 秒
+   ── config.json 里 ngram 改成 [1]
+   $ python ci.py
+   [1/6] 单元测试  通过  24 个测试全部通过（2.8 秒）
+   [2/6] 构建　　  通过  制品 0baa3a5d1914，测试集准确率 41.2%（0.6 秒）
+   [3/6] 质量门槛  失败  准确率 41.2%，比正在用的 3bf90e0efa1b 的 48.2% 低了 7.0
+         个百分点（0.0 秒）
+   停在第 3 步，没有发布；正在用的版本仍是 3bf90e0efa1b
+   ── manifest 里记下构建时间
+   $ python ci.py
+   [1/6] 单元测试  通过  24 个测试全部通过（8.8 秒）
+   [2/6] 构建　　  通过  制品 3bf90e0efa1b，测试集准确率 48.2%（1.6 秒）
+   [3/6] 质量门槛  通过  48.2%，正在用的版本是 48.2%（0.0 秒）
+   [4/6] 可复现　  失败  两次构建不一样：manifest.json（1.6 秒）
+   停在第 4 步，没有发布；正在用的版本仍是 3bf90e0efa1b
+   ── 服务里把输入截到前 128 个字
+   $ python ci.py
+   [1/6] 单元测试  通过  24 个测试全部通过（9.0 秒）
+   [2/6] 构建　　  通过  制品 3bf90e0efa1b，测试集准确率 48.2%（1.7 秒）
+   [3/6] 质量门槛  通过  48.2%，正在用的版本是 48.2%（0.0 秒）
+   [4/6] 可复现　  通过  两次构建的 6 个文件逐字节相同（1.6 秒）
+   [5/6] 冒烟测试  失败  冒烟测试失败：195 段和离线结果不同（2.7 秒）
+   停在第 5 步，没有发布；正在用的版本仍是 3bf90e0efa1b
+   ── 切 n-gram 时少切最后一个
+   $ python ci.py
+   [1/6] 单元测试  失败  24 个测试里 4 个没过：test_same_predictions,
+         test_same_scores, test_known_answer, test_unseen_gram（8.9 秒）
+   停在第 1 步，没有发布；正在用的版本仍是 3bf90e0efa1b
+   releases/ 里现在有：3bf90e0efa1b  CURRENT  HISTORY</pre>
+<div class="viz" id="viz-ci">
+  <p class="viz-title">持续集成：五次运行</p>
+  <p class="viz-hint">每一行是一次运行，每一格是一步：✓ 通过，✗ 失败，空着的是没有运行。点一行看完整的输出。</p>
+</div>
+<p>四种有问题的改动，各被一步拦下，每一步拦的东西都不一样：</p>
+<ul>
+  <li><b>ngram 改成 [1]</b>：测试全部通过，代码没错，是模型变差了 7.0 个百分点，<b>质量门槛</b>拦下。门槛和正在用的版本比，不只和一个写死的底线比。</li>
+  <li><b>manifest 里记下构建时间</b>：模型一模一样，但两次构建的 manifest.json 不同，<b>可复现</b>检查拦下。制品不可复现，以后就没法确认线上跑的是不是这份代码构建出来的。</li>
+  <li><b>服务里截断输入</b>：单元测试只测模型，测不到服务，<b>冒烟测试</b>拦下。</li>
+  <li><b>n-gram 少切一个</b>：<b>单元测试</b>拦下，后面的步骤都不再运行。</li>
+</ul>
+<p>每次失败都停在出错的那一步，CURRENT 一直指向第一次发布的 3bf90e0efa1b，线上服务不受影响。</p>
+<p>试一试：</p>
+<ol>
+  <li>把 monitor.py 的 WINDOW 改成 200、PSI_ALERT 改成 0.05，对同一份日志重新运行 monitor.py。</li>
+  <li>把 ci.py 的 MAX_DROP 改成 0.1，再试 ngram 改成 [1] 的改动：会发布吗？这样的门槛合理吗？</li>
+  <li>什么都不改，连续运行两次 ci.py：第二次的发布那一步会说什么？HISTORY 里有几行？</li>
+</ol>
+<div class="next-problem"><b>之后</b>系统能跑了，但它会慢慢变旧：新课出现、用户的写法变化、标注跟不上。上线以后怎样复盘、怎样还技术债、怎样避开机器学习系统特有的那些坑，是第 2 章的内容。</div>
+</section>
+
+<section class="end" id="summary">
+<h2>小结</h2>
+<div class="summary-grid">
+  <div><b>可重复</b>：参数写进配置，随机数用固定的种子，路径按配置文件解析。同样的输入，在哪里运行都得到同样的结果。</div>
+  <div><b>诚实的评估</b>：划分方式要模拟真实的使用场景。按章划分把 80.0% 降到 48.1%，降掉的是虚高的部分。数据用清单和哈希锁定。</div>
+  <div><b>测试</b>：已知答案、和参照实现比、性质不变，各抓一类 bug。只看准确率，有的 bug 看不出来，有的甚至像一次改进。</div>
+  <div><b>实验记录</b>：编号由配置、数据、代码和评估方式决定，同样的实验不用重跑。用交叉验证挑参数，测试集只看一次。</div>
+  <div><b>制品与服务</b>：制品自带哈希和指纹，服务只读制品。冒烟测试保证服务和离线结果逐段一致。置信度要校准才能用。</div>
+  <div><b>监控与持续集成</b>：没有标签也能看预测分布的漂移，窗口和阈值决定能看到多小的变化。每次发布都走同样的检查，失败就停在原地。</div>
+</div>
+</section>
+
+<section class="end" id="exercises">
+<h2>练习</h2>
+<ol class="exercises">
+  <li><p>v0 从上一级目录运行时找不到数据。v1 是怎样做到在任何目录下运行都能找到的？如果把 config.json 里的路径改成绝对路径，又会有什么问题？</p><span class="lvl e">基础</span>
+    <details><summary>参考答案</summary><p>v1 用 <code>os.path.dirname(os.path.abspath(__file__))</code> 求出脚本所在的目录，把配置里的相对路径接在它后面，结果和当前目录无关。绝对路径在自己的电脑上能用，换一台机器、换一个用户名、把项目挪个位置就失效了，而且会把本机的目录结构（往往含用户名）写进代码库。</p></details></li>
+  <li><p>随机划分 80.0%，按章划分 48.1%。如果有人问“这个分类器的准确率是多少”，该报哪个数？什么情况下随机划分的数字反而是合适的？</p><span class="lvl e">基础</span>
+    <details><summary>参考答案</summary><p>报按章划分的 48.1%，并说明划分方式。分类器上线以后要分的是新写的章节，它们的专有名词训练时没见过，按章划分模拟的就是这种情况。如果实际的用法是“同一批章节里还有一些段落没标注，让模型补上”，测试段落的邻居确实在训练集里，那时随机划分才反映真实情况。划分方式要跟着使用场景走。</p></details></li>
+  <li><p>v3 里“词表用 list(set(...))”的改动，准确率一点没变，和参照实现的比较也全部通过。为什么？既然预测都一样，这个 bug 到底有什么害处？</p><span class="lvl m">进阶</span>
+    <details><summary>参考答案</summary><p>词表的顺序只决定参数矩阵里列的排列。每一类的分数是把这段文字里各个 n-gram 的对数概率加起来，和它们排在第几列无关，所以分数和预测都不变。但集合的遍历顺序取决于字符串的哈希，每个 Python 进程都不一样，于是每次训练得到的矩阵列顺序不同，模型指纹不同，导出的制品字节不同。后果是：无法确认两次构建是同一个模型（v6 的可复现检查会失败），实验记录和制品不能靠哈希来比对、缓存和追溯。</p></details></li>
+  <li><p>v4 的实验编号由配置、数据哈希、代码哈希和评估方式算出来。如果只用配置算编号，会出什么问题？代码哈希只包括 train.py 和 clf/*.py，不包括 sweep.py 和 compare.py，为什么？</p><span class="lvl m">进阶</span>
+    <details><summary>参考答案</summary><p>只用配置的话，改了模型代码（比如修了 n-gram 的 bug）或者换了数据以后再跑，会直接读出旧记录，拿到的是旧代码、旧数据的结果，而且看不出来。sweep.py 只是按不同的配置多次调用 run()，compare.py 只读记录，它们改了不影响任何一次运行的结果；把它们算进去，改一下输出格式就会让全部记录失效，白白重跑。原则是：会影响结果的都算进去，不影响的不要算。</p></details></li>
+  <li><p>监控的第 1 段流量和画像来自同一批段落，窗口为 100 时 PSI 却在 0.06 到 0.16 之间。粗略估算：有 k 类、窗口里有 n 个请求时，纯抽样误差造成的 PSI 大约是 (k − 1)/n。用它估计窗口 100、200、400 时的噪声，和图里第 1 段的实际值比较。为什么窗口越大，实际值比估计值低得越多？</p><span class="lvl h">挑战</span>
+    <details><summary>参考答案</summary><p>k = 12：窗口 100 约 0.11，和实际的 0.06–0.16 相符；窗口 200 约 0.055，实际 0.02、0.03；窗口 400 约 0.03，实际 0.01。估计公式假设请求是从一个无限大的总体里独立抽出来的。而这里第 1 段的请求取自测试集的 599 段，画像也是用这 599 段算的，而且是不放回地抽：窗口越大，取到的段落越接近整个测试集，和画像的差距就越小（有限总体修正，方差乘以约 (599 − n)/598，n = 400 时只剩三分之一）。真实流量没有这个“好处”，噪声更接近 (k − 1)/n，所以阈值至少要比它高好几倍。</p></details></li>
+  <li><p>持续集成的四种坏改动各被一步拦下。设计一个能通过全部 6 步、却会伤害用户的改动，再想想要加什么检查才能拦住它。</p><span class="lvl h">挑战</span>
+    <details><summary>参考答案</summary><p>例子：换一组参数，总准确率只降 0.5 个百分点（门槛允许降 1 个点），可某一门课的准确率掉了十几个百分点。第 2 章会看到，两个总准确率只差 1 段的模型，各门课可以相差 ±16 个百分点。再如服务和离线共用同一段有 bug 的预处理代码，冒烟测试比的是两边一致，两边错得一样就查不出来。对应的检查：按课程分别设门槛（切片评估）；冒烟测试里加几条手写了正确答案的“金标准”请求；对新版本先做影子流量或金丝雀发布（06-部署与运维 第 2 章），比较线上的预测分布。</p></details></li>
+</ol>
+</section>
+
+<section class="end" id="more">
+<h2>延伸</h2>
+<ul class="resources">
+  <li><a href="chapter-01.html">第 1 章 从问题到第一个版本</a> <span class="muted">— 基线、最小可行版本和设计文档；v0 就是那里说的最小可行版本</span></li>
+  <li><a href="chapter-02.html">第 2 章 复盘与长期维护</a> <span class="muted">— 试验台留下的问题：新课、反馈回路、牵一发而动全身</span></li>
+  <li><a href="../03-数据工程/chapter-03.html">03-数据工程 第 3 章 划分、泄漏与数据版本</a> <span class="muted">— 按章划分和数据清单的来龙去脉</span></li>
+  <li><a href="../04-实验管理与评测/chapter-03.html">04-实验管理与评测 第 3 章 实验记录与误差分析</a> <span class="muted">— 实验记录要记什么、怎样比较</span></li>
+  <li><a href="../06-部署与运维/chapter-02.html">06-部署与运维 第 2 章 发布与回滚</a> <span class="muted">— 金丝雀、影子流量和自动回滚</span></li>
+  <li><a href="../06-部署与运维/chapter-03.html">06-部署与运维 第 3 章 可观测性与可靠性</a> <span class="muted">— 日志、指标、告警怎样设计</span></li>
+  <li><a href="https://papers.nips.cc/paper/5656-hidden-technical-debt-in-machine-learning-systems" target="_blank" rel="noopener">Sculley 等：Hidden Technical Debt in Machine Learning Systems（NeurIPS 2015）</a> <span class="muted">— 那张“模型只是中间一小块”的图出自这里</span></li>
+  <li><a href="https://developers.google.com/machine-learning/guides/rules-of-ml" target="_blank" rel="noopener">Martin Zinkevich：Rules of Machine Learning</a> <span class="muted">— 第一条规则：没有机器学习也能上线的话，先别用机器学习</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+const D = {"lab":{"v0":{"runs":[82.7,82.3,81.3],"err":"FileNotFoundError: [Errno 2] No such file or directory: '../../../../03-数据工程/代码示例/data/paragraphs-clean.jsonl'"},"v1":{"acc":80.0,"seeds":[80.0,78.4,81.5,84.2,82.5,80.7,80.5,79.2,77.5,81.3],"bad":["没有这个参数：aplha（可以用的有 data, seed, test_ratio, ngram, alpha）","alpha 应该是 float，给的是 x"]},"v2":{"chapter":48.1,"random":80.0,"seeds":[48.1,59.6,50.7,53.0,51.9,42.8,45.3,41.8,49.1,44.9],"tamper":"数据和清单对不上：清单记的是 c63daba585f2，文件实际是 c9fb22639e5e","counts":{"程序设计-Python与C++":{"1":62,"2":57,"3":50,"4":54,"5":44,"6":58},"数据结构与算法":{"1":61,"2":49,"3":47,"4":52,"5":42,"6":52},"计算机组成原理":{"1":48,"2":40,"3":44,"4":52,"5":54,"6":41},"操作系统":{"1":35,"2":42,"3":43,"4":48,"5":37},"计算机网络":{"1":38,"2":41,"3":47,"4":50,"5":41,"6":45},"数据库系统":{"1":50,"2":38,"3":42,"4":38,"5":40,"6":43},"张量与自动微分":{"1":55,"2":47,"3":41},"模块损失与数据":{"1":42,"2":42,"3":36},"训练验证与复现":{"1":35,"2":73,"3":53},"CNN与Transformer":{"1":47,"2":56,"3":58},"性能与分布式":{"1":65,"2":67,"3":59},"部署与推理":{"1":61,"2":57,"3":74}},"test_ch":[{"程序设计-Python与C++":3,"数据结构与算法":3,"计算机组成原理":4,"操作系统":3,"计算机网络":2,"数据库系统":2,"张量与自动微分":3,"模块损失与数据":2,"训练验证与复现":2,"CNN与Transformer":2,"性能与分布式":3,"部署与推理":2},{"程序设计-Python与C++":5,"数据结构与算法":5,"计算机组成原理":4,"操作系统":1,"计算机网络":4,"数据库系统":2,"张量与自动微分":3,"模块损失与数据":2,"训练验证与复现":1,"CNN与Transformer":2,"性能与分布式":1,"部署与推理":2},{"程序设计-Python与C++":5,"数据结构与算法":4,"计算机组成原理":6,"操作系统":2,"计算机网络":2,"数据库系统":3,"张量与自动微分":2,"模块损失与数据":1,"训练验证与复现":3,"CNN与Transformer":2,"性能与分布式":2,"部署与推理":2},{"程序设计-Python与C++":4,"数据结构与算法":5,"计算机组成原理":3,"操作系统":1,"计算机网络":2,"数据库系统":1,"张量与自动微分":2,"模块损失与数据":2,"训练验证与复现":2,"CNN与Transformer":1,"性能与分布式":3,"部署与推理":2},{"程序设计-Python与C++":5,"数据结构与算法":4,"计算机组成原理":4,"操作系统":3,"计算机网络":1,"数据库系统":5,"张量与自动微分":2,"模块损失与数据":3,"训练验证与复现":2,"CNN与Transformer":2,"性能与分布式":1,"部署与推理":1},{"程序设计-Python与C++":4,"数据结构与算法":3,"计算机组成原理":1,"操作系统":3,"计算机网络":3,"数据库系统":6,"张量与自动微分":3,"模块损失与数据":1,"训练验证与复现":1,"CNN与Transformer":3,"性能与分布式":2,"部署与推理":1},{"程序设计-Python与C++":5,"数据结构与算法":2,"计算机组成原理":1,"操作系统":5,"计算机网络":1,"数据库系统":4,"张量与自动微分":1,"模块损失与数据":3,"训练验证与复现":1,"CNN与Transformer":1,"性能与分布式":3,"部署与推理":2},{"程序设计-Python与C++":3,"数据结构与算法":1,"计算机组成原理":1,"操作系统":4,"计算机网络":6,"数据库系统":5,"张量与自动微分":1,"模块损失与数据":2,"训练验证与复现":3,"CNN与Transformer":3,"性能与分布式":2,"部署与推理":2},{"程序设计-Python与C++":2,"数据结构与算法":3,"计算机组成原理":2,"操作系统":4,"计算机网络":1,"数据库系统":3,"张量与自动微分":2,"模块损失与数据":1,"训练验证与复现":3,"CNN与Transformer":3,"性能与分布式":3,"部署与推理":3},{"程序设计-Python与C++":6,"数据结构与算法":6,"计算机组成原理":1,"操作系统":5,"计算机网络":2,"数据库系统":3,"张量与自动微分":1,"模块损失与数据":3,"训练验证与复现":1,"CNN与Transformer":1,"性能与分布式":2,"部署与推理":2}]},"v3":{"tests":17,"secs":6.03574039999512,"bugs":[{"name":"正确的改写","acc":48.1,"failed":[]},{"name":"词表用 list(set(...))，没有排序","acc":48.1,"failed":["test_fingerprint"]},{"name":"平滑的分母用了每一类自己的词表大小","acc":45.9,"failed":["test_same_predictions","test_same_scores","test_known_answer","test_unseen_gram"]},{"name":"切 n-gram 时少切最后一个","acc":48.4,"failed":["test_same_predictions","test_same_scores","test_known_answer","test_unseen_gram"]}]},"v4":{"runs":[{"alpha":0.03,"ngram":[1],"acc":0.44691405195294787,"folds":[0.43733092876465285,0.45649717514124294]},{"alpha":0.1,"ngram":[1,2,3],"acc":0.48864911127752897,"folds":[0.49594229035166815,0.48135593220338985]},{"alpha":0.1,"ngram":[2,3],"acc":0.4376518775503966,"folds":[0.43462578899909826,0.4406779661016949]},{"alpha":1.0,"ngram":[1,2,3],"acc":0.4835587616471296,"folds":[0.5004508566275925,0.4666666666666667]},{"alpha":0.3,"ngram":[1,2],"acc":0.4940649946763257,"folds":[0.5022542831379622,0.4858757062146893]},{"alpha":1.0,"ngram":[2,3],"acc":0.4834614581263723,"folds":[0.4878268710550045,0.47909604519774013]},{"alpha":0.3,"ngram":[1],"acc":0.44430621570815054,"folds":[0.44454463480613166,0.4440677966101695]},{"alpha":0.1,"ngram":[1],"acc":0.4441977044520181,"folds":[0.4409377817853922,0.44745762711864406]},{"alpha":0.03,"ngram":[1,2],"acc":0.4893281981527614,"folds":[0.4950405770964833,0.48361581920903957]},{"alpha":0.01,"ngram":[1],"acc":0.44205753643787604,"folds":[0.43552750225428316,0.4485875706214689]},{"alpha":1.0,"ngram":[1,2],"acc":0.46606705282409455,"folds":[0.4824165915238954,0.4497175141242938]},{"alpha":0.03,"ngram":[2,3],"acc":0.4251251954985659,"folds":[0.4220018034265104,0.42824858757062145]},{"alpha":0.1,"ngram":[1,2],"acc":0.496102255302023,"folds":[0.4995491433724076,0.49265536723163844]},{"alpha":0.01,"ngram":[1,2],"acc":0.49497231179919815,"folds":[0.4995491433724076,0.4903954802259887]},{"alpha":0.03,"ngram":[1,2,3],"acc":0.4743190027153286,"folds":[0.47971145175834085,0.4689265536723164]},{"alpha":0.3,"ngram":[2,3],"acc":0.4695822061917644,"folds":[0.47249774571686204,0.4666666666666667]},{"alpha":0.01,"ngram":[1,2,3],"acc":0.4818750541282675,"folds":[0.4914337240757439,0.47231638418079097]},{"alpha":1.0,"ngram":[1],"acc":0.4357343359162069,"folds":[0.43192064923354373,0.43954802259887005]},{"alpha":0.01,"ngram":[2,3],"acc":0.4359513584284717,"folds":[0.43913435527502254,0.4327683615819209]},{"alpha":0.3,"ngram":[1,2,3],"acc":0.5015181387008197,"folds":[0.5058611361587015,0.4971751412429379]}],"sweep_secs":7.366098200000124,"cached_secs":0.5075700999877881,"chosen":{"alpha":0.3,"ngram":[1,2,3],"acc":0.5015181387008197,"folds":[0.5058611361587015,0.4971751412429379]},"chosen_test":48.2,"test_all":[[0.01,[1],0.4056761268781302],[0.01,[1,2],0.49248747913188645],[0.01,[1,2,3],0.48747913188647746],[0.01,[2,3],0.4741235392320534],[0.03,[1],0.41235392320534225],[0.03,[1,2],0.48414023372287146],[0.03,[1,2,3],0.48080133555926546],[0.03,[2,3],0.4507512520868113],[0.1,[1],0.41903171953255425],[0.1,[1,2],0.48080133555926546],[0.1,[1,2,3],0.48414023372287146],[0.1,[2,3],0.44741235392320533],[0.3,[1],0.41235392320534225],[0.3,[1,2],0.48247078464106846],[0.3,[1,2,3],0.48247078464106846],[0.3,[2,3],0.4741235392320534],[1.0,[1],0.4040066777963272],[1.0,[1,2],0.4090150250417362],[1.0,[1,2,3],0.41235392320534225],[1.0,[2,3],0.4707846410684474]]},"v5":{"export":["制品 artifacts/3bf90e0efa1b，6 个文件，15.4 MB","温度 T = 44.8（用交叉验证的预测拟合，没用测试集）","测试集准确率 48.2%；平均置信度：原始 0.98，校准后 0.42","置信度超过 0.99 的预测：原始 88%，校准后 1%"],"temperature":44.8,"calib":[[0.9467,0.1528,0,78,0],[0.9922,0.1244,0,26,0],[1.0,0.6244,0,93,0],[1.0,0.8373,0,127,0],[1.0,0.4289,0,95,0],[0.9955,0.1346,0,46,0],[1.0,0.9637,0,108,0],[1.0,0.603,1,104,0],[1.0,0.9505,0,132,0],[1.0,0.5241,1,101,0],[1.0,0.3028,1,79,0],[0.9987,0.2407,1,97,0],[1.0,0.3131,1,43,0],[1.0,0.4502,1,125,0],[1.0,0.4836,1,97,0],[1.0,0.8788,0,106,0],[1.0,0.5582,0,79,0],[0.9794,0.2266,0,66,0],[0.9502,0.1162,0,9,0],[1.0,0.3557,1,62,0],[1.0,0.8108,1,93,0],[1.0,0.5811,1,75,0],[1.0,0.7079,0,86,0],[0.5418,0.1753,0,48,0],[0.6522,0.4181,1,124,0],[1.0,0.5962,1,101,0],[1.0,0.1747,1,21,0],[1.0,0.8335,1,114,0],[1.0,0.6447,1,104,0],[0.9998,0.1534,0,50,0],[0.9998,0.1965,0,86,0],[1.0,0.6079,1,109,0],[1.0,0.7537,1,105,0],[1.0,0.9816,1,109,0],[1.0,0.2849,0,65,0],[1.0,0.1227,0,9,0],[1.0,0.2694,1,56,0],[1.0,0.3859,1,66,0],[1.0,0.2485,1,52,0],[1.0,0.5963,0,65,0],[0.9898,0.1423,0,35,0],[0.9994,0.3338,1,113,0],[1.0,0.1363,0,36,0],[0.9999,0.3945,0,73,0],[1.0,0.8163,0,137,0],[1.0,0.1781,1,27,0],[1.0,0.1908,1,23,0],[1.0,0.1793,1,23,0],[1.0,0.6043,1,51,0],[1.0,0.8104,1,78,0],[1.0,0.4445,1,90,0],[0.5902,0.1159,0,32,0],[1.0,0.6983,1,96,0],[0.9636,0.1223,0,28,0],[1.0,0.9689,0,157,0],[1.0,0.5489,1,131,0],[1.0,0.3314,0,57,0],[1.0,0.7649,1,86,0],[1.0,0.1962,1,34,0],[1.0,0.959,1,134,0],[1.0,0.9889,1,104,0],[1.0,0.1474,1,28,0],[1.0,0.4727,1,96,0],[1.0,0.1946,1,83,0],[1.0,0.4216,1,52,0],[1.0,0.9991,1,146,0],[1.0,0.7059,1,112,0],[1.0,0.9523,1,92,0],[1.0,0.965,1,136,0],[1.0,0.2824,1,49,0],[1.0,0.4634,1,58,0],[1.0,0.9318,1,83,0],[1.0,0.4718,1,98,0],[0.9988,0.1242,1,29,0],[1.0,0.5462,1,132,0],[1.0,0.2703,0,81,0],[0.9525,0.1055,0,28,0],[1.0,0.7588,1,122,0],[1.0,0.8114,1,85,0],[1.0,0.2325,1,35,0],[1.0,0.8528,1,131,0],[1.0,0.2683,1,68,0],[1.0,0.5257,0,60,0],[1.0,0.9066,0,121,0],[1.0,0.3488,0,56,0],[1.0,0.8559,1,111,0],[1.0,0.9,1,62,0],[1.0,0.9425,1,150,0],[0.8582,0.1273,1,44,0],[1.0,0.8135,1,140,0],[1.0,0.6872,1,72,0],[1.0,0.9828,1,129,0],[1.0,0.2109,0,36,0],[1.0,0.296,0,52,0],[1.0,0.1474,0,21,0],[1.0,0.6252,0,51,0],[1.0,0.6878,1,81,0],[1.0,0.8259,1,144,0],[1.0,0.2726,1,21,0],[1.0,0.7921,1,147,0],[0.8861,0.1638,1,48,0],[1.0,0.4941,1,133,0],[0.9683,0.2709,0,122,0],[0.9478,0.1155,0,44,0],[1.0,0.8072,1,114,0],[1.0,0.988,1,127,0],[1.0,0.5086,1,40,0],[1.0,0.9127,1,145,0],[1.0,0.2611,1,92,0],[1.0,0.5299,1,60,0],[0.9891,0.1095,0,20,0],[0.6272,0.1359,1,29,0],[1.0,0.9794,1,179,0],[0.5605,0.1832,1,57,0],[0.8943,0.3047,1,105,0],[1.0,0.9092,1,158,0],[1.0,0.7379,1,110,0],[1.0,0.3761,1,135,0],[0.9991,0.1324,1,52,0],[1.0,0.2324,0,127,0],[1.0,0.1962,0,103,0],[1.0,0.6387,1,117,0],[1.0,0.7573,1,149,0],[1.0,0.3431,1,49,0],[0.9994,0.162,1,19,0],[1.0,0.726,1,139,0],[1.0,0.2754,1,111,0],[1.0,0.5313,0,104,0],[0.9861,0.1427,0,51,0],[1.0,0.169,0,60,0],[0.9982,0.1117,1,17,0],[1.0,0.2712,0,80,0],[0.847,0.2597,0,65,0],[1.0,0.2417,1,153,0],[1.0,0.4311,1,69,0],[0.5262,0.1975,0,76,0],[1.0,0.9414,1,107,0],[1.0,0.7905,1,123,0],[0.9997,0.1604,1,38,0],[1.0,0.5923,1,154,0],[0.9999,0.1743,0,56,0],[0.9312,0.2205,0,71,0],[1.0,0.3999,1,69,0],[1.0,0.8707,0,161,0],[1.0,0.1907,0,28,0],[0.9977,0.1532,0,34,0],[1.0,0.1512,1,26,0],[0.9945,0.1722,0,48,0],[1.0,0.9402,1,100,0],[1.0,0.2857,0,133,0],[0.9992,0.1597,0,23,0],[1.0,0.4217,0,143,0],[1.0,0.2739,0,54,0],[1.0,0.4567,0,134,0],[1.0,0.3922,0,90,0],[1.0,0.822,1,173,0],[1.0,0.3309,0,62,0],[1.0,0.3676,0,146,0],[0.9993,0.3085,1,167,1],[1.0,0.193,0,33,0],[1.0,0.7747,1,198,0],[1.0,0.51,1,164,0],[1.0,0.1827,1,48,0],[1.0,0.393,0,173,0],[1.0,0.3923,1,161,0],[0.9992,0.2028,0,39,0],[1.0,0.4082,1,218,0],[1.0,0.2732,0,155,1],[0.9947,0.1394,1,46,0],[1.0,0.4087,0,168,0],[1.0,0.5011,0,156,0],[0.9211,0.132,0,45,0],[1.0,0.4505,0,101,0],[1.0,0.7865,1,221,0],[0.9992,0.1405,0,40,0],[1.0,0.9628,1,175,0],[1.0,0.2873,0,82,0],[0.7036,0.294,0,142,1],[1.0,0.3325,0,57,0],[1.0,0.2655,0,107,0],[1.0,0.5712,0,66,0],[0.9993,0.2969,1,145,0],[1.0,0.3528,0,92,0],[1.0,0.2574,0,123,0],[0.9999,0.2621,1,113,0],[1.0,0.8118,1,156,0],[1.0,0.2399,0,33,0],[1.0,0.181,0,47,0],[1.0,0.2106,0,53,0],[0.9905,0.1401,1,34,0],[1.0,0.206,0,39,0],[1.0,0.3518,1,98,0],[1.0,0.9291,1,171,0],[1.0,0.2198,1,28,0],[1.0,0.8657,1,145,0],[1.0,0.2944,1,38,0],[1.0,0.9926,1,154,0],[0.9941,0.237,0,146,0],[1.0,0.1972,1,33,0],[1.0,0.7249,1,179,0],[0.9992,0.2801,1,155,1],[1.0,0.6708,1,93,0],[1.0,0.9512,1,163,0],[1.0,0.331,1,27,0],[1.0,0.7566,1,222,0],[1.0,0.9994,1,191,0],[1.0,0.4801,1,41,0],[1.0,0.9972,1,190,0],[0.9926,0.3605,0,177,0],[0.9863,0.2072,0,45,0],[1.0,0.3251,0,161,0],[1.0,0.9748,1,173,0],[0.9988,0.1661,1,21,0],[1.0,0.9678,1,188,0],[1.0,0.438,1,181,0],[1.0,0.146,1,45,0],[1.0,0.3104,1,151,0],[1.0,0.5323,1,96,0],[1.0,0.7199,1,135,0],[1.0,0.2152,1,62,0],[1.0,0.4105,0,157,0],[1.0,0.462,0,91,0],[1.0,0.2349,0,124,0],[1.0,0.3146,1,144,0],[1.0,0.4376,0,187,1],[1.0,0.9525,1,108,0],[1.0,0.9997,1,258,0],[0.999,0.1459,0,38,0],[0.9929,0.1446,0,42,0],[1.0,0.2008,0,52,0],[0.9938,0.1685,0,46,0],[1.0,0.2402,1,42,0],[1.0,0.9721,1,119,0],[0.9995,0.2399,1,163,0],[0.9967,0.1134,0,20,0],[1.0,0.4849,1,146,0],[1.0,0.1539,0,61,0],[1.0,0.3626,1,152,0],[1.0,0.4653,1,110,0],[1.0,0.1699,1,36,0],[1.0,0.5001,1,152,0],[1.0,0.4742,1,100,0],[1.0,0.5085,1,155,0],[0.9953,0.1337,1,23,0],[1.0,0.2823,1,107,0],[1.0,0.4129,1,134,0],[1.0,0.1744,1,44,0],[1.0,0.285,1,146,1],[0.9554,0.1421,0,32,0],[1.0,0.3177,0,149,0],[0.8732,0.1339,0,30,0],[1.0,0.3571,1,130,0],[1.0,0.1604,1,37,0],[1.0,0.3229,1,121,0],[1.0,0.7981,1,144,0],[1.0,0.1871,1,62,0],[1.0,0.6496,1,150,0],[0.9758,0.1278,1,80,0],[1.0,0.7326,0,346,1],[1.0,0.3042,1,77,0],[1.0,0.3611,1,145,0],[1.0,0.2822,0,83,0],[1.0,0.4224,0,168,0],[0.6715,0.1463,1,47,0],[1.0,0.8709,1,260,0],[0.9871,0.1616,0,71,0],[1.0,0.8579,0,261,0],[1.0,0.4162,1,62,0],[1.0,0.2006,1,41,0],[1.0,0.5084,1,51,0],[1.0,0.471,1,161,0],[1.0,0.464,1,129,0],[0.9993,0.1227,1,33,0],[1.0,0.28,1,111,0],[1.0,0.2338,1,53,0],[1.0,0.5847,1,143,0],[0.7393,0.3612,1,110,0],[0.6202,0.3114,0,154,0],[1.0,0.3067,1,71,0],[1.0,0.3063,0,105,0],[1.0,0.3024,0,119,0],[1.0,0.18,1,41,0],[1.0,0.6178,1,161,0],[1.0,0.3239,0,194,1],[1.0,0.3817,0,116,0],[1.0,0.5678,0,114,0],[1.0,0.8171,0,166,0],[1.0,0.3153,0,116,0],[0.9879,0.2673,0,71,0],[1.0,0.3931,1,134,0],[1.0,0.2402,1,98,0],[0.6423,0.2414,0,101,0],[1.0,0.5227,0,131,0],[1.0,0.1683,0,51,0],[0.999,0.2261,1,106,0],[1.0,0.7698,0,184,0],[0.9999,0.1768,0,55,0],[1.0,0.3677,0,158,0],[1.0,0.6396,0,127,0],[0.9999,0.2131,0,137,0],[1.0,0.6541,0,119,0],[1.0,0.4012,0,143,0],[0.9997,0.2398,0,68,0],[1.0,0.744,0,166,0],[1.0,0.4179,0,128,0],[1.0,0.7843,0,252,0],[0.9999,0.2364,0,69,0],[1.0,0.2166,0,48,0],[1.0,0.253,1,61,0],[1.0,0.5575,0,71,0],[1.0,0.2041,0,60,0],[1.0,0.3524,1,24,0],[1.0,0.3047,0,114,0],[0.954,0.1072,0,28,0],[1.0,0.7683,0,124,0],[0.9321,0.2031,0,88,0],[1.0,0.5802,0,105,0],[0.999,0.184,0,40,0],[1.0,0.2364,0,116,0],[1.0,0.1543,0,48,0],[1.0,0.2373,0,126,0],[1.0,0.3151,0,86,0],[1.0,0.1649,0,17,0],[0.9978,0.3201,1,181,0],[1.0,0.4541,0,186,0],[1.0,0.589,1,160,0],[1.0,0.6034,1,151,0],[1.0,0.2541,1,90,0],[1.0,0.9225,0,112,0],[1.0,0.3622,0,75,0],[1.0,0.3468,0,196,0],[0.853,0.2687,0,129,0],[1.0,0.24,0,58,0],[1.0,0.4294,0,218,1],[1.0,0.3131,0,64,0],[1.0,0.858,0,145,0],[0.9879,0.1844,0,39,0],[1.0,0.7195,0,142,0],[0.9999,0.3379,0,99,0],[1.0,0.4571,0,90,0],[1.0,0.1417,0,21,0],[1.0,0.428,0,103,0],[1.0,0.2572,0,102,0],[1.0,0.496,0,198,1],[1.0,0.22,0,74,0],[1.0,0.7161,0,166,0],[1.0,0.1808,0,52,0],[1.0,0.5888,0,236,0],[1.0,0.24,0,49,0],[0.7962,0.2435,0,62,0],[0.9997,0.1674,0,48,0],[1.0,0.1941,0,43,0],[0.8345,0.1567,0,44,0],[0.9993,0.2314,0,39,0],[1.0,0.9374,1,178,0],[0.9545,0.1575,1,30,0],[1.0,0.6726,1,112,0],[0.9996,0.2391,0,145,0],[0.841,0.2209,1,81,0],[1.0,0.3938,0,129,0],[0.9424,0.1977,0,86,0],[1.0,0.3184,1,122,0],[1.0,0.1734,1,39,0],[1.0,0.3089,0,116,0],[1.0,0.2687,0,145,0],[1.0,0.3744,1,89,0],[1.0,0.4641,1,69,0],[1.0,0.3957,0,88,0],[1.0,0.2363,0,84,0],[1.0,0.2656,1,72,0],[1.0,0.2796,1,54,0],[1.0,0.252,1,89,0],[1.0,0.8235,0,111,0],[1.0,0.7802,1,135,0],[1.0,0.8443,1,147,0],[0.9989,0.1723,1,72,0],[1.0,0.7242,1,165,0],[1.0,0.4037,1,115,0],[0.9987,0.274,1,66,0],[0.792,0.1888,0,110,0],[1.0,0.148,0,57,0],[0.9998,0.1467,0,50,0],[1.0,0.33,1,116,0],[1.0,0.5733,0,234,0],[1.0,0.4867,1,74,0],[1.0,0.3611,0,195,1],[1.0,0.4018,0,129,0],[1.0,0.2905,0,41,0],[1.0,0.38,0,81,0],[1.0,0.7208,0,124,0],[1.0,0.5578,1,91,0],[0.9769,0.2858,1,144,1],[0.9995,0.2394,0,53,0],[1.0,0.4102,0,101,0],[0.7386,0.1892,0,39,0],[0.8375,0.301,0,175,0],[1.0,0.8039,0,299,1],[0.9999,0.1751,1,40,0],[1.0,0.215,0,71,0],[1.0,0.5627,0,100,0],[1.0,0.3714,0,86,0],[1.0,0.2897,0,43,0],[1.0,0.8269,0,146,0],[1.0,0.6317,0,118,0],[1.0,0.2518,1,91,0],[0.9959,0.1636,0,41,0],[1.0,0.56,1,162,0],[1.0,0.3209,1,126,0],[0.9666,0.1602,0,69,0],[1.0,0.2259,1,121,0],[1.0,0.7951,1,91,0],[1.0,0.7036,0,156,0],[0.9956,0.3196,1,73,0],[1.0,0.4253,0,183,0],[1.0,0.1774,0,58,0],[1.0,0.8674,0,213,0],[1.0,0.471,1,51,0],[1.0,0.8506,1,234,0],[0.5143,0.1188,0,36,0],[0.7715,0.1505,0,38,0],[1.0,0.2367,0,51,0],[0.9996,0.2706,0,48,0],[0.9964,0.1395,0,42,0],[1.0,0.2562,0,69,0],[1.0,0.1749,0,32,0],[0.9989,0.1698,0,35,0],[1.0,0.215,0,25,0],[1.0,0.542,1,177,0],[0.9596,0.1428,0,23,0],[1.0,0.6418,1,135,0],[1.0,0.2528,0,51,0],[0.6699,0.2452,0,134,1],[1.0,0.4324,1,105,0],[1.0,0.5972,1,90,0],[0.8526,0.2291,0,144,1],[1.0,0.2845,1,78,0],[1.0,0.2548,1,80,0],[1.0,0.2178,0,67,0],[0.5805,0.2376,0,143,1],[0.9967,0.294,0,76,0],[1.0,0.5248,1,173,1],[1.0,0.3419,1,59,0],[1.0,0.3682,0,120,0],[1.0,0.8635,1,129,0],[1.0,0.4634,1,145,0],[1.0,0.2907,0,103,0],[1.0,0.343,0,157,1],[1.0,0.3602,0,173,0],[0.9994,0.24,0,58,0],[1.0,0.3,0,107,0],[0.8544,0.4815,1,155,1],[1.0,0.462,0,95,0],[1.0,0.5675,0,143,0],[1.0,0.4505,0,169,0],[1.0,0.3923,1,130,0],[1.0,0.3702,1,167,0],[1.0,0.2917,0,68,0],[1.0,0.8357,1,135,0],[1.0,0.829,0,150,0],[1.0,0.6926,0,180,0],[1.0,0.8358,0,82,0],[1.0,0.9777,0,234,0],[0.9902,0.1789,0,141,0],[1.0,0.2328,0,67,0],[1.0,0.3935,0,106,0],[1.0,0.3468,0,90,0],[1.0,0.2715,0,75,0],[1.0,0.6094,1,169,0],[1.0,0.2352,1,59,0],[1.0,0.4215,1,90,0],[0.9967,0.1302,0,63,0],[1.0,0.2354,0,150,1],[0.9999,0.1791,1,68,0],[1.0,0.6253,1,182,0],[1.0,0.7149,0,100,0],[1.0,0.8081,0,197,0],[1.0,0.3832,0,57,0],[1.0,0.268,0,54,0],[1.0,0.4154,0,69,0],[1.0,0.2581,1,101,0],[1.0,0.2088,0,57,0],[1.0,0.2557,0,38,0],[1.0,0.2356,0,54,0],[1.0,0.8781,1,237,0],[1.0,0.247,1,38,0],[1.0,0.4523,1,138,0],[0.9952,0.276,1,52,0],[0.9993,0.2359,0,121,0],[0.666,0.2965,1,73,0],[0.9995,0.2497,1,128,0],[1.0,0.4399,0,102,0],[1.0,0.254,0,194,0],[1.0,0.3723,1,90,0],[0.8557,0.3653,1,186,0],[0.865,0.2301,0,153,0],[1.0,0.4515,0,193,1],[1.0,0.5902,0,194,0],[0.9971,0.2579,0,122,0],[1.0,0.6649,1,135,0],[1.0,0.2876,1,52,0],[0.9996,0.197,0,53,0],[1.0,0.2741,0,154,1],[1.0,0.2091,1,133,0],[0.9998,0.3863,1,93,0],[1.0,0.3451,0,171,0],[1.0,0.6331,1,191,0],[1.0,0.6477,1,214,0],[1.0,0.9215,1,82,0],[1.0,0.9124,1,378,0],[0.992,0.2303,1,71,0],[0.9975,0.4406,0,185,0],[0.921,0.1901,1,89,0],[1.0,0.2637,1,112,0],[0.989,0.1671,0,63,0],[1.0,0.5493,1,345,1],[1.0,0.2495,1,73,0],[1.0,0.9523,1,228,0],[1.0,0.2781,1,114,0],[1.0,0.2199,1,52,0],[1.0,0.6522,1,113,0],[1.0,0.3644,1,73,0],[1.0,0.4583,1,108,0],[0.9998,0.2342,0,69,0],[1.0,0.4208,0,99,0],[1.0,0.5537,1,91,0],[1.0,0.7753,1,201,0],[1.0,0.1497,0,47,0],[1.0,0.226,0,229,0],[1.0,0.2163,1,46,0],[1.0,0.9379,1,206,0],[0.8934,0.1458,1,56,0],[1.0,0.258,0,92,0],[0.9403,0.161,1,53,0],[0.8276,0.1504,0,43,0],[1.0,0.2525,0,69,0],[1.0,0.2131,0,53,0],[1.0,0.289,1,32,0],[1.0,0.1698,1,26,0],[1.0,0.2939,0,92,0],[0.9979,0.233,0,97,0],[1.0,0.1785,0,41,0],[0.9227,0.1331,0,25,0],[1.0,0.7068,1,224,0],[0.9999,0.1161,0,19,0],[1.0,0.4702,0,131,0],[1.0,0.5274,0,92,0],[1.0,0.8037,1,150,0],[1.0,0.2811,0,171,1],[1.0,0.3137,1,69,0],[1.0,0.5983,0,142,0],[1.0,0.5792,0,209,0],[1.0,0.806,0,143,0],[0.9841,0.1704,0,171,1],[1.0,0.2895,1,65,0],[1.0,0.5431,0,155,0],[1.0,0.574,0,201,0],[1.0,0.4012,0,167,1],[1.0,0.3492,0,158,1],[1.0,0.6766,0,128,0],[1.0,0.6921,0,218,0],[1.0,0.5461,0,98,0],[1.0,0.6869,0,202,0],[1.0,0.2657,0,126,0],[0.9997,0.3314,1,113,0],[1.0,0.5361,0,204,0],[1.0,0.3145,0,130,0],[0.9999,0.3756,1,95,0],[1.0,0.553,0,232,0],[1.0,0.7911,1,268,0],[1.0,0.5837,0,189,0],[1.0,0.3386,1,76,0],[0.9989,0.2322,0,104,0],[1.0,0.613,0,223,0],[1.0,0.4183,1,190,1],[0.9971,0.1767,0,56,0],[1.0,0.215,0,70,0],[1.0,0.5369,0,136,0],[0.6726,0.4142,1,66,0],[1.0,0.8123,0,101,0],[1.0,0.2412,1,52,0],[1.0,0.6348,0,214,0],[0.9998,0.4114,1,113,0],[1.0,0.6335,0,182,0],[1.0,0.6203,1,99,0],[1.0,0.9623,1,228,0],[1.0,0.1891,0,48,0],[1.0,0.2766,0,54,0],[1.0,0.2152,1,43,0],[1.0,0.201,1,38,0],[0.9849,0.1641,1,42,0],[0.9999,0.273,1,114,0],[0.9248,0.1777,0,36,0],[0.8564,0.1401,0,28,0],[0.9972,0.1293,0,25,0],[1.0,0.349,0,85,0],[1.0,0.1672,0,62,0],[1.0,0.2727,0,62,0],[0.9236,0.1409,0,30,0],[1.0,0.1992,0,27,0]],"smoke":["服务启动用了 0.3 秒，/health → 200，模型 3bf90e0efa1b","测试集 599 段：服务的结果和离线不同的有 0 段","坏请求：坏 JSON → 400，缺 text → 400，text 为空 → 400，未知路径 → 404","延迟（毫秒）：p50 2.86  p90 3.22  p99 4.15  最大 4.87","冒烟测试通过"],"skew":["服务启动用了 0.5 秒，/health → 200，模型 3bf90e0efa1b","测试集 599 段：服务的结果和离线不同的有 195 段","坏请求：坏 JSON → 400，缺 text → 400，text 为空 → 400，未知路径 → 404","延迟（毫秒）：p50 2.81  p90 3.12  p99 3.49  最大 4.81","冒烟测试失败：195 段和离线结果不同"],"latency":[[2.89,3.24,3.79],[3.18,19.48,28.32]]},"v6":{"profile":{"classes":{"CNN与Transformer":0.08347245409015025,"张量与自动微分":0.05676126878130217,"性能与分布式":0.1986644407345576,"操作系统":0.038397328881469114,"数据库系统":0.08013355592654424,"数据结构与算法":0.09181969949916527,"模块损失与数据":0.05843071786310518,"程序设计-Python与C++":0.10684474123539232,"计算机组成原理":0.08013355592654424,"计算机网络":0.06010016694490818,"训练验证与复现":0.0667779632721202,"部署与推理":0.07846410684474124},"conf_mean":0.4167652403931681,"low_at":0.3,"low":0.44908180300500833},"labels":["CNN与Transformer","张量与自动微分","性能与分布式","操作系统","数据库系统","数据结构与算法","模块损失与数据","程序设计-Python与C++","计算机组成原理","计算机网络","训练验证与复现","部署与推理"],"log":[[3,0.197,0],[7,0.733,0],[10,0.471,0],[6,0.256,0],[2,0.216,0],[2,0.812,0],[0,0.827,0],[5,0.811,0],[7,0.834,0],[10,0.33,0],[7,0.907,0],[4,0.238,0],[7,0.524,0],[0,0.189,0],[9,0.975,0],[8,0.422,0],[2,0.394,0],[4,0.416,0],[5,0.765,0],[9,0.203,0],[5,0.558,0],[7,0.581,0],[11,0.414,0],[0,0.236,0],[1,0.393,0],[5,0.17,0],[10,0.286,0],[9,0.929,0],[2,0.775,0],[11,0.148,0],[5,0.965,0],[3,0.308,0],[11,0.314,0],[4,0.368,0],[7,0.81,0],[11,0.804,0],[9,0.725,0],[2,0.349,0],[11,0.339,0],[8,0.331,0],[6,0.167,0],[2,0.315,0],[6,0.523,0],[0,0.15,0],[4,0.196,0],[10,0.72,0],[3,0.183,0],[3,0.786,0],[7,0.179,0],[6,0.632,0],[10,0.404,0],[1,0.24,0],[2,0.14,0],[0,0.864,0],[6,0.568,0],[11,0.411,0],[6,0.721,0],[10,0.252,0],[0,0.392,0],[9,0.968,0],[1,0.123,0],[9,0.31,0],[2,0.365,0],[11,0.361,0],[5,0.282,0],[2,0.41,0],[4,0.187,0],[0,0.38,0],[5,0.698,0],[4,0.363,0],[2,0.13,0],[1,0.349,0],[10,0.252,0],[4,0.471,0],[10,0.78,0],[7,0.817,0],[1,0.58,0],[2,0.236,0],[0,0.277,0],[3,0.822,0],[2,0.372,0],[8,0.738,0],[4,0.508,0],[11,0.197,0],[9,0.331,0],[5,0.837,0],[1,0.272,0],[8,0.639,0],[11,0.23,0],[0,0.625,0],[2,0.233,0],[6,0.563,0],[7,0.303,0],[1,0.305,0],[7,0.604,0],[2,0.268,0],[4,0.357,0],[2,0.213,0],[2,0.181,0],[9,0.142,0],[2,0.143,0],[10,0.321,0],[2,0.237,0],[5,0.932,0],[8,0.726,0],[2,0.401,0],[7,0.645,0],[2,0.129,0],[4,0.323,0],[10,0.937,0],[2,0.302,0],[5,0.472,0],[11,0.867,0],[8,0.132,0],[2,0.11,0],[6,0.382,0],[6,0.217,0],[10,0.795,0],[9,0.48,0],[4,0.146,0],[2,0.198,0],[2,0.236,0],[4,0.153,0],[2,0.836,0],[7,0.744,0],[3,0.812,0],[5,0.879,0],[7,0.269,0],[5,0.624,0],[7,0.596,0],[5,0.196,0],[9,0.999,0],[2,0.635,0],[6,0.273,0],[7,0.306,0],[11,0.145,0],[0,0.215,0],[11,0.707,0],[2,0.665,0],[2,0.23,0],[7,0.313,0],[8,0.376,0],[5,0.227,0],[8,0.286,0],[8,0.53,0],[1,0.464,0],[9,0.757,0],[7,0.142,0],[7,0.233,0],[2,0.383,0],[8,0.592,0],[2,0.311,0],[10,0.858,0],[2,0.198,0],[3,0.139,0],[5,0.445,0],[7,0.175,0],[11,0.402,0],[0,0.177,0],[0,0.836,0],[1,0.24,0],[2,0.257,0],[2,0.264,0],[11,0.962,0],[2,0.401,0],[11,0.169,0],[8,0.105,0],[7,0.248,0],[5,0.422,0],[2,0.256,0],[2,0.716,0],[5,0.124,0],[0,0.342,0],[5,0.154,0],[10,0.194,0],[4,0.134,0],[5,0.687,0],[3,0.462,0],[2,0.549,0],[2,0.184,0],[9,0.113,0],[8,0.988,0],[11,0.271,0],[5,0.395,0],[11,0.164,0],[9,0.24,0],[11,0.234,0],[11,0.143,0],[5,0.233,0],[9,0.993,0],[2,0.209,0],[2,0.116,0],[5,0.473,0],[2,0.247,0],[6,0.452,0],[7,0.237,0],[2,0.294,0],[7,0.258,0],[9,1.0,0],[0,0.236,0],[9,0.671,0],[10,0.487,0],[0,0.255,0],[1,0.362,0],[2,0.938,0],[10,0.28,0],[4,0.508,0],[8,0.305,0],[4,0.871,0],[2,0.14,0],[8,0.151,0],[4,0.254,0],[11,0.289,0],[2,0.231,0],[2,0.26,0],[4,0.798,0],[1,0.585,0],[4,0.485,0],[3,0.963,0],[8,0.164,0],[1,0.36,0],[2,0.29,0],[2,0.452,0],[8,0.287,0],[5,0.429,0],[10,0.374,0],[5,0.999,0],[5,0.989,0],[2,0.17,0],[2,0.557,0],[5,0.759,0],[4,0.361,0],[5,0.232,0],[2,0.648,0],[9,0.997,0],[4,0.24,0],[2,0.652,0],[11,0.376,0],[1,0.768,0],[2,0.189,0],[2,0.25,0],[6,0.603,0],[5,0.952,0],[0,0.174,0],[4,0.122,0],[0,0.154,0],[1,0.352,0],[2,0.47,0],[9,0.166,0],[9,0.972,0],[10,0.724,0],[0,0.284,0],[11,0.791,0],[10,0.266,0],[4,0.201,0],[3,0.235,0],[7,0.172,0],[11,0.568,0],[2,0.543,0],[2,0.215,0],[8,0.79,0],[4,0.465,0],[2,0.249,0],[5,0.853,0],[7,0.356,0],[11,0.438,0],[6,0.175,0],[2,0.573,0],[4,0.24,0],[2,0.291,0],[0,0.232,0],[2,0.343,0],[3,0.297,0],[2,0.167,0],[3,0.392,0],[7,0.754,0],[11,0.368,0],[10,0.158,0],[1,0.234,0],[2,0.704,0],[10,0.32,0],[2,0.912,0],[8,0.431,0],[2,0.347,0],[3,0.325,0],[4,0.304,0],[2,0.546,0],[6,0.349,0],[9,0.197,0],[0,0.441,0],[3,0.51,0],[9,0.866,0],[2,0.324,0],[8,0.757,0],[0,0.481,0],[9,0.951,0],[2,0.243,0],[11,0.215,0],[6,0.237,0],[10,0.613,0],[3,0.262,0],[10,0.558,0],[9,0.215,0],[0,0.425,0],[7,0.333,0],[2,0.692,0],[2,0.394,0],[5,0.964,0],[10,0.24,0],[5,0.706,0],[8,0.274,0],[5,0.282,0],[8,0.273,0],[0,0.164,0],[7,0.393,0],[2,0.146,0],[0,0.457,0],[11,0.178,0],[10,0.274,0],[8,0.235,0],[1,0.361,0],[7,0.571,0],[2,0.677,0],[1,0.266,0],[2,0.3,0],[9,0.953,0],[8,0.509,0],[8,0.275,0],[6,0.77,0],[2,0.169,0],[11,0.209,0],[3,0.775,0],[8,0.15,0],[2,0.313,0],[2,0.598,0],[2,0.191,0],[7,0.294,0],[0,0.226,0],[2,0.292,0],[8,0.112,0],[1,0.229,0],[9,0.146,0],[3,0.59,0],[8,0.261,0],[9,0.438,0],[8,0.193,0],[5,0.856,0],[0,0.221,0],[7,0.418,0],[4,0.203,0],[10,0.172,0],[11,0.141,0],[0,0.179,0],[0,0.235,0],[0,0.525,0],[0,0.609,0],[0,0.301,0],[10,0.175,0],[2,0.462,0],[8,0.343,0],[2,0.579,0],[5,0.127,0],[7,0.331,0],[7,0.201,0],[7,0.409,0],[1,0.147,0],[7,0.603,0],[2,0.808,0],[1,0.496,0],[4,0.141,0],[5,0.285,0],[1,0.309,0],[4,0.451,0],[8,0.909,0],[4,0.273,0],[5,0.816,0],[2,0.19,0],[7,0.969,0],[4,0.174,0],[5,0.708,0],[6,0.418,0],[8,0.941,0],[6,0.253,0],[5,0.814,0],[11,0.167,0],[0,0.584,0],[2,0.633,0],[2,0.806,0],[7,0.271,0],[7,0.134,0],[7,0.178,0],[7,0.177,0],[0,0.315,0],[5,0.135,0],[5,0.549,0],[2,0.554,0],[8,0.94,0],[10,0.673,0],[6,0.29,0],[4,0.157,0],[1,0.253,0],[11,0.251,1],[1,0.858,0],[7,0.333,0],[2,0.921,0],[7,0.484,0],[5,0.195,0],[8,0.483,1],[2,0.531,0],[10,0.269,0],[1,0.428,0],[1,0.184,0],[6,0.153,0],[0,0.824,0],[9,0.532,0],[11,0.195,1],[2,0.287,1],[6,0.167,0],[3,0.59,0],[2,0.207,1],[10,0.56,0],[2,0.161,0],[2,0.574,0],[0,0.536,0],[10,0.266,1],[4,0.128,0],[5,0.285,0],[9,0.345,0],[7,0.39,1],[4,0.116,0],[4,0.305,1],[10,0.181,0],[6,0.258,0],[6,0.382,0],[6,0.15,0],[7,0.249,1],[4,0.227,1],[8,0.941,0],[8,0.136,0],[2,0.978,0],[2,0.22,0],[9,0.14,1],[1,0.433,1],[2,0.704,0],[11,0.273,0],[0,0.271,1],[7,0.184,1],[10,0.701,1],[2,0.139,1],[7,0.179,0],[2,0.375,1],[2,0.952,0],[0,0.164,0],[6,0.32,0],[7,0.817,0],[8,0.4,0],[8,0.242,0],[7,0.211,0],[4,0.151,1],[5,0.688,0],[11,0.682,1],[0,0.196,1],[5,0.546,0],[7,0.467,1],[8,0.826,0],[1,0.147,0],[2,0.225,1],[2,0.546,0],[6,0.157,1],[7,0.112,1],[4,0.24,0],[7,0.334,0],[7,0.269,0],[2,0.24,0],[11,0.162,1],[9,0.315,0],[2,0.233,0],[0,0.258,0],[0,0.432,0],[0,0.215,0],[0,0.37,0],[4,0.578,1],[10,0.795,0],[7,0.306,0],[4,0.201,0],[11,0.23,0],[5,0.268,0],[10,0.937,0],[2,0.454,0],[5,0.123,0],[2,0.23,0],[2,0.817,1],[10,0.252,0],[9,0.725,0],[11,0.376,0],[7,0.147,0],[7,0.269,0],[11,0.368,0],[6,0.17,0],[11,0.36,0],[10,0.204,1],[11,0.201,0],[11,0.143,0],[3,0.812,0],[9,0.23,1],[11,0.168,0],[7,0.565,1],[10,0.389,1],[2,0.458,0],[7,0.288,1],[3,0.408,0],[8,0.274,0],[0,0.463,0],[1,0.491,1],[2,0.619,1],[2,0.871,0],[2,0.598,1],[4,0.17,0],[7,0.241,0],[7,0.197,1],[4,0.145,1],[10,0.226,0],[7,0.119,0],[11,0.162,1],[8,0.979,0],[6,0.241,1],[4,0.508,0],[4,0.65,0],[11,0.41,0],[11,0.421,0],[7,0.473,1],[0,0.315,0],[11,0.915,1],[0,0.392,0],[4,0.27,0],[3,0.352,0],[6,0.589,0],[11,0.44,0],[11,0.107,1],[1,0.309,0],[0,0.232,0],[9,0.975,0],[10,0.724,0],[5,0.698,0],[2,0.129,0],[11,0.438,0],[10,0.173,0],[4,0.175,0],[5,0.282,0],[10,0.565,1],[2,0.549,0],[5,0.932,0],[1,0.188,1],[1,0.829,0],[8,0.807,0],[6,0.213,0],[8,0.16,0],[11,0.665,1],[4,0.285,0],[4,0.146,0],[11,0.167,0],[0,0.16,0],[0,0.642,0],[9,0.674,1],[4,0.798,0],[4,0.116,0],[2,0.311,0],[3,0.788,1],[5,0.951,0],[2,0.398,1],[10,0.222,1],[11,0.371,0],[7,0.176,1],[2,0.199,0],[9,0.526,1],[7,0.202,1],[11,0.325,1],[11,0.182,1],[3,0.32,1],[8,0.16,0],[0,0.165,0],[5,0.943,0],[3,0.124,0],[7,0.125,1],[8,0.136,0],[7,0.45,0],[11,0.177,0],[4,0.474,0],[3,0.879,1],[11,0.867,0],[7,0.249,1],[4,0.501,0],[2,0.633,0],[7,0.211,0],[6,0.368,0],[10,0.285,1],[4,0.16,0],[0,0.396,0],[5,0.297,1],[6,0.274,0],[11,0.178,0],[4,0.162,1],[5,0.318,0],[0,0.421,0],[0,0.221,0],[1,0.307,0],[4,0.141,0],[11,0.218,1],[2,0.198,0],[5,0.395,0],[6,0.131,1],[0,0.249,1],[2,0.169,0],[11,0.203,1],[1,0.28,0],[2,0.294,0],[0,0.23,1],[0,0.625,0],[11,0.241,0],[6,0.239,0],[4,0.282,0],[7,0.258,1],[3,0.176,1],[9,0.294,0],[4,0.363,0],[7,0.392,0],[2,0.693,0],[2,0.22,0],[10,0.589,0],[5,0.147,0],[0,0.38,0],[10,0.178,1],[7,0.154,1],[8,0.183,0],[0,0.542,0],[7,0.654,0],[11,0.331,0],[6,0.784,0],[1,0.618,0],[8,0.257,0],[7,0.129,1],[7,0.205,1],[4,0.24,0],[11,0.27,1],[2,0.245,0],[2,0.256,0],[7,0.191,0],[5,0.227,0],[10,0.221,0],[7,0.274,1],[1,0.338,0],[2,0.278,0],[7,0.206,0],[5,0.983,0],[0,0.864,0],[2,0.19,0],[10,0.851,0],[3,0.173,1],[11,0.329,1],[2,0.281,0],[2,0.878,0],[1,0.496,0],[7,0.608,0],[5,0.596,0],[7,0.267,1],[2,0.527,0],[7,0.342,1],[9,0.28,0],[4,0.174,1],[2,0.396,1],[2,0.271,1],[6,0.254,0],[11,0.415,0],[5,0.329,1],[10,0.199,1],[7,0.296,0],[11,0.316,1],[9,0.22,0],[7,0.386,0],[7,0.266,0],[2,0.386,0],[8,0.79,0],[4,0.273,0],[1,0.266,0],[0,0.236,0],[6,0.241,0],[8,0.153,0],[5,0.959,0],[4,0.214,1],[11,0.791,0],[10,0.318,0],[2,0.687,0],[0,0.146,1],[1,0.922,0],[5,0.127,0],[10,0.844,0],[7,0.982,0],[2,0.178,0],[2,0.715,0],[7,0.204,0],[2,0.17,0],[0,0.553,0],[10,0.142,0],[3,0.207,0],[7,0.288,1],[2,0.276,0],[4,0.5,0],[11,0.62,0],[3,0.497,1],[3,0.14,0],[7,0.625,0],[1,0.123,0],[2,0.291,0],[7,0.457,0],[2,0.537,0],[11,0.148,0],[2,0.24,1],[4,0.368,0],[4,0.221,1],[6,0.451,0],[11,0.278,1],[1,0.226,0],[6,0.64,0],[9,0.132,0],[11,0.321,1],[4,0.413,0],[9,0.116,0],[11,0.126,1],[0,0.239,0],[3,0.224,1],[11,0.253,0],[4,0.271,1],[11,0.322,1],[7,0.811,0],[8,0.422,0],[7,0.251,1],[5,0.9,0],[5,0.472,0],[2,0.364,0],[2,0.267,0],[10,0.347,1],[5,0.816,0],[1,0.18,0],[6,0.215,0],[2,0.347,0],[2,0.289,0],[8,0.494,0],[5,0.837,0],[0,0.597,0],[9,0.162,0],[2,0.495,1],[7,0.418,0],[7,0.211,1],[4,0.353,0],[9,0.31,0],[5,0.463,0],[10,0.266,0],[8,0.738,0],[7,0.409,0],[8,0.132,0],[7,0.27,1],[10,0.429,0],[3,0.136,1],[8,0.162,0],[2,0.189,0],[7,0.526,0],[4,0.101,1],[2,0.145,1],[11,0.804,0],[8,0.396,1],[2,0.806,0],[2,0.296,0],[10,0.464,0],[2,0.283,1],[3,0.145,1],[6,0.245,1],[5,0.422,0],[1,0.218,0],[7,0.576,1],[3,0.162,1],[4,0.327,1],[10,0.379,1],[11,0.133,0],[4,0.465,0],[9,0.167,1],[11,0.166,1],[7,0.372,1],[8,0.792,0],[5,0.473,0],[4,0.303,1],[3,0.271,0],[0,0.263,1],[2,0.288,0],[7,0.352,1],[11,0.418,0],[11,0.208,1],[7,0.107,0],[11,0.171,1],[9,0.72,0],[8,0.913,0],[0,0.236,0],[6,0.215,1],[7,0.81,0],[2,0.347,0],[7,0.134,0],[11,0.231,1],[3,0.168,1],[6,0.299,1],[7,0.331,0],[11,0.172,1],[10,0.161,1],[10,0.202,1],[11,0.153,1],[10,0.613,0],[2,0.164,1],[7,0.298,1],[9,0.993,0],[3,0.173,1],[7,0.551,1],[11,0.196,1],[1,0.36,0],[1,0.234,0],[11,0.437,1],[3,0.822,0],[11,0.168,1],[2,0.325,1],[6,0.153,1],[2,0.19,1],[10,0.644,1],[11,0.24,1],[7,0.285,1],[2,0.324,0],[6,0.217,0],[11,0.141,0],[11,0.21,1],[7,0.255,1],[7,0.969,0],[11,0.396,1],[2,0.167,0],[8,0.164,0],[7,0.755,1],[8,0.151,0],[7,0.234,1],[11,0.391,1],[3,0.846,1],[2,0.146,0],[2,0.11,0],[10,0.579,1],[3,0.434,1],[7,0.479,1],[0,0.23,1],[11,0.302,1],[4,0.304,0],[3,0.786,1],[7,0.404,1],[2,0.343,0],[11,0.804,1],[11,0.159,1],[7,0.14,1],[11,0.315,1],[10,0.179,1],[2,0.172,1],[8,0.726,0],[2,0.189,0],[2,0.372,0],[2,0.14,0],[11,0.34,1],[10,0.374,0],[9,0.268,1],[4,0.841,1],[2,0.289,1],[1,0.158,1],[10,0.696,1],[5,0.879,0],[7,0.33,1],[7,0.342,1],[7,0.177,1],[2,0.718,1],[3,0.683,1],[9,0.671,0],[11,0.164,1],[10,0.514,1],[9,0.48,0],[7,0.311,1],[7,0.795,1],[10,0.252,0],[11,0.275,1],[2,0.186,1],[11,0.498,1],[5,0.124,0],[7,0.907,0],[3,0.81,1],[10,0.252,1],[10,0.294,1],[11,0.91,1],[0,0.301,0],[7,0.189,1],[6,0.315,1],[1,0.393,0],[7,0.292,1],[11,0.159,1],[2,0.635,0],[7,0.172,1],[10,0.126,1],[9,0.866,0],[10,0.323,1],[2,0.402,1],[7,0.231,1],[2,0.394,0],[2,0.202,1],[11,0.707,0],[5,0.624,0],[11,0.306,1],[2,0.268,0],[7,0.362,1],[7,0.733,0],[3,0.262,0],[1,0.768,0],[5,0.999,0],[0,0.412,1],[8,0.592,0],[6,0.568,0],[7,0.246,1],[2,0.618,1],[7,0.291,1],[10,0.673,0],[11,0.411,0],[7,0.224,1],[11,0.197,1],[4,0.174,1],[4,0.191,1],[11,0.159,1],[6,0.704,1],[7,0.575,1],[7,0.163,1],[7,0.25,1],[11,0.426,1],[0,0.146,1],[6,0.29,0],[1,0.182,1],[11,0.367,1],[7,0.281,1],[11,0.169,0],[2,0.557,1],[7,0.263,1],[8,0.261,0],[11,0.181,1],[2,0.13,0],[11,0.232,1],[7,0.621,1],[10,0.438,1],[0,0.609,0],[7,0.341,1],[7,0.494,1],[7,0.465,1],[11,0.179,1],[3,0.106,1],[11,0.228,1],[7,0.318,1],[6,0.307,1],[0,0.192,1],[3,0.227,1],[2,0.41,0],[2,0.388,1],[8,0.909,0],[9,0.393,1],[3,0.462,0],[7,0.187,1],[9,0.203,0],[5,0.135,0],[7,0.557,1],[7,0.191,1],[11,0.236,1],[10,0.296,1],[5,0.687,0],[2,0.912,0],[2,0.47,0],[7,0.305,1],[0,0.827,0],[0,0.181,1],[3,0.706,1],[2,0.595,1],[1,0.58,0],[11,0.512,1],[3,0.139,0],[10,0.186,1],[7,0.299,1],[11,0.477,1],[7,0.283,1],[2,0.167,1],[10,0.202,1],[9,0.399,1],[4,0.43,1],[10,0.194,0],[7,0.142,0],[0,0.45,1],[4,0.165,1],[2,0.332,1],[11,0.125,1],[11,0.164,0],[7,0.174,1],[9,0.192,1],[7,0.258,1],[3,0.151,1],[10,0.307,1],[10,0.293,1],[7,0.173,1],[11,0.521,1],[3,0.325,0],[11,0.665,1],[11,0.235,1],[7,0.559,1],[7,0.343,1],[7,0.208,1],[7,0.471,1],[10,0.471,0],[7,0.233,1],[3,0.804,1],[4,0.215,1],[10,0.321,0],[7,0.207,1],[2,0.633,0],[7,0.5,1],[8,0.112,0],[6,0.123,1],[2,0.126,1],[7,0.258,0],[11,0.498,1],[4,0.55,1],[7,0.464,1],[7,0.473,1],[4,0.254,0],[7,0.328,1],[2,0.198,0],[7,0.132,1],[2,0.299,1],[2,0.33,1],[8,0.52,1],[2,0.236,0],[2,0.725,1],[6,0.77,0],[8,0.331,0],[7,0.645,0],[7,0.446,1],[6,0.175,0],[10,0.558,0],[11,0.178,1],[4,0.196,0],[7,0.67,1],[11,0.48,1],[11,0.19,1],[4,0.485,0],[0,0.167,1],[5,0.105,1],[0,0.226,0],[0,0.193,1],[11,0.128,1],[7,0.471,1],[9,0.218,1],[7,0.178,1],[2,0.554,0],[4,0.218,1],[7,0.279,1],[11,0.828,1],[3,0.281,1],[10,0.441,1],[11,0.24,1],[7,0.242,1],[4,0.187,0],[2,0.573,0],[10,0.72,0],[7,0.16,1],[10,0.152,1],[8,0.287,0],[10,0.193,1],[7,0.574,1],[7,0.301,1],[5,0.765,0],[7,0.237,0],[9,0.953,0],[10,0.681,1],[4,0.122,0],[10,0.164,1],[7,0.123,1],[6,0.278,1],[1,0.303,1],[0,0.284,0],[10,0.853,1],[4,0.1,1],[7,0.111,1],[8,0.431,0],[7,0.269,1],[2,0.638,1],[7,0.306,1],[5,0.184,1],[3,0.211,1],[7,0.992,1],[4,0.17,1],[10,0.245,1],[11,0.26,1],[5,0.422,0],[6,0.721,0],[8,0.376,0],[7,0.604,0],[8,0.275,0],[8,0.94,0],[7,0.177,1],[11,0.359,1],[7,0.134,1],[7,0.256,1],[3,0.281,1],[10,0.229,1],[8,0.405,1],[4,0.208,1],[0,0.315,0],[10,0.254,1],[11,0.288,1],[11,0.126,1],[7,0.19,1],[7,0.272,1],[5,0.154,0],[9,0.242,1],[10,0.265,1],[7,0.198,1],[7,0.406,1],[11,0.228,1],[0,0.349,1],[10,0.204,1],[4,0.568,1],[0,0.441,0],[9,0.218,1],[4,0.131,1],[11,0.551,1],[3,0.392,0],[4,0.173,1],[10,0.243,1],[7,0.262,1],[9,0.268,1],[2,0.967,1],[4,0.183,1],[4,0.254,1],[4,0.238,1],[3,0.224,1],[11,0.179,1],[5,0.708,0],[10,0.106,1],[7,0.363,1],[0,0.317,1],[10,0.333,1],[10,0.639,1],[3,0.708,1],[7,0.836,1],[7,0.437,1],[2,0.205,1],[0,0.159,1],[7,0.393,0],[7,0.697,1],[11,0.443,1],[10,0.23,1],[5,0.549,0],[7,0.285,1],[7,0.681,1],[11,0.289,0],[7,0.179,1],[5,0.126,1],[6,0.341,1],[9,0.524,1],[3,0.297,0],[11,0.29,1],[3,0.245,1],[10,0.155,1],[7,0.175,0],[11,0.178,1],[3,0.197,0],[10,0.336,1],[0,0.444,1],[5,0.17,0],[2,0.243,0],[7,0.322,1],[0,0.201,1],[3,0.183,0],[4,0.283,1],[11,0.542,1],[7,0.744,0],[10,0.773,1],[7,0.267,1],[7,0.361,1],[3,0.193,1],[7,0.303,0],[9,0.951,0],[4,0.28,1],[2,0.598,0],[10,0.285,1],[10,0.577,1],[9,0.32,1],[10,0.164,1],[0,0.225,1],[5,0.232,0],[7,0.523,1],[7,0.694,1]],"monitor":["基准（测试集）：最多的预测 性能与分布式 20%，平均置信度 0.42","窗口    PSI  最多的预测        平均置信度  错误率  p99 毫秒  报警","   1   0.06  性能与分布式 16%        0.45      0%      0.81","   2   0.14  性能与分布式 26%        0.40      0%      1.00","   3   0.16  性能与分布式 26%        0.45      0%      1.20","   4   0.10  性能与分布式 17%        0.40      0%      0.88","   5   0.08  性能与分布式 19%        0.37      0%      0.87","   6   0.22  部署与推理   17%        0.40      0%      1.04","   7   0.10  性能与分布式 18%        0.36      0%      0.92","   8   0.13  性能与分布式 16%        0.36      0%      0.98","   9   0.55  程序设计     21%        0.38      0%      0.85  PSI","  10   0.36  程序设计     24%        0.37      0%      1.10  PSI","  11   0.55  程序设计     31%        0.36      0%      1.05  PSI","  12   0.79  程序设计     25%        0.35      0%      0.89  PSI","12 个窗口里有 4 个报警：第 9、10、11、12 个"],"ci":[{"name":"第一次运行","lines":["[1/6] 单元测试  通过  24 个测试全部通过（8.9 秒）","[2/6] 构建　　  通过  制品 3bf90e0efa1b，测试集准确率 48.2%（1.5 秒）","[3/6] 质量门槛  通过  48.2%，还没有发布过的版本，只看底线 40%（0.0 秒）","[4/6] 可复现　  通过  两次构建的 6 个文件逐字节相同（1.6 秒）","[5/6] 冒烟测试  通过  服务和离线结果逐段一致；延迟 p50 3.08 毫秒（2.8 秒）","[6/6] 发布　　  通过  CURRENT → 3bf90e0efa1b，保留 1 个版本（0.0 秒）","全部通过，用时 15 秒"],"ok":true},{"name":"config.json 里 ngram 改成 [1]","lines":["[1/6] 单元测试  通过  24 个测试全部通过（2.8 秒）","[2/6] 构建　　  通过  制品 0baa3a5d1914，测试集准确率 41.2%（0.6 秒）","[3/6] 质量门槛  失败  准确率 41.2%，比正在用的 3bf90e0efa1b 的 48.2% 低了 7.0 个百分点（0.0 秒）","停在第 3 步，没有发布；正在用的版本仍是 3bf90e0efa1b"],"ok":false},{"name":"manifest 里记下构建时间","lines":["[1/6] 单元测试  通过  24 个测试全部通过（8.8 秒）","[2/6] 构建　　  通过  制品 3bf90e0efa1b，测试集准确率 48.2%（1.6 秒）","[3/6] 质量门槛  通过  48.2%，正在用的版本是 48.2%（0.0 秒）","[4/6] 可复现　  失败  两次构建不一样：manifest.json（1.6 秒）","停在第 4 步，没有发布；正在用的版本仍是 3bf90e0efa1b"],"ok":false},{"name":"服务里把输入截到前 128 个字","lines":["[1/6] 单元测试  通过  24 个测试全部通过（9.0 秒）","[2/6] 构建　　  通过  制品 3bf90e0efa1b，测试集准确率 48.2%（1.7 秒）","[3/6] 质量门槛  通过  48.2%，正在用的版本是 48.2%（0.0 秒）","[4/6] 可复现　  通过  两次构建的 6 个文件逐字节相同（1.6 秒）","[5/6] 冒烟测试  失败  冒烟测试失败：195 段和离线结果不同（2.7 秒）","停在第 5 步，没有发布；正在用的版本仍是 3bf90e0efa1b"],"ok":false},{"name":"切 n-gram 时少切最后一个","lines":["[1/6] 单元测试  失败  24 个测试里 4 个没过：test_same_predictions, test_same_scores, test_known_answer, test_unseen_gram（8.9 秒）","停在第 1 步，没有发布；正在用的版本仍是 3bf90e0efa1b"],"ok":false}]}}};
+V.ready(function () {
+  const L = D.lab;
+  const pct = (v, d = 1) => (v * 100).toFixed(d) + "%";
+  const sum = a => a.reduce((s, x) => s + x, 0);
+  function stage(host) {
+    const st = V.h("div", { class: "viz-stage" }); V.$(host).appendChild(st);
+    const tip = V.h("div", { class: "v-tip" }); st.appendChild(tip);
+    return {
+      st,
+      show(ev, html) { tip.innerHTML = html; const bb = st.getBoundingClientRect(); tip.style.left = (ev.clientX - bb.left) + "px"; tip.style.top = (ev.clientY - bb.top) + "px"; tip.classList.add("show"); },
+      hide() { tip.classList.remove("show"); }
+    };
+  }
+  function hover(el, S, html) { el.addEventListener("mousemove", ev => S.show(ev, typeof html === "function" ? html() : html)); el.addEventListener("mouseleave", () => S.hide()); return el; }
+  const ln = (g, x1, y1, x2, y2, cls, extra) => V.s("line", Object.assign({ x1, y1, x2, y2, cls }, extra || {}), g);
+
+  /* 进化路线 */
+  const VERS = [["v0", "一个脚本", "30 行"], ["v1", "配置与种子", "每次结果相同"], ["v2", "数据清单与划分", "按章划分"], ["v3", "测试", "参照实现 · 指纹"], ["v4", "实验记录", "交叉验证"], ["v5", "制品与服务", "校准 · 冒烟测试"], ["v6", "监控与持续集成", "PSI · 发布"]];
+  const nodes = VERS.map(([id, name, key], k) => ({ id, x: 74 + k * 142, y: 82, w: 128, h: 54, label: id + " " + name, sub: key, href: "#" + id, cls: k === 0 ? "" : "accent" }));
+  V.diagram("#evo", { w: 1000, h: 128,
+    groups: [
+      { x: 4, y: 18, w: 424, h: 100, label: "结果可信" },
+      { x: 432, y: 18, w: 280, h: 100, label: "放心地改" },
+      { x: 716, y: 18, w: 280, h: 100, label: "交给别人用" }],
+    nodes,
+    edges: nodes.slice(1).map((n, k) => ({ a: nodes[k].id, b: n.id }))
+  });
+
+  /* 部件演化表 */
+  const parts = [["朴素贝叶斯（字的 n-gram）", 0], ["config.json · 固定种子", 1], ["数据清单 data.json", 2], ["按章划分", 2], ["NumPy 模型 · 参照实现", 3], ["单元测试", 3], ["交叉验证 · 测试集只看一次", 4], ["实验记录 runs/", 4], ["制品 · 温度校准", 5], ["HTTP 服务 · 冒烟测试", 5], ["请求日志 · 监控", 6], ["持续集成 · 发布 · 回滚", 6]];
+  V.table("#matrix", ["部件"].concat(VERS.map(v => v[0])), parts.map(([p, a]) => [p].concat(VERS.map((v, k) => k === a ? '<span class="new">新</span>' : k > a ? '<span class="on">●</span>' : ""))), { cls: "matrix" });
+
+  /* v1：种子 */
+  (function () {
+    const S = stage("#viz-seeds");
+    const W = 860, H = 168, ml = 220, mr = 40, a0 = 76, a1 = 86, ax = H - 30;
+    const svg = V.svg(S.st, W, H);
+    const fx = v => ml + (v - a0) / (a1 - a0) * (W - ml - mr);
+    for (let v = a0; v <= a1; v += 2) { ln(svg, fx(v), 16, fx(v), ax, "v-grid"); V.text(svg, fx(v), ax + 14, v + "%", "sm mute"); }
+    ln(svg, ml, ax, W - mr, ax, "v-axis");
+    const rows = [
+      { label: "v0：没有固定种子，运行 3 次", vals: L.v0.runs, fill: "var(--orange)", tip: (v, i) => `第 ${i + 1} 次运行：${v}%` },
+      { label: "v1：种子 0–9", vals: L.v1.seeds, fill: "var(--blue)", tip: (v, i) => `seed=${i}：${v}%` }];
+    rows.forEach((r, k) => {
+      const y = 44 + k * 56;
+      V.text(svg, ml - 14, y, r.label, "sm", "end");
+      const lo = Math.min(...r.vals), hi = Math.max(...r.vals);
+      ln(svg, fx(lo), y - 18, fx(hi), y - 18, "v-line thin");
+      ln(svg, fx(lo), y - 22, fx(lo), y - 14, "v-line thin"); ln(svg, fx(hi), y - 22, fx(hi), y - 14, "v-line thin");
+      V.text(svg, fx(hi) + 6, y - 18, `相差 ${(hi - lo).toFixed(1)} 个百分点`, "xs mute", "start");
+      const seen = {};
+      r.vals.forEach((v, i) => {
+        const n = seen[v] = (seen[v] || 0) + 1;
+        const dy = n === 1 ? 0 : (n % 2 ? -1 : 1) * 7 * Math.ceil((n - 1) / 2);
+        const c = V.s("circle", { cx: fx(v), cy: y + dy, r: 6.5, fill: r.fill, stroke: "var(--surface)", "stroke-width": 2 }, svg);
+        hover(c, S, r.tip(v, i));
+      });
+      if (k === 1) {
+        const m = sum(r.vals) / r.vals.length;
+        ln(svg, fx(m), y + 10, fx(m), y + 18, "v-line");
+        V.text(svg, fx(m), y + 27, `平均 ${m.toFixed(1)}%`, "xs mute");
+      }
+    });
+  })();
+
+  /* v2：两种划分 */
+  (function () {
+    const host = V.$("#viz-split"), G = L.v2, courses = Object.keys(G.counts);
+    let seed = 0, mode = "chapter";
+    const row = V.controls(host);
+    V.seg(row, [["chapter", "按章划分"], ["random", "随机划分"]], mode, v => { mode = v; draw(); });
+    V.slider(row, "种子", 0, 9, 0, 1, v => { seed = v; draw(); });
+    const S = stage(host);
+    const W = 860, ml = 168, cw = 60, rh = 23, top = 26, gx1 = ml + 6 * cw;
+    const H1 = top + courses.length * rh, sTop = H1 + 40, H = sTop + 96;
+    const svg = V.svg(S.st, W, H);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const s0 = 40, s1 = 86, sx = v => ml + (v - s0) / (s1 - s0) * (W - ml - 40);
+    function draw() {
+      V.clear(svg);
+      for (let j = 0; j < 6; j++) V.text(svg, ml + j * cw + cw / 2, top - 12, `第 ${j + 1} 章`, "xs mute");
+      V.text(svg, gx1 + 22, top - 12, mode === "chapter" ? "测试集" : "", "xs mute", "start");
+      const tc = G.test_ch[seed];
+      let nTest = 0, nAll = 0;
+      courses.forEach((c, i) => {
+        const y = top + i * rh, chs = Object.keys(G.counts[c]).sort((a, b) => a - b);
+        V.text(svg, ml - 10, y + rh / 2, c, "sm", "end");
+        chs.forEach((ch, j) => {
+          const n = G.counts[c][ch], x = ml + j * cw, test = mode === "chapter" && +ch === tc[c];
+          nAll += n; if (test) nTest += n;
+          V.s("rect", { x: x + 1, y: y + 1, width: cw - 3, height: rh - 3, rx: 4, fill: test ? "var(--orange)" : "var(--blue)", "fill-opacity": test ? 0.45 : 0.12 }, svg);
+          if (mode === "random") V.s("rect", { x: x + 1, y: y + rh - 2 - (rh - 3) * 0.2, width: cw - 3, height: (rh - 3) * 0.2, fill: "var(--orange)", "fill-opacity": 0.7 }, svg);
+          V.text(svg, x + cw / 2, y + rh / 2, n, "xs");
+        });
+        if (mode === "chapter") V.text(svg, gx1 + 22, y + rh / 2, `第 ${tc[c]} 章 · ${G.counts[c][tc[c]]} 段`, "xs", "start");
+      });
+      if (mode === "random") V.text(svg, gx1 + 22, top + 6 * rh, "每一章都有约 1/5 的段落\n进测试集（每格底部的橙条）", "sm mute", "start");
+      /* 两种划分在 10 个种子上的准确率 */
+      for (let v = s0; v <= s1; v += 5) { ln(svg, sx(v), sTop - 6, sx(v), sTop + 70, "v-grid"); V.text(svg, sx(v), sTop + 82, v + "%", "xs mute"); }
+      [["按章划分（v2）", G.seeds, "var(--orange)", "chapter"], ["随机划分（v1）", L.v1.seeds, "var(--blue)", "random"]].forEach(([lab, vals, fill, m], k) => {
+        const y = sTop + 14 + k * 34;
+        V.text(svg, ml - 10, y, lab, "sm", "end");
+        vals.forEach((v, i) => {
+          const cur = i === seed && m === mode;
+          const c = V.s("circle", { cx: sx(v), cy: y, r: cur ? 8 : 5.5, fill, "fill-opacity": cur ? 1 : 0.55, stroke: cur ? "var(--text)" : "var(--surface)", "stroke-width": 2 }, svg);
+          hover(c, S, `seed=${i}：${v}%`);
+        });
+      });
+      out.textContent = mode === "chapter"
+        ? `种子 ${seed}：12 门课各挑一整章做测试，测试集 ${nTest} 段（占 ${pct(nTest / nAll, 0)}），准确率 ${G.seeds[seed]}%。测试章里的段落，训练时一段也没见过。`
+        : `种子 ${seed}：逐段随机挑 20% 做测试，准确率 ${L.v1.seeds[seed]}%（v1 的结果）。每个测试段落的同章邻居几乎都在训练集里。`;
+    }
+    draw();
+  })();
+
+  /* v3：三个 bug */
+  (function () {
+    const host = V.$("#viz-bugs"), B = L.v3.bugs;
+    const DIFF = [null,
+      ["self.vocab = sorted({g for d in docs for g in d})", "self.vocab = list({g for d in docs for g in d})"],
+      ["den = counts.sum(1) + self.alpha * V", "den = counts.sum(1) + self.alpha * (counts > 0).sum(1)"],
+      ["for i in range(len(t) - n + 1)]", "for i in range(len(t) - n)]"]];
+    const NOTE = [
+      "NumPy 版本和参照实现逐段一致，换两个进程训练，模型指纹也相同。",
+      "集合的遍历顺序取决于字符串的哈希，而每个 Python 进程的哈希种子都不一样。词表顺序变了，参数矩阵的列跟着换了位置，每一类的分数一点没变，所以准确率一模一样，和参照实现的比较也全部通过，只有换两个进程比指纹才能发现。它的害处要到 v5、v6 才显现：同样的代码和数据，导出两次得到两个不同的制品。",
+      "分母本该是“这一类的 n-gram 总数 + alpha × 整个词表的大小”，这里只加了这一类见过的 n-gram 种数。准确率掉了 2.2 个百分点，光看准确率，会以为是参数没调好。手算的例子和参照实现都抓住了它。",
+      "每段少切了最后一个 n-gram。准确率反而从 48.1% 升到 48.4%：如果只看准确率，这个 bug 会被当成一次改进合进去。手算的例子一下就发现了：“ab” 只切出了 “a”，分数和手算的对不上。"];
+    const groups = [["已知答案", ["test_known_answer", "test_unseen_gram"]], ["和参照实现比", ["test_same_scores", "test_same_predictions"]], ["换进程比指纹", ["test_fingerprint"]]];
+    let sel = 3;
+    const holder = V.h("div"); host.appendChild(holder);
+    const detail = V.h("div"); host.appendChild(detail);
+    function draw() {
+      holder.innerHTML = "";
+      const rows = B.map((b, i) => [(i === sel ? "▶ " : "") + b.name, b.acc.toFixed(1) + "%"].concat(groups.map(([, ts]) => { const f = ts.filter(t => b.failed.includes(t)).length; return f ? `✗ ${f}/${ts.length} 没过` : "✓"; })));
+      const t = V.table(holder, ["改写", "准确率"].concat(groups.map(g => g[0])), rows, {
+        cellCls: (i, j, v) => j >= 2 ? (String(v).startsWith("✗") ? "bad" : "ok") : (i === sel && j === 0 ? "b" : "") });
+      t.querySelectorAll("tbody tr").forEach((tr, i) => { tr.style.cursor = "pointer"; tr.addEventListener("click", () => { sel = i; draw(); }); });
+      const d = DIFF[sel];
+      detail.innerHTML = (d ? `<div class="viz-out mono">clf/model.py\n- ${d[0]}\n+ ${d[1]}</div>` : "") + `<div class="viz-out"></div>`;
+      detail.lastChild.textContent = NOTE[sel];
+    }
+    draw();
+  })();
+
+  /* v4：20 组参数 */
+  (function () {
+    const host = V.$("#viz-sweep"), R = L.v4.runs, T = L.v4.test_all;
+    const alphas = [0.01, 0.03, 0.1, 0.3, 1], ngs = [[1], [1, 2], [1, 2, 3], [2, 3]];
+    const ngName = n => n.length === 1 ? "只用单字" : `${n[0]} 到 ${n[n.length - 1]} 字`;
+    const key = (a, n) => a + "|" + n.join(",");
+    const cv = {}, te = {};
+    R.forEach(r => cv[key(r.alpha, r.ngram)] = r.acc);
+    T.forEach(([a, n, v]) => te[key(a, n)] = v);
+    let mode = "cv";
+    const row = V.controls(host);
+    V.seg(row, [["cv", "交叉验证（用来挑参数）"], ["test", "测试集（只该看一次）"]], mode, v => { mode = v; draw(); });
+    const S = stage(host);
+    const W = 860, ml = 130, top = 34, cw = 118, rh = 44, H = top + ngs.length * rh + 12;
+    const svg = V.svg(S.st, W, H);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const best = o => Object.entries(o).reduce((a, b) => b[1] > a[1] ? b : a);
+    const lo = 0.40, hi = 0.51, shade = v => Math.round(6 + 58 * V.clamp((v - lo) / (hi - lo), 0, 1));
+    const rank = o => { const ks = Object.keys(o).sort((a, b) => o[b] - o[a]); const r = {}; ks.forEach((k, i) => r[k] = i); return r; };
+    function draw() {
+      V.clear(svg);
+      const M = mode === "cv" ? cv : te, ck = best(cv)[0], tk = best(te)[0];
+      alphas.forEach((a, j) => V.text(svg, ml + j * cw + cw / 2, top - 14, "alpha " + a, "sm mute"));
+      ngs.forEach((n, i) => {
+        const y = top + i * rh;
+        V.text(svg, ml - 12, y + rh / 2, ngName(n), "sm", "end");
+        alphas.forEach((a, j) => {
+          const k = key(a, n), v = M[k], x = ml + j * cw;
+          const r = V.s("rect", { x: x + 2, y: y + 2, width: cw - 4, height: rh - 4, rx: 6, fill: `color-mix(in srgb, var(--blue) ${shade(v)}%, var(--surface))` }, svg);
+          hover(r, S, `alpha ${a}，${ngName(n)}<br>交叉验证 ${pct(cv[k])}<br>测试集 ${pct(te[k])}`);
+          V.text(svg, x + cw / 2, y + rh / 2, pct(v), k === best(M)[0] ? "b" : "", "middle", { "pointer-events": "none" });
+          if (k === ck) V.s("rect", { x: x + 4, y: y + 4, width: cw - 8, height: rh - 8, rx: 5, fill: "none", stroke: "var(--text)", "stroke-width": 2.2, "pointer-events": "none" }, svg);
+          if (k === tk && mode === "test") V.s("rect", { x: x + 4, y: y + 4, width: cw - 8, height: rh - 8, rx: 5, fill: "none", stroke: "var(--text)", "stroke-width": 2, "stroke-dasharray": "5 3", "pointer-events": "none" }, svg);
+        });
+      });
+      const lx = ml + 5 * cw + 24;
+      [hi, (hi + lo) / 2, lo].forEach((v, i) => {
+        V.s("rect", { x: lx, y: top + 6 + i * 40, width: 18, height: 30, rx: 4, fill: `color-mix(in srgb, var(--blue) ${shade(v)}%, var(--surface))` }, svg);
+        V.text(svg, lx + 26, top + 21 + i * 40, pct(v, 1), "xs mute", "start");
+      });
+      const name = k => { const [a, n] = k.split("|"); return `alpha ${a}、${ngName(n.split(",").map(Number))}`; };
+      if (mode === "cv") out.textContent = `按交叉验证挑：${name(ck)}，交叉验证 ${pct(cv[ck])}。挑定以后才看测试集：${pct(te[ck])}。`;
+      else {
+        const rc = rank(cv), rt = rank(te), ks = Object.keys(cv), n = ks.length;
+        const rho = 1 - 6 * sum(ks.map(k => (rc[k] - rt[k]) ** 2)) / (n * (n * n - 1));
+        out.textContent = `如果在测试集上挑：${name(tk)}，${pct(te[tk])}，比按交叉验证挑的那组（测试集 ${pct(te[ck])}）高 ${((te[tk] - te[ck]) * 100).toFixed(1)} 个百分点。但它是 20 个数里的最大值，含着运气。两种评估给 20 组参数排的名次，秩相关系数是 ${rho.toFixed(2)}：大方向一致，前几名的顺序却靠不住。`;
+      }
+    }
+    draw();
+  })();
+
+  /* v5：校准 */
+  (function () {
+    const host = V.$("#viz-calib"), C = L.v5.calib, Tm = L.v5.temperature;
+    let which = 0;
+    const row = V.controls(host);
+    V.seg(row, [[0, "原始（T = 1）"], [1, `校准后（T = ${Tm}）`]], which, v => { which = v; draw(); });
+    const S = stage(host);
+    const W = 860, H = 330, top = 20, side = 260, lx = 70, rx = 470, rw = 360, by = top + side;
+    const svg = V.svg(S.st, W, H);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function bins(idx) {
+      const b = V.range(10).map(i => ({ lo: i / 10, n: 0, conf: 0, right: 0 }));
+      C.forEach(r => { const i = Math.min(9, Math.floor(r[idx] * 10)); b[i].n++; b[i].conf += r[idx]; b[i].right += r[2]; });
+      b.forEach(x => { if (x.n) { x.conf /= x.n; x.acc = x.right / x.n; } });
+      return b;
+    }
+    function draw() {
+      V.clear(svg);
+      const b = bins(which), fx = v => lx + v * side, fy = v => by - v * side;
+      const maxN = Math.max(...b.map(x => x.n)), gx = v => rx + v * rw, gy = n => by - n / maxN * side;
+      [0, 0.2, 0.4, 0.6, 0.8, 1].forEach(v => {
+        ln(svg, fx(v), top, fx(v), by, "v-grid"); ln(svg, lx, fy(v), lx + side, fy(v), "v-grid");
+        V.text(svg, fx(v), by + 14, v.toFixed(1), "xs mute"); V.text(svg, lx - 8, fy(v), pct(v, 0), "xs mute", "end");
+        V.text(svg, gx(v), by + 14, v.toFixed(1), "xs mute");
+      });
+      ln(svg, fx(0), fy(0), fx(1), fy(1), "v-line dash");
+      V.text(svg, fx(0.62), fy(0.75), "置信度 = 实际正确率", "xs mute", "end");
+      V.text(svg, lx + side / 2, by + 34, "置信度", "sm mute");
+      V.text(svg, lx - 46, top + side / 2, "实际答对", "sm mute", "middle", { transform: `rotate(-90 ${lx - 46} ${top + side / 2})` });
+      ln(svg, rx, by, rx + rw, by, "v-axis");
+      V.text(svg, rx + rw / 2, by + 34, "置信度", "sm mute");
+      V.text(svg, rx, top - 6, "每组的段数", "xs mute", "start");
+      b.forEach(x => {
+        if (!x.n) return;
+        const tipH = `置信度 ${x.lo.toFixed(1)}–${(x.lo + 0.1).toFixed(1)}：${x.n} 段<br>平均置信度 ${x.conf.toFixed(3)}<br>实际答对 ${pct(x.acc)}`;
+        hover(V.s("rect", { x: fx(x.lo) + 2, y: fy(x.acc), width: side / 10 - 4, height: by - fy(x.acc), rx: 3, fill: "var(--blue)", "fill-opacity": 0.75 }, svg), S, tipH);
+        ln(svg, fx(x.lo) + 1, fy(x.conf), fx(x.lo + 0.1) - 1, fy(x.conf), "v-line", { style: "stroke: var(--text); stroke-width: 2.5" });
+        hover(V.s("rect", { x: gx(x.lo) + 3, y: gy(x.n), width: rw / 10 - 6, height: by - gy(x.n), rx: 3, fill: "var(--blue)", "fill-opacity": 0.45 }, svg), S, tipH);
+        V.text(svg, gx(x.lo) + rw / 20, gy(x.n) - 8, x.n, "xs");
+      });
+      const n = C.length, conf = sum(C.map(r => r[which])) / n, acc = sum(C.map(r => r[2])) / n;
+      const ece = sum(b.filter(x => x.n).map(x => x.n / n * Math.abs(x.conf - x.acc)));
+      const over = C.filter(r => r[which] > 0.99).length;
+      out.textContent = `平均置信度 ${conf.toFixed(2)}，实际准确率 ${pct(acc)}。按段数加权，每组的平均置信度和实际正确率平均相差 ${ece.toFixed(2)}。置信度超过 0.99 的有 ${over} 段（${pct(over / n, 0)}）。`;
+    }
+    draw();
+  })();
+
+  /* v5：截断 */
+  (function () {
+    const host = V.$("#viz-skew"), C = L.v5.calib;
+    const S = stage(host);
+    const W = 860, H = 270, ml = 56, mr = 20, top = 34, by = H - 44, bw = 16, maxL = Math.ceil(Math.max(...C.map(r => r[3])) / bw) * bw;
+    const svg = V.svg(S.st, W, H);
+    const nb = maxL / bw, b = V.range(nb).map(i => ({ lo: i * bw, keep: 0, conf: 0, cut: 0 }));
+    C.forEach(r => { const x = b[Math.min(nb - 1, Math.floor((r[3] - 1) / bw))]; if (r[3] <= 128) x.keep++; else if (r[4]) x.cut++; else x.conf++; });
+    const maxN = Math.max(...b.map(x => x.keep + x.conf + x.cut));
+    const yMax = Math.ceil(maxN / 20) * 20;
+    const fx = v => ml + v / maxL * (W - ml - mr), fy = n => by - n / yMax * (by - top);
+    for (let n = 0; n <= yMax; n += 20) { ln(svg, ml, fy(n), W - mr, fy(n), "v-grid"); V.text(svg, ml - 8, fy(n), n, "xs mute", "end"); }
+    for (let v = 0; v <= maxL; v += 64) V.text(svg, fx(v), by + 14, v, "xs mute");
+    V.text(svg, (ml + W - mr) / 2, by + 32, "段落长度（字）", "sm mute");
+    const cls = [["keep", "≤ 128 字，不受影响", "var(--text-3)", 0.35], ["conf", "被截断，置信度变了", "var(--blue)", 0.75], ["cut", "被截断，预测的课程也变了", "var(--orange)", 0.95]];
+    b.forEach(x => {
+      let y0 = by;
+      cls.forEach(([k, name, fill, op]) => {
+        if (!x[k]) return;
+        const h = by - fy(x[k]);
+        hover(V.s("rect", { x: fx(x.lo) + 1, y: y0 - h, width: fx(bw) - fx(0) - 2, height: h, fill, "fill-opacity": op }, svg), S,
+          `长度 ${x.lo + 1}–${x.lo + bw} 字：${x.keep + x.conf + x.cut} 段<br>${name}：${x[k]} 段`);
+        y0 -= h;
+      });
+    });
+    ln(svg, fx(128), top - 6, fx(128), by, "v-line dash", { style: "stroke: var(--bad)" });
+    V.text(svg, fx(128) + 6, top + 2, "截断位置：128 字", "xs bad", "start");
+    let lx = W - mr - 520;
+    cls.forEach(([, name, fill, op]) => { V.s("rect", { x: lx, y: 6, width: 12, height: 12, rx: 2, fill, "fill-opacity": op }, svg); V.text(svg, lx + 18, 12, name, "xs", "start"); lx += 30 + name.length * 11; });
+    const long = C.filter(r => r[3] > 128).length, cut = C.filter(r => r[4]).length;
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    out.textContent = `${C.length} 段里，${long} 段长于 128 字（${pct(long / C.length, 0)}），置信度全都变了；其中 ${cut} 段预测的课程也变了，占测试集的 ${pct(cut / C.length)}。`;
+  })();
+
+  /* v6：监控 */
+  (function () {
+    const host = V.$("#viz-monitor"), M = L.v6, labels = M.labels, prof = M.profile.classes, LOG = M.log;
+    let win = 100, th = 0.25;
+    const row = V.controls(host);
+    V.seg(row, [50, 100, 200, 400].map(w => [w, "窗口 " + w]), win, v => { win = v; draw(); });
+    V.slider(row, "报警阈值", 0.02, 0.6, th, 0.01, v => { th = v; draw(); }, v => v.toFixed(2));
+    const S = stage(host);
+    const W = 860, H = 300, ml = 56, mr = 16, top = 34, by = H - 44;
+    const svg = V.svg(S.st, W, H);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function psi(p, q) {
+      const keys = [...new Set([...Object.keys(p), ...Object.keys(q)])];
+      let a = keys.map(k => (p[k] || 0) + 1e-3), b = keys.map(k => (q[k] || 0) + 1e-3);
+      const sa = sum(a), sb = sum(b); a = a.map(x => x / sa); b = b.map(x => x / sb);
+      return sum(a.map((x, i) => (x - b[i]) * Math.log(x / b[i])));
+    }
+    const cache = {};
+    function windows(w) {
+      if (cache[w]) return cache[w];
+      const res = [];
+      for (let i = 0; i + w <= LOG.length; i += w) {
+        const sh = {}; let nw = 0;
+        LOG.slice(i, i + w).forEach(([c, , isNew]) => { sh[labels[c]] = (sh[labels[c]] || 0) + 1 / w; nw += isNew; });
+        const topC = Object.entries(sh).reduce((a, b) => b[1] > a[1] ? b : a);
+        res.push({ i, psi: psi(sh, prof), nw: nw / w, top: topC });
+      }
+      return (cache[w] = res);
+    }
+    const N = LOG.length, fx = v => ml + v / N * (W - ml - mr);
+    function draw() {
+      V.clear(svg);
+      const ws = windows(win), yMax = Math.max(0.3, Math.ceil(Math.max(th, ...ws.map(x => x.psi)) * 1.1 * 10) / 10);
+      const fy = v => by - v / yMax * (by - top);
+      [["新内容 0%", 0], ["新内容 30%", 0.06], ["新内容 70%", 0.12]].forEach(([lab, op], k) => {
+        V.s("rect", { x: fx(k * 400), y: top - 24, width: fx(400) - fx(0), height: by - top + 24, fill: "var(--orange)", "fill-opacity": op }, svg);
+        V.text(svg, fx(k * 400 + 200), top - 12, `第 ${k + 1} 段：${lab}`, "xs mute");
+      });
+      const step = yMax <= 0.4 ? 0.1 : yMax <= 1 ? 0.2 : 0.5;
+      for (let v = 0; v <= yMax + 1e-9; v += step) { ln(svg, ml, fy(v), W - mr, fy(v), "v-grid"); V.text(svg, ml - 8, fy(v), v.toFixed(1), "xs mute", "end"); }
+      for (let v = 0; v <= N; v += 200) V.text(svg, fx(v), by + 14, v, "xs mute");
+      V.text(svg, (ml + W - mr) / 2, by + 32, "第几个请求", "sm mute");
+      V.text(svg, ml - 40, (top + by) / 2, "PSI", "sm mute", "middle", { transform: `rotate(-90 ${ml - 40} ${(top + by) / 2})` });
+      ws.forEach((x, k) => {
+        const alert = x.psi > th, gap = win >= 100 ? 3 : 2;
+        hover(V.s("rect", { x: fx(x.i) + gap, y: fy(x.psi), width: fx(win) - fx(0) - 2 * gap, height: by - fy(x.psi), rx: 3, fill: alert ? "var(--orange)" : "var(--blue)", "fill-opacity": alert ? 0.9 : 0.6 }, svg), S,
+          `第 ${k + 1} 个窗口（请求 ${x.i + 1}–${x.i + win}）<br>PSI ${x.psi.toFixed(2)}${alert ? " · 报警" : ""}<br>其中新内容 ${pct(x.nw, 0)}<br>最多的预测：${x.top[0]} ${pct(x.top[1], 0)}`);
+      });
+      ln(svg, ml, fy(th), W - mr, fy(th), "v-line dash", { style: "stroke: var(--bad); stroke-width: 1.8" });
+      V.text(svg, W - mr - 4, fy(th) - 9, `阈值 ${th.toFixed(2)}`, "xs bad", "end");
+      const ph = V.range(3).map(p => ws.filter(x => x.i >= p * 400 && x.i < (p + 1) * 400));
+      const al = ph.map(a => a.filter(x => x.psi > th).length);
+      const first = ws.find(x => x.i >= 400 && x.psi > th);
+      out.textContent = `窗口 ${win}、阈值 ${th.toFixed(2)}：第 1 段 ${ph[0].length} 个窗口里误报 ${al[0]} 个；第 2 段 ${ph[1].length} 个窗口里报警 ${al[1]} 个；第 3 段 ${ph[2].length} 个窗口里报警 ${al[2]} 个。` +
+        (first ? `新内容从第 401 个请求开始出现，第一次报警在第 ${first.i + win} 个请求之后。` : "新内容出现以后一次也没有报警。");
+    }
+    draw();
+  })();
+
+  /* v6：持续集成 */
+  (function () {
+    const host = V.$("#viz-ci"), RUNS = L.v6.ci;
+    const STEPS = ["单元测试", "构建", "质量门槛", "可复现", "冒烟测试", "发布"];
+    const st = RUNS.map(r => { const a = STEPS.map(() => ""); r.lines.forEach(l => { const m = l.match(/^\[(\d)\/6\]\s*\S+\s+(通过|失败)/); if (m) a[+m[1] - 1] = m[2] === "通过" ? "✓" : "✗"; }); return a; });
+    let sel = 1;
+    const holder = V.h("div"); host.appendChild(holder);
+    const detail = V.h("div", { class: "viz-out mono" }); host.appendChild(detail);
+    function draw() {
+      holder.innerHTML = "";
+      const rows = RUNS.map((r, i) => [(i === sel ? "▶ " : "") + r.name].concat(st[i]).concat([r.ok ? "发布了" : "没发布"]));
+      const t = V.table(holder, ["改动"].concat(STEPS).concat(["结果"]), rows, {
+        cellCls: (i, j, v) => v === "✓" ? "ok" : v === "✗" ? "bad" : (i === sel && j === 0 ? "b" : "") });
+      t.querySelectorAll("tbody tr").forEach((tr, i) => { tr.style.cursor = "pointer"; tr.addEventListener("click", () => { sel = i; draw(); }); });
+      detail.textContent = "$ python ci.py   # " + RUNS[sel].name + "\n" + RUNS[sel].lines.join("\n");
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

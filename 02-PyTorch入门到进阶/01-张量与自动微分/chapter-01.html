@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 章 从零训练一个模型 · 张量与自动微分 · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="01" data-chapter="1">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">张量与自动微分 · 第 1 章</p>
+  <h1>从零训练一个模型</h1>
+  <p class="lead">这一章先不用 PyTorch。我们只用最朴素的 Python，让程序从 8 条快递记录里自己找出“运费 = 首重价 + 单价 × 重量”的规律。整个深度学习，无论模型多大，都在重复这一章的四件事：<b>选一个模型</b>、<b>定义损失</b>、<b>求梯度</b>、<b>沿梯度更新参数</b>。</p>
+  <p class="question"><b>核心问题</b>不用任何框架，“训练一个模型”到底在做什么？</p>
+  <div class="chips"><span class="chip">约 60 分钟</span><span class="chip">7 节</span><span class="chip">交互：手动拟合 · 损失 · 切线与梯度 · 损失地形上的梯度下降 · 学习率对比</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>问题：从数据里找规律</h2>
+<div class="key">机器学习要做的事：给一批“输入 → 正确输出”的例子，找一个函数，让它对<b>没见过的输入</b>也能给出接近正确的输出。这批例子叫<b>训练数据</b>，找函数的过程叫<b>训练</b>。</div>
+<p>某快递公司没有公布计价规则，你手里只有 8 张收据：</p>
+<table>
+  <thead><tr><th>包裹</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>6</th><th>7</th><th>8</th></tr></thead>
+  <tbody>
+    <tr><td>重量 <i>x</i>（kg）</td><td>0.5</td><td>1.0</td><td>1.4</td><td>2.0</td><td>2.3</td><td>2.9</td><td>3.4</td><td>4.0</td></tr>
+    <tr><td>运费 <i>y</i>（元）</td><td>8.9</td><td>8.8</td><td>11.8</td><td>13.7</td><td>15.0</td><td>17.5</td><td>18.7</td><td>21.9</td></tr>
+  </tbody>
+</table>
+<div class="viz" id="viz-data">
+  <p class="viz-title">8 张收据</p>
+  <p class="viz-hint">鼠标停在点上看具体数值。问号处是一个 2.5 kg 的新包裹：它的运费应该是多少？</p>
+</div>
+<p>点大致排成一条斜线，但不完全在一条直线上：称重有误差，有的单子可能还有优惠。所以没法写出一条“严格正确”的规则，只能找一条<b>总体上最贴合</b>的规律。这正是机器学习擅长的情形：规则说不清，但例子很多。</p>
+<p>后面所有的模型，从这一章的一条直线，到第四阶段几亿个参数的 Transformer，做的都是同一件事：<b>用参数描述一个函数，再根据数据调整参数</b>。</p>
+</section>
+
+<section class="sec">
+<h2>模型：一条带参数的直线</h2>
+<div class="key">先猜函数的形状。这里猜它是一条直线：<span class="math">ŷ = w·x + b</span>。<i>w</i>（斜率，每公斤多少钱）和 <i>b</i>（截距，首重价）叫<b>参数</b>；ŷ（读作 y-hat）是模型的<b>预测</b>。形状定了以后，不同的参数就是不同的直线，<b>训练就是找最合适的参数</b>。</div>
+<div class="viz" id="viz-model">
+  <p class="viz-title">调参数，看直线</p>
+  <p class="viz-hint">拖动两个滑块。w 改变直线的倾斜程度，b 把整条直线上下平移。试着让直线穿过这些点的“中间”。</p>
+</div>
+<p>“模型”这个词听起来很玄，其实就是<b>一个带参数的函数</b>。这里它只有 2 个参数；第四阶段的小 GPT 有几十万个参数，大语言模型有几百亿个，但道理一样：先写下函数的形状，参数留空，交给训练去填。</p>
+<p>形状猜错了，再怎么调参数也没用。如果运费其实按“每满 1 kg 加价”阶梯式计算，一条直线就只能大致贴合。选什么形状的模型，是机器学习里最需要经验的部分，后面会看到各种为特定数据设计的形状：处理图像的卷积（第四阶段第 1 章），处理序列的注意力（第四阶段第 2 章）。</p>
+</section>
+
+<section class="sec">
+<h2>损失：用一个数衡量有多差</h2>
+<div class="key">要让计算机自己找参数，先得告诉它“现在这条线有多差”。对每张收据算误差 <span class="math">ŷ − y</span>，平方后再对所有样本求平均，得到<b>均方误差</b>（MSE）。这个数叫<b>损失</b>：越小，直线越贴合数据。训练的目标就是<b>让损失尽可能小</b>。</div>
+<p class="math-block">L(w, b) = <sup>1</sup>⁄<sub>n</sub> Σ<sub>i</sub> (w·x<sub>i</sub> + b − y<sub>i</sub>)<sup>2</sup></p>
+<div class="viz" id="viz-loss">
+  <p class="viz-title">每个点的误差，与它们的平均</p>
+  <p class="viz-hint">左图竖线是每个点的误差（红色：预测偏高，蓝色：预测偏低）；右图是误差的平方，虚线是它们的平均，也就是损失。试着把损失调到 0.5 以下。</p>
+</div>
+<p>为什么要平方，而不是直接把误差加起来？</p>
+<ul>
+  <li><b>正负不能抵消</b>。一个点高估 3 元、另一个低估 3 元，直接相加是 0，好像完全没错。平方后都是正数。</li>
+  <li><b>大错罚得更重</b>。误差 2 的平方是 4，误差 4 的平方是 16：损失更在意那些错得离谱的点。</li>
+  <li><b>处处光滑</b>。平方函数处处可以求导，下一节就要用到导数。用绝对值 |ŷ − y| 也可以（叫平均绝对误差），但它在 0 处有个尖角。</li>
+</ul>
+<p>手动调很难调到最低。数学上可以证明，这组数据的损失最低是 <b>0.33</b>，在 <i>w</i> ≈ 3.85、<i>b</i> ≈ 6.12 处取到。损失不会降到 0：没有一条直线能同时穿过 8 个有误差的点。</p>
+</section>
+
+<section class="sec">
+<h2>梯度：往哪个方向改参数</h2>
+<div class="key">先固定 <i>b</i>，只看 <i>w</i>：损失随 <i>w</i> 变化是一条曲线。曲线在当前位置的<b>斜率</b>（导数）告诉我们：<i>w</i> 增大一点点，损失是升还是降、变化多快。斜率为负就该增大 <i>w</i>，为正就该减小。两个参数各有一个斜率（偏导数），合起来叫<b>梯度</b>。</div>
+<div class="viz" id="viz-grad">
+  <p class="viz-title">损失曲线与切线</p>
+  <p class="viz-hint">拖动 w，看切线的斜率怎样变化；拖动 b，整条曲线会移动。曲线最低点处切线是水平的，斜率为 0。</p>
+</div>
+<p>对均方误差逐项求导（链式法则，第 3 章会详细讲），得到两个偏导数：</p>
+<p class="math-block">∂L/∂w = <sup>1</sup>⁄<sub>n</sub> Σ 2(ŷ<sub>i</sub> − y<sub>i</sub>)·x<sub>i</sub>　　　∂L/∂b = <sup>1</sup>⁄<sub>n</sub> Σ 2(ŷ<sub>i</sub> − y<sub>i</sub>)</p>
+<p>读一读这两个式子：每个样本的误差 ŷ − y 都在“投票”。预测偏高（误差为正）的样本希望 <i>w</i>、<i>b</i> 变小，偏低的希望变大；对 <i>w</i> 的投票还要乘上 <i>x</i>，越重的包裹，对斜率的意见越大。梯度就是所有样本意见的平均。</p>
+<p>在 <i>w</i> = 0、<i>b</i> = 0 处，梯度是 (−73.4, −29.1)：两个都是负数，说明两个参数都该增大，而且 <i>w</i> 方向上损失下降得更快。</p>
+<details class="deep"><summary>怎样检查手推的梯度对不对</summary><div class="body">
+<p>导数的定义就是“变化量之比”。把 <i>w</i> 加一点、减一点，看损失变了多少：</p>
+<p class="math-block">∂L/∂w ≈ [L(w + h, b) − L(w − h, b)] / 2h，　h 取 10<sup>−5</sup></p>
+<p>这叫<b>数值梯度</b>。它算起来慢（每个参数都要算两次损失），但不会推错，常用来检查手推公式。本章代码 <code>fit_line_by_hand.py</code> 最后就做了这个检查。第 3 章会看到，PyTorch 的 autograd 让我们不必再手推公式。</p>
+</div></details>
+</section>
+
+<section class="sec">
+<h2>梯度下降：一步一步往下走</h2>
+<div class="key">从任意一组参数出发，反复做同一件事：算梯度，让每个参数<b>沿梯度的反方向</b>走一小步。<span class="math">w ← w − η·∂L/∂w</span>，<span class="math">b ← b − η·∂L/∂b</span>，η 叫<b>学习率</b>。每走一步，损失通常都会变小，直到走到谷底附近。这就是<b>梯度下降</b>。</div>
+<div class="viz" id="viz-gd">
+  <p class="viz-title">在损失地形上走下坡</p>
+  <p class="viz-hint">左图是所有 (w, b) 组合的损失，颜色越深损失越大，★ 是最低点；右图是当前参数对应的直线。点“走一步”，看参数怎样移动。</p>
+</div>
+<p>把损失想象成一片山地，每一组参数是地面上的一个位置，损失是那里的海拔。梯度指向<b>最陡的上坡方向</b>，所以沿着它的反方向走，就是在下山。你蒙着眼睛也能下山：用脚感受哪边低，往那边迈一步，再感受，再迈。梯度下降做的就是这件事，它不需要看到整张地图。</p>
+<p>注意路线的形状：一开始几步主要在改 <i>w</i>（地形在 <i>w</i> 方向很陡），之后沿着一条又长又平的山谷慢慢挪向 ★。<i>b</i> 方向太平缓，学得慢。这种“狭长山谷”在真实模型里很常见，第二阶段的动量和 Adam 就是为它设计的。</p>
+<div class="warn">梯度下降只保证往“局部的低处”走。这一章的损失地形是一只碗，只有一个最低点，从哪里出发都能走到。神经网络的损失地形要复杂得多，有很多坑和平台，但实践中梯度下降仍然很好用，这是深度学习里至今没有完全解释清楚的现象之一。</div>
+</section>
+
+<section class="sec">
+<h2>学习率：步子迈多大</h2>
+<div class="key">学习率太小，下山很慢；太大，一步跨过谷底跳到对面更高的地方，越跳越高，损失变成天文数字，叫<b>发散</b>。合适的学习率由地形最陡方向的弯曲程度决定：这组数据上，学习率超过约 0.145 就一定发散。</div>
+<div class="viz" id="viz-lr">
+  <p class="viz-title">不同学习率下，损失随步数的变化</p>
+  <p class="viz-hint">纵轴是对数刻度：每一格是 10 倍。所有曲线都从 w = 0、b = 0 出发；η = 0.15 的曲线在损失超过 10000 后不再画出。</p>
+</div>
+<ul>
+  <li><b>0.01</b>：每步都在下降，但 100 步后损失还有 2.0，远没到底。</li>
+  <li><b>0.05</b> 和 <b>0.1</b>：稳定下降。0.1 大约 80 步把损失降到 0.34 以下，100 步时是 0.333，几乎到底。</li>
+  <li><b>0.14</b>：<i>w</i> 在山谷两侧来回跳（0 → 10.3 → 0.6 → 9.4 → …），振幅慢慢缩小。损失照样在降，而且因为在平缓的 <i>b</i> 方向步子更大，反而比 0.1 更早到底（约 70 步）。最快的学习率往往就在发散的边缘。</li>
+  <li><b>0.15</b>：振幅越来越大，损失指数增长，发散。在上一节的图里选 0.15，可以看到参数直接飞出地图。</li>
+</ul>
+<p>真实训练里没法像这样画出整个地形，学习率通常靠试：从 10<sup>−3</sup> 这样的常用值开始，损失不降就调大，变成 NaN（不是一个数，通常就是发散了）就调小。第二阶段还会学到让学习率随训练进程变化的<b>学习率调度</b>。</p>
+<details class="quiz"><summary>为什么同样的学习率，b 学得比 w 慢得多？</summary><div class="body">
+<p>每一步的改变量是 学习率 × 梯度。∂L/∂w 里每一项都乘了 <i>x</i>（平均约 2.2），所以 <i>w</i> 方向的梯度大、地形陡；<i>b</i> 方向的梯度小、地形平。同一个学习率，在陡的方向刚好，在平的方向就太小了。如果把重量先减去平均值再输入（让 <i>x</i> 以 0 为中心），两个方向的陡峭程度会接近得多，同样的学习率下收敛快很多。这就是为什么训练前常常要对输入做<b>标准化</b>。</p>
+</div></details>
+</section>
+
+<section class="sec">
+<h2>PyTorch 替我们做了什么</h2>
+<div class="key">把上面的过程写成代码，只有四个部分：数据、模型、损失、梯度下降循环。PyTorch 接管了其中最繁琐的两件事：用<b>张量</b>一次处理所有样本（第 2 章），用<b>自动微分</b>代替手推梯度公式（第 3 章）。</div>
+<div class="code-pair">
+<pre data-lang="py" data-title="纯 Python：fit_line_by_hand.py（节选）">
+def grad(w, b):
+    """梯度：手推的公式"""
+    gw = sum(2 * (w*x + b - y) * x for x, y in zip(xs, ys)) / n
+    gb = sum(2 * (w*x + b - y) for x, y in zip(xs, ys)) / n
+    return gw, gb
+
+w, b, lr = 0.0, 0.0, 0.1
+for step in range(101):
+    gw, gb = grad(w, b)
+    w -= lr * gw
+    b -= lr * gb
+</pre>
+<pre data-lang="py" data-title="PyTorch：fit_line_torch.py（节选）">
+w = torch.zeros((), requires_grad=True)
+b = torch.zeros((), requires_grad=True)
+for step in range(101):
+    pred = w * x + b                  # 8 个样本一起算
+    loss = ((pred - y) ** 2).mean()
+    loss.backward()                   # 自动求梯度
+    with torch.no_grad():
+        w -= lr * w.grad
+        b -= lr * b.grad
+    w.grad = None; b.grad = None
+</pre>
+</div>
+<p>两个程序的输出完全一样：</p>
+<pre data-lang="out">
+step   0  w= 0.000  b= 0.000  loss= 230.516
+step  20  w= 4.568  b= 4.187  loss=   1.121
+step  40  w= 4.185  b= 5.213  loss=   0.506
+step  60  w= 4.006  b= 5.695  loss=   0.370
+step  80  w= 3.922  b= 5.922  loss=   0.340
+step 100  w= 3.882  b= 6.028  loss=   0.333
+学到的规律：运费 ≈ 6.03 + 3.88 × 重量
+</pre>
+<p>PyTorch 版本里没有任何求导公式。现在只有两个参数，手推还不难；模型有几百层、几亿个参数时，手推就完全不可能了。下表是这一章的每个零件在后面哪里升级：</p>
+<table>
+  <thead><tr><th>这一章手写的</th><th>PyTorch 里的对应物</th><th>在哪里学</th></tr></thead>
+  <tbody>
+    <tr><td>Python 列表 xs、ys，逐个样本循环</td><td>张量 <code>torch.tensor</code>，一次算整批</td><td>阶段 01 · 第 2 章</td></tr>
+    <tr><td>手推的 grad() 函数</td><td><code>loss.backward()</code> 与 autograd</td><td>阶段 01 · 第 3 章</td></tr>
+    <tr><td>参数 w、b 和 predict()</td><td><code>nn.Linear</code> 与 <code>nn.Module</code></td><td>阶段 02 · 第 1 章</td></tr>
+    <tr><td>loss() 函数</td><td><code>nn.MSELoss</code>、<code>nn.CrossEntropyLoss</code></td><td>阶段 02 · 第 2 章</td></tr>
+    <tr><td><code>w -= lr * gw</code></td><td><code>torch.optim.SGD</code>、<code>Adam</code></td><td>阶段 02 · 第 2 章</td></tr>
+    <tr><td>8 个样本一次全用</td><td><code>DataLoader</code> 每次取一小批</td><td>阶段 02 · 第 3 章</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>训练</b>根据数据调整一个带参数函数的参数，让它对新输入也预测得准。</div>
+  <div><b>模型</b>函数的形状加上参数。这里是 ŷ = w·x + b，两个参数。</div>
+  <div><b>损失</b>一个数衡量预测有多差。均方误差：误差平方的平均。</div>
+  <div><b>梯度</b>损失对每个参数的偏导数，指向损失上升最快的方向。</div>
+  <div><b>梯度下降</b>参数 ← 参数 − 学习率 × 梯度，反复执行。</div>
+  <div><b>学习率</b>太小收敛慢，太大振荡甚至发散；常常要试出来。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>用本章学到的参数（<i>w</i> = 3.88，<i>b</i> = 6.03），预测 5 kg 包裹的运费。你对这个预测有多大把握？比预测 2.5 kg 的把握大还是小？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>6.03 + 3.88 × 5 = 25.43 元。把握比 2.5 kg 小：训练数据的重量都在 0.5–4 kg 之间，2.5 kg 落在数据范围内（<b>内插</b>），5 kg 在范围外（<b>外推</b>）。模型从没见过 5 kg 的包裹，如果超过 4 kg 后计价规则变了，它完全不会知道。</div></details></li>
+  <li><p>在 <i>w</i> = 4、<i>b</i> = 6 时，第 1 个样本（0.5 kg，8.9 元）的误差是多少？它对 ∂L/∂w 和 ∂L/∂b 的“投票”方向是什么？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>预测 4 × 0.5 + 6 = 8.0，误差 8.0 − 8.9 = −0.9，预测偏低。它对两个偏导数的贡献分别是 2 × (−0.9) × 0.5 / 8 和 2 × (−0.9) / 8，都是负数，也就是希望 <i>w</i>、<i>b</i> 都增大。</div></details></li>
+  <li><p>运行 <code>fit_line_by_hand.py</code>，把学习率改成 0.14 和 0.15 各跑一次，每一步都打印 <i>w</i> 和损失。两种情况下 <i>w</i> 怎样变化？只看损失，能发现 0.14 时的振荡吗？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>0.14 时 <i>w</i> 依次是 0、10.28、0.63、9.41、1.15、8.66……在最优值 3.85 两侧来回跳，振幅每步缩小约 7%；但损失在前 100 步里是单调下降的，只看损失完全发现不了振荡。0.15 时 <i>w</i> 的振幅每步放大，损失先缓慢后飞快地增长，50 步时超过 9 万，再往后溢出成 inf 或 nan。所以排查训练问题时，除了损失，也要看看参数和梯度本身。</div></details></li>
+  <li><p>把输入换成“重量减去平均重量”：<code>xs = [x - 2.1875 for x in xs]</code>，学习率仍用 0.1。现在需要多少步才能把损失降到 0.34 以下？学到的 <i>b</i> 是什么意思？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>23 步，原来需要 80 步。输入中心化后，∂L/∂b 不再和 ∂L/∂w 纠缠在一起，地形从狭长的山谷变成接近圆形的碗。学到的 <i>w</i> 不变（约 3.85），<i>b</i> 变成约 14.54：它现在表示“平均重量（2.19 kg）的包裹的运费”，而不是 0 kg 的运费。两种写法描述的是同一条直线。</div></details></li>
+  <li><p>如果把损失换成平均绝对误差 <span class="math">L = <sup>1</sup>⁄<sub>n</sub> Σ |ŷ − y|</span>，梯度公式变成什么？用梯度下降时可能出现什么问题？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>|e| 的导数是 sign(e)（正数为 1，负数为 −1），所以 ∂L/∂w = <sup>1</sup>⁄<sub>n</sub> Σ sign(ŷ − y)·x，∂L/∂b = <sup>1</sup>⁄<sub>n</sub> Σ sign(ŷ − y)。每个样本只投“方向票”，不管错了多少。问题：梯度大小不会随着接近最优点而变小，固定学习率下参数会在最优点附近来回跳，停不下来，通常需要逐渐减小学习率。好处是对离群点不敏感：一张错得离谱的收据不会主导整个梯度。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/fit_line_by_hand.py">fit_line_by_hand.py</a> <span class="muted">— 纯 Python：手推梯度公式，梯度下降拟合直线，最后用数值梯度检查公式</span></li>
+  <li><a href="代码示例/fit_line_torch.py">fit_line_torch.py</a> <span class="muted">— 同一个任务用 PyTorch 张量和 autograd 完成，输出与纯 Python 版完全一致</span></li>
+  <li><a href="../../数学知识/02-微积分/index.html">数学知识 · 微积分</a> <span class="muted">— 导数、偏导数与梯度的系统讲解</span></li>
+  <li><b>延伸</b> <span class="muted">— 3Blue1Brown《神经网络》系列第 2 集（梯度下降）；Andrew Ng《Machine Learning》课程第 1 周的线性回归部分。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script src="../assets/pt.js"></script>
+<script>
+V.ready(function () {
+  const X = [0.5, 1.0, 1.4, 2.0, 2.3, 2.9, 3.4, 4.0], Y = [8.9, 8.8, 11.8, 13.7, 15.0, 17.5, 18.7, 21.9], n = X.length;
+  const loss = (w, b) => X.reduce((s, x, i) => s + (w * x + b - Y[i]) ** 2, 0) / n;
+  const grad = (w, b) => [X.reduce((s, x, i) => s + 2 * (w * x + b - Y[i]) * x, 0) / n, X.reduce((s, x, i) => s + 2 * (w * x + b - Y[i]), 0) / n];
+  const f = PT.f;
+  const dataAxes = (g, x0, y0, w, h) => PT.axes(g, { x0, y0, w, h, xmin: 0, xmax: 4.5, ymin: 0, ymax: 26, xticks: [0, 1, 2, 3, 4], yticks: [0, 5, 10, 15, 20, 25], xlabel: "重量 x（kg）", ylabel: "运费 y（元）" });
+  const drawPts = (g, A) => X.forEach((x, i) => { const c = PT.dots(g, A, [[x, Y[i]]])[0]; V.s("title", { text: `${x} kg → ${Y[i]} 元` }, c); });
+
+  V.chapterMap("#map", { w: 860, h: 290,
+    groups: [{ x: 8, y: 10, w: 190, h: 270, label: "任务" }, { x: 210, y: 10, w: 200, h: 270, label: "两样要定义的东西" }, { x: 422, y: 10, w: 210, h: 270, label: "怎样找到参数" }, { x: 644, y: 10, w: 208, h: 270, label: "交给框架" }],
+    nodes: [
+      { s: 1, x: 103, y: 145, t: "从数据里找规律", w: 160 },
+      { s: 2, x: 310, y: 90, t: "模型 ŷ = wx + b", w: 170 },
+      { s: 3, x: 310, y: 200, t: "损失 MSE", w: 170 },
+      { s: 4, x: 527, y: 60, t: "梯度", w: 170 },
+      { s: 5, x: 527, y: 145, t: "梯度下降", w: 170, cls: "accent" },
+      { s: 6, x: 527, y: 230, t: "学习率", w: 170 },
+      { s: 7, x: 748, y: 145, t: "PyTorch 做了什么", w: 180 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4, label: "求导", lx: -6 }, { a: 4, b: 5 }, { a: 5, b: 6 }, { a: 5, b: 7 }]
+  });
+
+  /* 1.1 数据 */
+  (function () {
+    const svg = V.svg("#viz-data", 620, 330), g = V.g(svg);
+    const A = dataAxes(g, 70, 16, 520, 260);
+    drawPts(g, A);
+    V.s("line", { x1: A.fx(2.5), x2: A.fx(2.5), y1: A.fy(0), y2: A.fy(26), cls: "v-line dash thin" }, g);
+    V.text(g, A.fx(2.5), A.fy(15.6), "?", "lg b hl");
+    V.text(g, A.fx(2.5) + 8, A.fy(24.5), "2.5 kg 的新包裹", "xs mute", "start");
+  })();
+
+  /* 1.2 模型 */
+  (function () {
+    const host = V.$("#viz-model");
+    const row = V.controls(host); row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0";
+    let w = 2, b = 10;
+    V.slider(row, "斜率 w", 0, 8, w, 0.1, v => { w = v; draw(); }, v => v.toFixed(1));
+    V.slider(row, "截距 b", 0, 12, b, 0.1, v => { b = v; draw(); }, v => v.toFixed(1));
+    const svg = V.svg(host, 620, 330), out = V.stepText(host);
+    function draw() {
+      V.clear(svg); const g = V.g(svg);
+      const A = dataAxes(g, 70, 16, 520, 260);
+      PT.line(g, A, w, b);
+      drawPts(g, A);
+      const p = w * 2.5 + b;
+      if (A.inY(p)) { V.s("circle", { cx: A.fx(2.5), cy: A.fy(p), r: 6, cls: "v-node hl" }, g); V.text(g, A.fx(2.5) + 10, A.fy(p) + 12, `2.5 kg → ${p.toFixed(1)} 元`, "sm b hl", "start"); }
+      out.innerHTML = `模型：运费 = <b>${b.toFixed(1)}</b> + <b>${w.toFixed(1)}</b> × 重量。按这条直线，2.5 kg 的包裹要 <b>${p.toFixed(1)}</b> 元。`;
+    }
+    draw();
+  })();
+
+  /* 1.3 损失 */
+  (function () {
+    const host = V.$("#viz-loss");
+    const row = V.controls(host); row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0";
+    let w = 2, b = 10, best = Infinity;
+    const sw = V.slider(row, "斜率 w", 0, 8, w, 0.1, v => { w = v; draw(); }, v => v.toFixed(1));
+    const sb = V.slider(row, "截距 b", 0, 12, b, 0.1, v => { b = v; draw(); }, v => v.toFixed(1));
+    V.button(row, "显示最优解", () => { w = 3.85; b = 6.12; sw.value = w; sb.value = b; sw.dispatchEvent(new Event("input")); sb.dispatchEvent(new Event("input")); });
+    const svg = V.svg(host, 940, 330), out = V.stepText(host);
+    function draw() {
+      V.clear(svg); const g = V.g(svg);
+      const A = dataAxes(g, 70, 16, 400, 260);
+      PT.line(g, A, w, b);
+      X.forEach((x, i) => { const p = w * x + b; V.s("line", { x1: A.fx(x), x2: A.fx(x), y1: A.fy(Y[i]), y2: A.fy(Math.max(0, Math.min(26, p))), cls: "v-line", style: `stroke:var(--${p > Y[i] ? "red" : "blue"});stroke-width:2.4` }, g); });
+      drawPts(g, A);
+      const e2 = X.map((x, i) => (w * x + b - Y[i]) ** 2), L = loss(w, b);
+      best = Math.min(best, L);
+      const ymax = Math.max(4, Math.ceil(Math.max(...e2, L) / 4) * 4);
+      const B = PT.axes(g, { x0: 580, y0: 16, w: 330, h: 260, xmin: 0, xmax: n, ymin: 0, ymax, yticks: [0, ymax / 4, ymax / 2, ymax * 3 / 4, ymax], fmty: v => +v.toFixed(1), xlabel: "样本", ylabel: "误差的平方" });
+      e2.forEach((v, i) => {
+        const p = w * X[i] + b;
+        V.s("rect", { x: B.fx(i) + 6, y: B.fy(v), width: 330 / n - 12, height: Math.max(1, B.fy(0) - B.fy(v)), rx: 3, style: `fill:var(--${p > Y[i] ? "red" : "blue"});opacity:.75` }, g);
+        V.text(g, B.fx(i + 0.5), B.fy(0) + 13, i + 1, "xs mute mono");
+      });
+      V.s("line", { x1: B.fx(0), x2: B.fx(n), y1: B.fy(L), y2: B.fy(L), cls: "v-line dash", style: "stroke:var(--text);stroke-width:1.6" }, g);
+      V.text(g, B.fx(n) - 4, B.fy(L) - 9, `平均 = 损失 ${L.toFixed(2)}`, "sm b", "end");
+      out.innerHTML = `损失 L = <b>${L.toFixed(3)}</b>　你到过的最低：<b>${best.toFixed(3)}</b>　最低可能值：0.331（w = 3.85，b = 6.12）` + (L < 0.5 ? `　<b class="ok">已经很接近了！</b>` : "");
+    }
+    draw();
+  })();
+
+  /* 1.4 梯度 */
+  (function () {
+    const host = V.$("#viz-grad");
+    const row = V.controls(host); row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0";
+    let w = 1.5, b = 6;
+    V.slider(row, "w", 0, 8, w, 0.05, v => { w = v; draw(); }, v => v.toFixed(2));
+    V.slider(row, "b（固定）", 0, 12, b, 0.1, v => { b = v; draw(); }, v => v.toFixed(1));
+    const svg = V.svg(host, 700, 320), out = V.stepText(host);
+    function draw() {
+      V.clear(svg); const g = V.g(svg);
+      const A = PT.axes(g, { x0: 70, y0: 14, w: 600, h: 256, xmin: 0, xmax: 8, ymin: 0, ymax: 120, xticks: [0, 1, 2, 3, 4, 5, 6, 7, 8], yticks: [0, 30, 60, 90, 120], xlabel: "参数 w", ylabel: "损失 L" });
+      const pts = V.range(161).map(k => [k / 20, loss(k / 20, b)]).filter(p => p[1] <= 125);
+      V.s("path", { d: pts.map((p, k) => (k ? "L" : "M") + A.fx(p[0]).toFixed(1) + "," + A.fy(Math.min(120, p[1])).toFixed(1)).join(" "), cls: "v-line v-stroke-1", "stroke-width": 2.4, fill: "none" }, g);
+      const L = loss(w, b), [gw, gb] = grad(w, b);
+      // 切线
+      const d = 0.9;
+      const xa = w - d, xb = w + d;
+      if (L <= 120) {
+        V.s("line", { x1: A.fx(xa), y1: A.fy(Math.max(0, Math.min(120, L - gw * d))), x2: A.fx(xb), y2: A.fy(Math.max(0, Math.min(120, L + gw * d))), cls: "v-line hl", "stroke-width": 2.4 }, g);
+        V.s("circle", { cx: A.fx(w), cy: A.fy(L), r: 6, cls: "v-node hl" }, g);
+        const dir = -Math.sign(gw);
+        if (Math.abs(gw) > 0.5) V.arrow(g, A.fx(w), A.fy(L) + 22, A.fx(w) + dir * 46, A.fy(L) + 22, { cls: "ok" });
+      }
+      // 最低点
+      const wb = X.reduce((s, x, i) => s + (Y[i] - b) * x, 0) / X.reduce((s, x) => s + x * x, 0);
+      const lb = loss(wb, b);
+      if (lb <= 110) { V.s("circle", { cx: A.fx(wb), cy: A.fy(lb), r: 4, cls: "v-fill-1" }, g); V.text(g, A.fx(wb), A.fy(lb) - 14, `这条曲线的最低点 w ≈ ${wb.toFixed(2)}`, "xs mute"); }
+      out.innerHTML = `当前 w = ${w.toFixed(2)}，损失 ${L.toFixed(2)}。切线斜率 ∂L/∂w = <b>${gw.toFixed(2)}</b>：` +
+        (Math.abs(gw) < 0.3 ? "几乎为 0，已经在这条曲线的最低点附近。" : gw < 0 ? "为负，<b>增大</b> w 损失会下降（绿色箭头）。" : "为正，<b>减小</b> w 损失会下降（绿色箭头）。") +
+        ` 与此同时 ∂L/∂b = ${gb.toFixed(2)}。`;
+    }
+    draw();
+  })();
+
+  /* 1.5 梯度下降 */
+  const WMIN = 0, WMAX = 8, BMIN = 0, BMAX = 12;
+  (function () {
+    const host = V.$("#viz-gd");
+    const row = V.controls(host); row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0";
+    let lr = 0.1, path = [[0, 0]], timer = null;
+    V.seg(row, [[0.01, "η = 0.01"], [0.05, "0.05"], [0.1, "0.1"], [0.15, "0.15"]], lr, v => { lr = v; reset(); });
+    const row2 = V.controls(host);
+    V.button(row2, "⟲ 重来", () => reset());
+    V.button(row2, "走一步", () => { stop(); stepN(1); }, "primary");
+    V.button(row2, "走 10 步", () => { stop(); stepN(10); });
+    const bRun = V.button(row2, "▶ 连续走", () => (timer ? stop() : run()));
+    const svg = V.svg(host, 960, 330);
+    const out = V.stepText(host);
+    // 预先算好热力图
+    const NW = 64, NB = 48, heat = [];
+    let lmin = Infinity, lmax = 0;
+    for (let i = 0; i < NB; i++) for (let j = 0; j < NW; j++) { const L = Math.log10(loss(WMIN + (j + 0.5) * (WMAX - WMIN) / NW, BMIN + (i + 0.5) * (BMAX - BMIN) / NB)); heat.push(L); lmin = Math.min(lmin, L); lmax = Math.max(lmax, L); }
+    function reset() { stop(); path = [[0, 0]]; draw(); }
+    function stepN(k) { for (let t = 0; t < k; t++) { const [w, b] = path[path.length - 1]; if (!isFinite(w) || Math.abs(w) > 1e6) break; const [gw, gb] = grad(w, b); path.push([w - lr * gw, b - lr * gb]); } draw(); }
+    function run() { bRun.textContent = "❚❚ 暂停"; timer = setInterval(() => { if (path.length > 300) return stop(); stepN(1); }, 120); }
+    function stop() { clearInterval(timer); timer = null; bRun.textContent = "▶ 连续走"; }
+    function draw() {
+      V.clear(svg); const g = V.g(svg);
+      const x0 = 60, y0 = 14, W = 420, H = 270;
+      const cw = W / NW, ch = H / NB;
+      for (let i = 0; i < NB; i++) for (let j = 0; j < NW; j++) PT.heatCell(g, x0 + j * cw, y0 + H - (i + 1) * ch, cw + 0.3, ch + 0.3, (heat[i * NW + j] - lmin) / (lmax - lmin));
+      const A = PT.axes(g, { x0, y0, w: W, h: H, xmin: WMIN, xmax: WMAX, ymin: BMIN, ymax: BMAX, xticks: [0, 2, 4, 6, 8], yticks: [0, 3, 6, 9, 12], xlabel: "w", ylabel: "b" });
+      V.text(g, A.fx(3.85), A.fy(6.12), "★", "lg b", "middle");
+      const vis = path.filter(([w, b]) => w >= WMIN - 0.5 && w <= WMAX + 0.5 && b >= BMIN - 0.5 && b <= BMAX + 0.5);
+      if (path.length > 1) V.s("path", { d: path.slice(0, vis.length === path.length ? path.length : path.findIndex(([w, b]) => !(w >= WMIN - 0.5 && w <= WMAX + 0.5 && b >= BMIN - 0.5 && b <= BMAX + 0.5)) + 1).map((p, k) => (k ? "L" : "M") + A.fx(Math.max(-1, Math.min(9, p[0]))).toFixed(1) + "," + A.fy(Math.max(-1, Math.min(13, p[1]))).toFixed(1)).join(" "), cls: "v-line hl", "stroke-width": 2, fill: "none" }, g);
+      vis.slice(-40).forEach(([w, b]) => V.s("circle", { cx: A.fx(w), cy: A.fy(b), r: 2.6, cls: "v-fill-2" }, g));
+      const [w, b] = path[path.length - 1];
+      const inside = w >= WMIN && w <= WMAX && b >= BMIN && b <= BMAX;
+      if (inside) V.s("circle", { cx: A.fx(w), cy: A.fy(b), r: 6, cls: "v-node hl" }, g);
+      // 右：数据与直线
+      const D = dataAxes(g, 580, 14, 350, 270);
+      if (isFinite(w) && Math.abs(w) < 1e6) PT.line(g, D, w, b);
+      drawPts(g, D);
+      const L = loss(w, b), [gw, gb] = isFinite(w) ? grad(w, b) : [NaN, NaN];
+      out.innerHTML = `第 <b>${path.length - 1}</b> 步：w = ${f(w, 3)}，b = ${f(b, 3)}，损失 = <b>${f(L, 3)}</b>，梯度 = (${f(gw)}, ${f(gb)})。` +
+        (path.length === 1 ? " 从 w = 0、b = 0 出发。" : !inside ? ` <b class="bad">参数已经跑出地图：学习率太大，发散了。</b>` : L < 0.335 ? ` <b class="ok">已到达谷底附近。</b>` : "");
+    }
+    draw();
+  })();
+
+  /* 1.6 学习率对比 */
+  (function () {
+    const lrs = [0.01, 0.05, 0.1, 0.14, 0.15];
+    const series = lrs.map((lr, k) => {
+      let w = 0, b = 0; const pts = [];
+      for (let t = 0; t <= 100; t++) { const L = loss(w, b); pts.push([t, L]); if (L > 1e4) break; const [gw, gb] = grad(w, b); w -= lr * gw; b -= lr * gb; }
+      return { name: "η = " + lr, slot: [3, 1, 6, 4, 8][k], pts };
+    });
+    V.chart("#viz-lr", { w: 760, h: 300, x: { min: 0, max: 100, label: "步数", name: "步数", ticks: [0, 20, 40, 60, 80, 100] }, y: { min: 0.1, max: 10000, log: true, label: "损失（对数刻度）", fmt: v => v >= 1 ? String(Math.round(v)) : String(v), tipFmt: v => (+v.toPrecision(3)).toString() }, series });
+  })();
+});
+</script>
+</body>
+</html>

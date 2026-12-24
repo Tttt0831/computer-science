@@ -1,0 +1,9 @@
+{
+  "data": "data.json",
+  "seed": 0,
+  "split": "chapter",
+  "test_ratio": 0.2,
+  "cv_folds": 2,
+  "ngram": [1, 2],
+  "alpha": 0.1
+}

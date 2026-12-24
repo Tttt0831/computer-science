@@ -1,0 +1,914 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 章 打包与环境 · 部署与运维 · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="06" data-chapter="1">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">部署与运维 · 第 1 章</p>
+  <h1>打包与环境</h1>
+  <p class="lead">训练脚本在自己电脑上跑得好好的，拷到服务器上却报错：少一个包，版本不对，CUDA 对不上，配置文件的路径写死了。这一章先量一量“我们的代码到底依赖了什么”：本机这个 PyTorch 环境里，本站写的代码不到 1 MB，依赖却有 5.57 GB。然后从零写一个依赖解析器，看版本冲突怎样产生、锁文件为什么能让安装可重复；再从零写一个迷你的镜像构建器，弄清容器镜像的分层、构建缓存，以及“删了文件镜像却没变小”是怎么回事。最后处理配置和密钥，把模型打包成一份可以校验、可以复现的制品。</p>
+  <p class="question"><b>核心问题</b>在我的机器上能跑，为什么换一台机器就不行？</p>
+  <div class="chips"><span class="chip">约 80 分钟</span><span class="chip">6 节</span><span class="chip">交互：依赖有多重 · 解析器 · 镜像的层 · 构建缓存 · 配置从哪来 · 像不像密钥</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>依赖：你的代码不只是你的代码</h2>
+<div class="key">一个程序能不能跑，取决于<b>它自己的代码、它依赖的包、这些包又依赖的包、解释器的版本、操作系统和驱动</b>。代码里写的那几行 import 只是露出水面的部分。换一台机器跑不起来，几乎都是水面下的某一样不同。</div>
+<p>先看看水面下有多少东西。每个装好的 Python 包都带着一份元数据，写着它的版本和它依赖谁（<code>importlib.metadata</code> 能读到）。deps_demo.py 从 torchvision 出发，顺着依赖关系一层层往下找：</p>
+<pre data-lang="py" data-title="deps_demo.py：找出所有传递依赖">def parse(req):
+    """'pillow (!=8.3.*,&gt;=5.3.0) ; extra == "x"'
+    → ('pillow', '!=8.3.*,&gt;=5.3.0', 'extra == "x"')"""
+    req, _, marker = req.partition(";")
+    m = re.match(r"\s*([A-Za-z0-9._-]+)\s*(?:\[[^\]]*\])?\s*\(?([^)]*)\)?", req)
+    return norm(m.group(1)), m.group(2).strip(), marker.strip()
+
+def walk(root, dists):
+    """从 root 出发找出所有传递依赖。带 extra 的是可选功能，不跟；
+    其余没装上的，是只在别的平台或 Python 版本才需要的。返回 (边, 没装的)。"""
+    edges, missing, seen, todo = [], [], {root}, [root]
+    while todo:
+        name = todo.pop()
+        for r in dists[name].requires or []:
+            dep, spec, marker = parse(r)
+            if "extra" in marker:
+                continue
+            if dep not in dists:
+                missing.append((name, dep, marker))
+                continue
+            edges.append((name, dep, spec))
+            if dep not in seen:
+                seen.add(dep)
+                todo.append(dep)
+    return edges, missing, seen</pre>
+<pre data-lang="out" data-title="deps_demo.py 的输出（第 1、2 部分）">1) 这个环境里装了 14 个包。从 torchvision 出发：
+   jinja2       → markupsafe         &gt;=2.0
+   sympy        → mpmath             &lt;1.4,&gt;=1.1.0
+   torch        → filelock           （任何版本）
+   torch        → fsspec             （任何版本）
+   torch        → jinja2             （任何版本）
+   torch        → networkx           （任何版本）
+   torch        → setuptools         （任何版本）
+   torch        → sympy              &gt;=1.13.3
+   torch        → typing-extensions  &gt;=4.10.0
+   torchvision  → numpy              （任何版本）
+   torchvision  → pillow             !=8.3.*,&gt;=5.3.0
+   torchvision  → torch              ==2.7.1+cu118
+   torchvision 一个包，实际带进来 13 个（含它自己），12 条依赖关系
+
+2) 有条件的依赖：装不装，要看环境和要不要可选功能
+   torch → setuptools：条件是 python_version &gt;= "3.12"，这里装了
+   另有 230 条依赖属于可选功能（extra），涉及 135 个包，都没装</pre>
+<p>代码里只写了 <code>import torchvision</code>，装上的却是 13 个包。依赖的写法各不相同：<code>numpy</code> 后面什么都没写，任何版本都行；<code>sympy&gt;=1.13.3</code> 给了下限；<code>mpmath&lt;1.4,&gt;=1.1.0</code> 给了一个区间；而 torchvision 对 torch 的要求是 <code>==2.7.1+cu118</code>，一个版本都不能差，因为 torchvision 里编译好的 C++ 扩展是对着那一个版本的 torch 构建的。</p>
+<p>还有一些依赖带着条件。torch 只在 <code>python_version &gt;= "3.12"</code> 时才要 setuptools（Python 3.12 把它从标准环境里拿掉了），所以同一个 torch，装在 3.11 和 3.12 上，带进来的包就不一样。另有 230 条依赖属于“可选功能”（extra），比如 <code>pip install torch[opt-einsum]</code> 才会装；这里一条都没装。</p>
+<pre data-lang="out" data-title="deps_demo.py 的输出（第 3、4 部分）">3) 每个包在磁盘上占多大
+   torch             2.7.1+cu118        5451.7 MB  13,093 个文件
+   numpy             2.2.6                42.6 MB   1,311 个文件
+   sympy             1.14.0               26.8 MB   3,105 个文件
+   torchvision       0.22.1+cu118         15.0 MB     768 个文件
+   pillow            12.3.0               14.8 MB     219 个文件
+   networkx          3.6.1                 7.0 MB   1,182 个文件
+   setuptools        78.1.0                4.3 MB     872 个文件
+   mpmath            1.3.0                 1.9 MB     180 个文件
+   fsspec            2026.7.0              0.7 MB     119 个文件
+   jinja2            3.1.6                 0.5 MB      57 个文件
+   filelock          3.32.3                0.3 MB      48 个文件
+   typing-extensions 4.16.0                0.2 MB       7 个文件
+   markupsafe        3.0.3                 0.0 MB      14 个文件
+   torch 里的动态库（torch/lib/*.dll，CUDA 等）占 4.50 GB
+   合计 5.57 GB。本站三个系列的 293 个 .py 文件一共 0.77 MB，约是依赖的 1/7,240
+
+4) 精确到一个版本的约束（==）：
+   torchvision 0.22.1+cu118 要求 torch==2.7.1+cu118：换任何别的版本都不行
+   Python 本身：3.12.10
+   torch 的版本号 2.7.1+cu118 末尾的 +cu118 是本地版本标签，
+   表示这是对着 CUDA 11.8 构建的那一份</pre>
+<div class="viz" id="viz-deps">
+  <p class="viz-title">依赖有多重</p>
+  <p class="viz-hint">上图是这 13 个包的依赖关系，方框的颜色越深，包越大。把鼠标移到一个包上，看装它要连带装上哪些包、一共多大。下图每个方块的面积正比于磁盘占用：右下角箭头指着的那个小方块，是本站全部的 Python 代码。</p>
+</div>
+<p>5.57 GB 里，torch 一个包就占了 5.45 GB，其中 4.50 GB 是 <code>torch/lib</code> 下的动态库：CUDA、cuDNN、cuBLAS 这些 GPU 计算库都随 torch 一起打包了。版本号 <code>2.7.1+cu118</code> 末尾的 <code>+cu118</code> 就是在说“这是对着 CUDA 11.8 构建的那一份”。同一个 torch 2.7.1，还有 CPU 版、CUDA 12.6 版、CUDA 12.8 版，彼此不能混用。</p>
+<div class="note" data-label="看不见的依赖">元数据里写着的只是 Python 包。还有一些依赖哪里都没写：<b>GPU 驱动</b>（CUDA 11.8 的库要求驱动版本不低于某个值，驱动装在机器上，不在任何包里）；<b>系统库</b>（有的包要 glibc 的某个版本、要系统里有 libgomp）；<b>环境变量和文件路径</b>；甚至<b>系统的默认编码</b>。本课程的每个脚本写文件时都显式写了 <code>encoding="utf-8"</code>，原因就在这里：在中文 Windows 上，Python 默认按 GBK 写文件，同一段代码在 Linux 上写出的是 UTF-8，两边的文件拿到对方机器上就读不出来。我们第一次跑这些脚本时，真的碰上了这个问题。</div>
+</section>
+
+<section class="sec">
+<h2>虚拟环境与锁定版本</h2>
+<div class="key">虚拟环境把一个项目的包和别的项目隔开。<b>需求文件</b>写“能接受哪些版本”，比如 <code>numlib&gt;=1.4</code>；<b>锁文件</b>写“确切装了哪个版本，包文件的哈希是多少”。需求文件今天装和半年后装，结果可能不同；锁文件不会。</div>
+<p>虚拟环境本身很简单：一个目录，里面有一个指向某个 Python 解释器的启动程序和一个空的 site-packages。用它启动的 Python 只在这个 site-packages 里找第三方包，于是项目 A 装 numpy 1.26、项目 B 装 numpy 2.2，互不干扰。<code>python -m venv .venv</code> 就能建一个，本站的 PyTorch 环境就是这样一个目录。</p>
+<p>难的是决定装哪些版本。每个包有很多版本，每个版本的依赖又各不相同，安装工具要从中找出一组互相满足的版本，这叫<b>依赖解析</b>。为了看清楚它，我们虚构一个小小的包仓库：五个包，每个包两到四个版本，每个版本有发布日期和依赖。项目的需求文件是 <code>trainer&gt;=1.2</code>、<code>plots&gt;=3.0</code>、<code>datakit&gt;=0.9</code>。</p>
+<table>
+<thead><tr><th>包</th><th>版本（发布日期）和它的依赖</th></tr></thead>
+<tbody>
+<tr><td>numlib</td><td>1.4（2025-11）、1.5（2026-02）、2.0（2026-06）、2.1（2026-09），都没有依赖</td></tr>
+<tr><td>trainer</td><td>1.2（2025-12）要 numlib&gt;=1.4；1.3（2026-07）要 numlib&gt;=2.0</td></tr>
+<tr><td>plots</td><td>3.0（2026-03）要 numlib&gt;=1.5；3.1（2026-05）要 numlib&gt;=1.5,&lt;2.0 和 fonts&gt;=1.1</td></tr>
+<tr><td>fonts</td><td>1.0（2025-10）、1.1（2026-04），没有依赖</td></tr>
+<tr><td>datakit</td><td>0.9（2026-01）要 numlib&gt;=1.4；1.0（2026-08）要 numlib&gt;=2.0 和 trainer&lt;1.3</td></tr>
+</tbody>
+</table>
+<p>2020 年以前的 pip 用的是最省事的办法：每个包按第一次遇到的约束选最新版，之后再遇到别的约束，只检查、不回头。现在的 pip（20.3 起）、uv、Poetry 都做回溯搜索：选了一个版本走不通，就退回来换一个。</p>
+<pre data-lang="py" data-title="resolver.py：两种解析办法">def naive(index, reqs, date=None):
+    """旧版 pip（2020 年以前）的做法：每个包按第一次遇到的约束选最新版，
+    之后遇到的约束只检查、不回头。返回 (选择, 被忽略的冲突)。"""
+    chosen, conflicts, todo = {}, [], [("项目", n, s) for n, s in reqs.items()]
+    while todo:
+        who, name, spec = todo.pop(0)
+        if name in chosen:
+            if not ok(chosen[name], spec):
+                conflicts.append((who, name, spec, chosen[name]))
+            continue
+        v = next(v for v in candidates(index, name, date) if ok(v, spec))
+        chosen[name] = v
+        todo += [(f"{name} {v}", n, s) for n, s in index[name][v][0].items()]
+    return chosen, conflicts
+
+def resolve(index, reqs, date=None, trace=None):
+    """回溯搜索（深度优先）：依次处理待满足的约束；遇到还没选的包，从新到旧
+    试每个满足所有已知约束的版本，先处理它自己的依赖，走不通就换下一个。
+    返回选择（字典），无解时返回 None。trace 是列表时记下每一步。"""
+    steps = [0]
+
+    def go(chosen, cons, todo):
+        if not todo:
+            return chosen
+        who, name, spec = todo[0]
+        cons = {**cons, name: cons.get(name, []) + [(who, spec)]}
+        if name in chosen:                       # 已经选了：只检查
+            if ok(chosen[name], spec):
+                return go(chosen, cons, todo[1:])
+            if trace is not None:
+                trace.append(("冲突", name, chosen[name], who, spec))
+            return None
+        for v in candidates(index, name, date):
+            if not all(ok(v, s) for _, s in cons[name]):
+                continue
+            steps[0] += 1
+            if trace is not None:
+                trace.append(("试", name, v, who, spec))
+            deps = [(f"{name} {v}", n, s) for n, s in index[name][v][0].items()]
+            r = go({**chosen, name: v}, cons, deps + todo[1:])
+            if r is not None:
+                return r
+            if trace is not None:
+                trace.append(("退回", name, v, who, spec))
+        return None
+
+    res = go({}, {}, [("项目", n, s) for n, s in reqs.items()])
+    return res, steps[0]</pre>
+<pre data-lang="out" data-title="resolve_demo.py 的输出（第 1、2 部分）">1) 每个包按第一次遇到的约束选最新版，之后不回头
+   装上：datakit 1.0  fonts 1.1  numlib 2.1  plots 3.1  trainer 1.3
+   冲突：plots 3.1 要求 numlib&gt;=1.5,&lt;2.0，装的却是 numlib 2.1
+   冲突：datakit 1.0 要求 trainer&lt;1.3，装的却是 trainer 1.3
+
+2) 回溯搜索
+   试 trainer 1.3（项目 要求 trainer&gt;=1.2）
+   试 numlib 2.1（trainer 1.3 要求 numlib&gt;=2.0）
+   试 plots 3.1（项目 要求 plots&gt;=3.0）
+   冲突：已选 numlib 2.1，可 plots 3.1 要求 numlib&gt;=1.5,&lt;2.0
+   退回 plots 3.1（项目 要求 plots&gt;=3.0）
+   试 plots 3.0（项目 要求 plots&gt;=3.0）
+   试 datakit 1.0（项目 要求 datakit&gt;=0.9）
+   冲突：已选 trainer 1.3，可 datakit 1.0 要求 trainer&lt;1.3
+   退回 datakit 1.0（项目 要求 datakit&gt;=0.9）
+   试 datakit 0.9（项目 要求 datakit&gt;=0.9）
+   结果：datakit 0.9  numlib 2.1  plots 3.0  trainer 1.3（试了 6 个版本）</pre>
+<p>旧办法装出来的环境是坏的：plots 3.1 要 numlib&lt;2.0，装的却是 2.1，运行到用 numlib 的地方才会出错，而且错误信息看起来和版本毫无关系。回溯搜索试了 6 个版本，找到一组都满足的：plots 退回 3.0，datakit 退回 0.9。</p>
+<div class="viz" id="viz-resolve">
+  <p class="viz-title">解析器</p>
+  <p class="viz-hint">每一行是一个包，每一格是一个版本，格子里是发布日期；安装日期之后才发布的版本是灰的。绿色是选中的版本，红色是冲突。选择安装日期、解析办法，或者给需求文件多加一条约束，看结果怎样变。下面列出解析器的每一步。</p>
+</div>
+<p>同一份需求文件，换个日子安装，结果就不一样：</p>
+<pre data-lang="out" data-title="resolve_demo.py 的输出（第 3、4 部分）">3) 同一份需求文件，不同的日子安装
+   2026-04-01：datakit 0.9  numlib 1.5  plots 3.0  trainer 1.2
+   2026-06-01：datakit 0.9  fonts 1.1  numlib 1.5  plots 3.1  trainer 1.2
+   2026-08-01：datakit 0.9  numlib 2.0  plots 3.0  trainer 1.3
+   2026-10-01：datakit 0.9  numlib 2.1  plots 3.0  trainer 1.3
+
+4) 4 月 1 日生成锁文件，10 月 1 日照着锁文件安装
+   datakit==0.9 --hash=sha256:039eb5915ca626bd…
+   numlib==1.5 --hash=sha256:452ff828ee1394c1…
+   plots==3.0 --hash=sha256:4ada36995f29946c…
+   trainer==1.2 --hash=sha256:f931671ede540883…
+   10 月 1 日装出来：datakit 0.9  numlib 1.5  plots 3.0  trainer 1.2
+   和 4 月 1 日完全相同</pre>
+<p>需求文件一个字没改，4 月装出 numlib 1.5，10 月装出 numlib 2.1。如果 numlib 2.0 改了某个函数的行为，4 月训练的模型 10 月在新装的环境里就可能给出不同的结果，而谁也没动过代码。锁文件把解析的结果记下来：每个包的确切版本，加上包文件的哈希。照着锁文件安装不需要再解析，10 月装出来的和 4 月一模一样；哈希还保证下载到的文件就是当初那一个，没有被替换。</p>
+<pre data-lang="out" data-title="resolve_demo.py 的输出（第 5 部分）">5) 无解：再加一条 trainer&gt;=1.3 和 plots&gt;=3.1
+   试了 5 个版本，没有解
+   各个包的各个版本对 numlib 的约束：
+     trainer 1.3  要求 numlib&gt;=2.0
+     trainer 1.2  要求 numlib&gt;=1.4
+     plots 3.1    要求 numlib&gt;=1.5,&lt;2.0
+     plots 3.0    要求 numlib&gt;=1.5
+     datakit 1.0  要求 numlib&gt;=2.0
+     datakit 0.9  要求 numlib&gt;=1.4
+   trainer&gt;=1.3 只能选 1.3，它要 numlib&gt;=2.0；plots&gt;=3.1 只能选 3.1，
+   它要 numlib&lt;2.0：两条约束不可能同时满足</pre>
+<p>无解时，好的解析器要说清楚为什么无解。这里的原因藏在两层之外：项目从没直接提到 numlib，是 trainer 1.3 和 plots 3.1 对它的要求互相矛盾。真实的解析器（pip、uv）遇到无解时也会这样，列出冲突的那条依赖链。</p>
+<div class="warn">锁文件和平台有关。torch 在 Windows、Linux、macOS 上是不同的包文件，哈希不同；CUDA 版和 CPU 版也不同。在笔记本上生成的锁文件，拿到 Linux 服务器上可能装不了。新一些的工具（uv 的 uv.lock，2025 年通过的 PEP 751 定义的 pylock.toml）会在一份锁文件里记下多个平台的包文件。</div>
+</section>
+
+<section class="sec">
+<h2>容器：把整个环境打包</h2>
+<div class="key">虚拟环境只隔离 Python 包，解释器、系统库、操作系统还是机器上的。<b>容器镜像</b>把除内核以外的整个文件系统打包：操作系统的文件、解释器、所有的包、代码。运行时，内核的命名空间让容器里的进程只看到镜像里的文件、自己的网络和进程号，cgroup 限制它能用的 CPU 和内存。</div>
+<p>镜像不是一个大压缩包，而是<b>一叠层</b>。构建文件（Dockerfile）里每条改文件的指令产生一层，每层只记录相对于下面各层新增、修改、删除了哪些文件；删除记成一个特殊的“白化”（whiteout）条目。运行时把各层从下往上叠起来，上面的层盖住下面的同名文件，白化条目把下面的文件藏起来。层按内容的 sha256 命名，内容相同的层只存一份。</p>
+<p>mini_image.py 从零实现了这套机制，两百多行。它和真正的容器有一个重要的差别：不做进程隔离（那要 Linux 内核的命名空间），解释器也借用本机的，镜像里只放 Python 包和应用代码。但层、白化、内容寻址、构建缓存，都和 Docker 用的 OCI 镜像格式是同一个思路。</p>
+<pre data-lang="py" data-title="mini_image.py：比较前后两个快照，打出一层；把一层叠上去">def make_layer(root, before, after):
+    """比较前后两个快照，把变化打成 tar：时间、属主都固定，条目按路径排序，
+    所以同样的变化总是得到同样的字节、同样的哈希。"""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        names = sorted(set(before) | set(after))
+        for name in names:
+            if name in after and before.get(name) != after[name]:
+                data = (Path(root) / name).read_bytes()
+                info = tarfile.TarInfo(name)
+                info.size, info.mtime, info.mode = len(data), 0, 0o644
+                tar.addfile(info, io.BytesIO(data))
+            elif name not in after:                       # 删掉了：白化条目
+                d, _, base = name.rpartition("/")
+                info = tarfile.TarInfo((d + "/" if d else "") + ".wh." + base)
+                info.mtime = 0
+                tar.addfile(info, io.BytesIO(b""))
+    data = buf.getvalue()
+    return hashlib.sha256(data).hexdigest(), data
+
+def apply_layer(root, data):
+    """把一层叠到根目录上：普通条目写文件，白化条目删文件。"""
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        for m in tar.getmembers():
+            d, _, base = m.name.rpartition("/")
+            if base.startswith(".wh."):
+                (Path(root) / d / base[4:]).unlink(missing_ok=True)
+            else:
+                p = Path(root) / m.name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(tar.extractfile(m).read())</pre>
+<p>注意 make_layer 里把每个文件的修改时间都设成 0、属主设成默认值、条目按路径排序。tar 包里本来会记下这些东西，如果不固定，同样的文件今天打和明天打，字节不同、哈希不同，就成了“不同的层”。第一次构建和运行：</p>
+<pre data-lang="out" data-title="image_demo.py 的输出（第 1、2 部分）">1) 第一次构建（先复制依赖清单、装依赖，再复制代码）
+   COPY requirements.txt /app/   执行   0.01 秒     0.01 MB  34f4afc4dece
+   RUN pip_install               执行   3.29 秒    43.19 MB  2caded125db0
+   COPY main.py /app/            执行   0.01 秒     0.01 MB  f6996cb6c9a5
+   ENV APP_MODE=prod             （只改元数据）
+   CMD main.py                   （只改元数据）
+   镜像 505409050d08：3 层，共 43.21 MB
+
+2) 运行这个镜像
+   应用第 1 版，numpy 2.2.6 来自 /site/numpy/__init__.py
+   APP_MODE = prod
+   import torch 失败：镜像里没有它</pre>
+<div class="viz" id="viz-layers">
+  <p class="viz-title">镜像的层</p>
+  <p class="viz-hint">左边是一个四层的镜像（第 4 节的例子：下载原始数据、算出索引、删掉原始数据）。点击一层可以把它暂时拿掉，右边是从上往下看到的文件系统，以及每一层实际存了多少字节。</p>
+</div>
+<p>镜像里的程序只能用到镜像里的东西：它找到的 numpy 来自镜像里的 <code>/site</code>，而本机明明装着 torch，镜像里没装，<code>import torch</code> 就失败。这正是我们想要的：镜像能跑，就说明它不依赖构建它的那台机器上的任何东西，搬到哪台机器上都一样。</p>
+<div class="note" data-label="容器不是虚拟机">容器里的进程直接跑在宿主机的内核上，只是被内核“蒙上了眼睛”，所以启动只要几十毫秒，也几乎没有性能损失。代价是隔离没有虚拟机彻底，而且内核是共享的。对 GPU 来说，这意味着<b>驱动在宿主机上，CUDA 库在镜像里</b>：镜像里的 CUDA 版本不能高于宿主机驱动支持的版本。NVIDIA Container Toolkit 负责把宿主机的 GPU 设备和驱动接进容器。</div>
+</section>
+
+<section class="sec">
+<h2>镜像分层与构建缓存</h2>
+<div class="key">每条指令有一个缓存键：<b>上一条指令的键 + 这条指令的文本 + 它复制的文件的内容</b>。键和上次一样，就直接用上次的层。某一条的键变了，它后面每一条的键都跟着变，全部重新执行。所以构建文件要把<b>很少变的放前面</b>（依赖），<b>经常变的放后面</b>（代码）。</div>
+<pre data-lang="py" data-title="mini_image.py：构建，带缓存">def build(buildfile, ctx, store):
+    """按构建文件逐条执行。返回 (镜像, 每条指令的记录)。
+    命中缓存的层先不解开；只有要执行 RUN 时，才把还没解开的层叠到根目录上。"""
+    root = Path(tempfile.mkdtemp())
+    key, layers, pending, env, cmd, log = "", [], [], {}, None, []
+    try:
+        for line in buildfile.strip().splitlines():
+            op, _, arg = line.strip().partition(" ")
+            if op in ("ENV", "CMD"):
+                if op == "ENV":
+                    k, _, v = arg.partition("=")
+                    env[k] = v
+                else:
+                    cmd = arg
+                log.append({"line": line, "kind": "元数据"})
+                continue
+            extra = input_hash(ctx, arg.split()[0]) if op == "COPY" else ""
+            key = hashlib.sha256((key + line + extra).encode()).hexdigest()
+            t0 = time.perf_counter()
+            if key in store.cache:                           # 命中缓存
+                digest, kind = store.cache[key], "缓存"
+                pending.append(digest)
+            elif op == "COPY":
+                digest, data = copy_layer(ctx, *arg.split())
+                store.put(digest, data)
+                kind = "执行"
+                pending.append(digest)
+            else:                                            # RUN
+                for d in pending:                            # 先把下面的层解开
+                    apply_layer(root, store.get(d))
+                pending = []
+                before = snapshot(root)
+                STEPS[arg](root)
+                digest, data = make_layer(root, before, snapshot(root))
+                store.put(digest, data)
+                kind = "执行"
+            store.cache[key] = digest
+            layers.append(digest)
+            log.append({"line": line, "kind": kind, "digest": digest,
+                        "size": len(store.get(digest)),
+                        "secs": time.perf_counter() - t0})
+        store.save()
+    finally:
+        shutil.rmtree(root)
+    manifest = {"layers": layers, "env": env, "cmd": cmd}
+    image_id = hashlib.sha256(json.dumps(manifest, sort_keys=True)
+                              .encode()).hexdigest()
+    return {"id": image_id, **manifest}, log</pre>
+<p>image_demo.py 用两种指令顺序构建同一个应用。好的顺序先只复制依赖清单 requirements.txt、装依赖，再复制代码；坏的顺序一上来就 <code>COPY . /app</code> 把整个目录复制进去再装依赖。然后改一行代码，再构建：</p>
+<pre data-lang="out" data-title="image_demo.py 的输出（第 3 部分）">3) 改一行代码再构建，两种指令顺序各做一次
+   好的顺序，改代码后      0.03 秒  重新执行：COPY main.py
+   坏的顺序，第一次构建    3.62 秒  重新执行：COPY .、RUN pip_install
+   坏的顺序，改代码后      4.09 秒  重新执行：COPY .、RUN pip_install
+   好的顺序，再改一次      0.03 秒  重新执行：COPY main.py
+   坏的顺序先 COPY . 再装依赖：代码一变，COPY 的缓存键就变，
+   后面每一条的键都跟着变，依赖要重新装一遍</pre>
+<div class="viz" id="viz-cache">
+  <p class="viz-title">构建缓存</p>
+  <p class="viz-hint">左右是两种顺序的构建文件。点“改代码”或“改依赖清单”，看每条指令是命中缓存（绿）还是要重新执行（橙），以及这次构建大约要多久（用上面实测的耗时）。</p>
+</div>
+<p>真实项目里装依赖要几分钟甚至几十分钟（torch 的 GPU 版安装包就有好几 GB），而改代码一天要几十次。顺序对了，改代码后的构建是几秒钟；顺序错了，每次都要重装全部依赖。</p>
+<p>分层还有一个反直觉的后果：<b>在后面的层里删掉文件，镜像不会变小</b>。</p>
+<pre data-lang="out" data-title="image_demo.py 的输出（第 4、5 部分）">4) 下载 30 MB 的原始数据、算出索引、再删掉原始数据
+   分三条 RUN：各层 0.01 + 30.00 + 0.01 + 0.01 MB，镜像共 30.03 MB
+   合成一条 RUN：各层 0.01 + 0.01 MB，镜像共 0.02 MB
+   分三条时，原始数据留在第 2 层里：后面的层只是把它“标记为删除”
+
+5) 换一个全新的仓库（相当于另一台机器），用同样的输入构建
+   原来的镜像 bcb7e91cab24，新构建的 bcb7e91cab24：相同
+   第一个仓库里存了 10 个层，共 73.28 MB；相同的层只存一份</pre>
+<p>分三条 RUN 时，30 MB 的原始数据完整地留在第 2 层里，第 3 层的删除只是加了一个白化条目。任何拿到这个镜像的人都能把第 2 层解开，看到原始数据。所以“下载、使用、删除”要放在同一条 RUN 里，或者用<b>多阶段构建</b>：在一个临时的构建镜像里编译、处理，最后只把产物复制到一个干净的镜像里。这一点对密钥同样重要：在构建时复制进去、又在后面删掉的密钥，还在镜像里。</p>
+<p>第 5 部分说明构建是<b>可复现</b>的：同样的输入在另一个仓库里构建，得到的镜像编号完全相同。这要求每一层的字节都确定，时间戳、文件顺序、属主都固定。真实的构建工具也支持这样做（比如设置环境变量 <code>SOURCE_DATE_EPOCH</code> 把时间戳固定下来）。</p>
+<div class="warn">构建缓存只看指令的文本，不看网络上的东西。<code>RUN pip install -r requirements.txt</code> 这一行没变，缓存就一直命中，即使需求文件允许的新版本早就发布了；而换一台没有缓存的机器构建，装出来的就是新版本。两台机器上同一个构建文件构建出不同的镜像，原因就在这里。解决办法是上一节的锁文件：在镜像里照着锁文件安装。</div>
+</section>
+
+<section class="sec">
+<h2>配置与密钥</h2>
+<div class="key">同一份制品要在开发、预发布、生产几个环境里跑，不同的只应该是<b>配置</b>：端口、线程数、数据库地址、日志级别。配置不写死在代码里，而是按<b>默认值 &lt; 配置文件 &lt; 环境变量</b>一层层覆盖，启动时校验，写错立刻报错。<b>密钥</b>（口令、API key、私钥）不进代码、不进镜像、不进 git，运行时由环境变量或密钥管理服务注入。</div>
+<pre data-lang="py" data-title="config_demo.py：三层配置">def parse(value, like):
+    """环境变量都是字符串：按默认值的类型转换。"""
+    if isinstance(like, bool):
+        if value.lower() not in ("true", "false", "1", "0"):
+            raise ConfigError(f"应该是 true/false，得到 {value!r}")
+        return value.lower() in ("true", "1")
+    try:
+        return type(like)(value)
+    except ValueError:
+        raise ConfigError(f"应该是 {type(like).__name__}，得到 {value!r}")
+
+def load_config(path=None, env=None, prefix="APP_"):
+    """返回 (配置, 每一项的来源)。未知的键和类型错误直接报错。"""
+    env = os.environ if env is None else env
+    cfg, src = dict(DEFAULTS), {k: "默认值" for k in DEFAULTS}
+    if path and Path(path).exists():
+        for k, v in tomllib.loads(Path(path).read_text(encoding="utf-8")).items():
+            if k not in DEFAULTS:
+                raise ConfigError(f"配置文件里有未知的键 {k!r}")
+            cfg[k], src[k] = v, "配置文件"
+    for k, v in env.items():
+        if k.startswith(prefix):
+            key = k[len(prefix):].lower()
+            if key not in DEFAULTS:
+                raise ConfigError(f"未知的环境变量 {k}")
+            cfg[key], src[key] = parse(v, DEFAULTS[key]), "环境变量"
+    return cfg, src</pre>
+<pre data-lang="out" data-title="config_demo.py 的输出（第 1、2 部分）">1) 三层配置：默认值 &lt; 配置文件 &lt; 环境变量
+   port        = 9090               来自环境变量
+   workers     = 4                  来自配置文件
+   log_level   = warning            来自配置文件
+   debug       = True               来自环境变量
+   model_path  = models/v12         来自配置文件
+   db_url      = sqlite:///dev.db   来自默认值
+   timeout_s   = 2.0                来自默认值
+   APP_PORTT=1 → 报错：未知的环境变量 APP_PORTT
+   APP_DEBUG=yes → 报错：应该是 true/false，得到 'yes'
+   APP_WORKERS=四 → 报错：应该是 int，得到 '四'
+
+2) 同一份制品，三个环境
+   环境    workers  debug  log_level  db_url               timeout_s
+   开发    2        True   debug      sqlite:///dev.db     2.0      
+   预发布  4        False  info       postgres://stg/app   2.0      
+   生产    16       False  info       postgres://prod/app  0.5      </pre>
+<p>启动时校验比运行时出错好得多。<code>APP_PORTT</code> 多打了一个 T，如果不检查未知的键，服务会安静地用默认端口启动，你要花很久才发现配置根本没生效。<code>APP_WORKERS=四</code> 在启动时就报错，而不是等到第一个请求进来才崩溃。</p>
+<div class="viz" id="viz-config">
+  <p class="viz-title">配置从哪来</p>
+  <p class="viz-hint">选一个场景（和 config_demo.py 第 1、2 部分用的相同），每一项配置的颜色表示它的值来自哪一层。点击开关把配置文件或环境变量整层拿掉，看最终的值怎样变。</p>
+</div>
+<p>密钥最常见的泄漏方式，是不小心写进代码、提交到 git。config_demo.py 用两类规则扫描一个项目目录：明显的模式（私钥的开头、<code>password = "..."</code> 这样的赋值），以及“看起来很随机”的长字符串。随机程度用<b>香农熵</b>衡量：字符串里每种字符出现的频率为 p<sub>i</sub>，熵 = −Σ p<sub>i</sub> log<sub>2</sub> p<sub>i</sub>，单位是每个字符多少比特。英文单词和路径的字符分布很不均匀，熵低；随机生成的密钥每种字符都差不多，熵高。</p>
+<pre data-lang="out" data-title="config_demo.py 的输出（第 3、4 部分）">3) 扫描一个项目目录里的密钥
+   不设白名单：发现 5 处
+     app.toml:2            口令赋值   password = "hunter2go"
+     deploy.pem:1          私钥       -----BEGIN RSA PRIVATE KEY-----
+     deploy.sh:1           高熵 4.58  ocJ2isAjIhKtJ0RlgLKOmxgJTeKdNnFR
+     requirements.lock:1   高熵 3.83  daeeb975729fae923d5a4fd12aabfe228…
+     settings.py:2         口令赋值   API_KEY = "u8jzPde0IgxLd6GncfBAep…
+   锁文件不做熵检查：发现 4 处
+     app.toml:2            口令赋值   password = "hunter2go"
+     deploy.pem:1          私钥       -----BEGIN RSA PRIVATE KEY-----
+     deploy.sh:1           高熵 4.58  ocJ2isAjIhKtJ0RlgLKOmxgJTeKdNnFR
+     settings.py:2         口令赋值   API_KEY = "u8jzPde0IgxLd6GncfBAep…
+   几个字符串的熵（比特/字符）：
+     hunter2go                 3.17
+     logs/app-2026-03-02.json… 3.75
+     daeeb975729fae923d5a4fd1… 3.83
+     u8jzPde0IgxLd6GncfBAepfJ… 4.44
+
+4) 提交了密钥，下一次提交删掉它
+   现在的 settings.py 里还有密钥吗？没有
+   git log -S 密钥 找到的提交：
+     a6df77f 密钥改从环境变量读
+     279f0da 加上 API 调用
+   git show HEAD~1:settings.py 里：API_KEY = "u8jzPde0Igx…
+   任何拿到这个仓库的人都能看到它：唯一的补救是作废这个密钥、换一个新的</pre>
+<div class="viz" id="viz-entropy">
+  <p class="viz-title">像不像密钥</p>
+  <p class="viz-hint">输入一个字符串，看它每个字符的熵，以及扫描器会不会报告它（20 个字符以上；十六进制串超过 3.0、其他超过 4.0 报告）。下面的条形是每种字符出现的次数。</p>
+</div>
+<p>熵检查会误报：锁文件里的包哈希也是随机的十六进制串，熵 3.83。所以扫描器要能配置白名单，比如锁文件只查规则、不查熵。它也会漏报：<code>hunter2go</code> 这样的弱口令熵只有 3.17，只有靠 <code>password = </code> 这个模式才抓得到。真实的工具（gitleaks、trufflehog）有几百条针对各家服务的规则，常常放在提交前的钩子和持续集成里自动运行。</p>
+<div class="warn">第 4 部分说明了最重要的一点：密钥一旦提交，<b>删掉它的那次提交救不回来</b>。git 记得每一个历史版本，<code>git log -S</code> 一下就能找到。重写历史也不保险，别人可能早就克隆了。唯一可靠的补救是立刻作废这个密钥、换一个新的。</div>
+</section>
+
+<section class="sec">
+<h2>一份可以交付的制品</h2>
+<div class="key">交付的不应该是“我电脑上那个文件夹”，而是一份<b>制品</b>：模型权重、推理代码、锁定的依赖、配置，加上一份<b>清单</b>，写明每个文件的哈希、代码版本、数据版本和训练指标。同样的输入打出同样的包（可复现），拿到的人能逐个文件校验（完整），也能查到它是怎么来的（可追溯）。</div>
+<p>artifact_demo.py 训练一个很小的分类器，把它打成一个 zip 包。先看可复现：同样的四个文件打两次包。</p>
+<pre data-lang="py" data-title="artifact_demo.py：可复现的打包，清单，校验">def zip_repro(src, dst):
+    """可复现的打包：按文件名排序，时间固定为 1980-01-01，权限固定。"""
+    with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as z:
+        for p in sorted(Path(src).iterdir()):
+            info = zipfile.ZipInfo(p.name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.external_attr = 0o644 &lt;&lt; 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(info, p.read_bytes())
+
+def manifest(src, meta):
+    files = {p.name: {"sha256": sha(p.read_bytes()), "bytes": p.stat().st_size}
+             for p in sorted(Path(src).iterdir()) if p.name != "MANIFEST.json"}
+    return {"files": files, **meta}
+
+def verify(src):
+    """按清单逐个核对文件；返回不一致的文件名。"""
+    m = json.loads((Path(src) / "MANIFEST.json").read_text(encoding="utf-8"))
+    return [n for n, f in m["files"].items()
+            if sha((Path(src) / n).read_bytes()) != f["sha256"]]</pre>
+<pre data-lang="out" data-title="artifact_demo.py 的输出">1) 同样的四个文件打两次包
+   普通 zip      3036952120eca932  15facb010059db9d  不一样
+   可复现的 zip  210613ebc48d17b2  210613ebc48d17b2  一样
+
+2) 清单 MANIFEST.json
+   config.json          174 字节  sha256 c89fc8489e108f5c…
+   predict.py           585 字节  sha256 ab034e0cc6d82d41…
+   requirements.lock     14 字节  sha256 5e6d55d17a3de59f…
+   weights.npy          200 字节  sha256 b8e8c8356521442a…
+   version  1.0.0
+   code     cb65afeabfcb
+   data     synthetic-3class seed=0 n=600
+   lock     5e6d55d17a3d
+   metrics  {'train_acc': 0.9517}
+   python   3.12.10
+
+3) 校验
+   原样：不一致的文件 无
+   改掉 weights.npy 的一位：不一致的文件 ['weights.npy']
+   （那个权重从 0.460188 变成 0.460127，不校验的话，模型照样能加载、照样能预测）
+
+4) 在一个干净的进程里加载制品、预测
+   子进程的预测 [2, 1, 1, 0, 0, 0, 0, 0]
+   训练进程里的 [2, 1, 1, 0, 0, 0, 0, 0]：完全一样</pre>
+<p>普通的 zip 两次的哈希不同，因为 zip 的每个条目都记着文件的修改时间，两次打包之间文件被重新写过，时间就变了。固定时间、固定条目顺序以后，两次完全相同。可复现的好处是可以验证：别人拿同样的代码和数据重新打一次包，得到相同的哈希，就证明你交付的制品确实是从这些代码和数据来的，中间没有混进别的东西。</p>
+<p>校验那一部分值得多看一眼：权重文件里改掉一位，模型照样能加载、照样能预测，只是某个权重从 0.460188 变成了 0.460127。没有清单和哈希，这种损坏（磁盘出错、传输出错，或者有人故意改动）完全不会被发现。最后，在一个干净的子进程里只用制品里的东西加载、预测，结果和训练进程里一致，说明制品是自包含的。</p>
+<div class="viz" id="viz-flow">
+  <p class="viz-title">从代码到一个能跑的服务</p>
+  <p class="viz-hint">本章各节在交付链条上的位置。点击方框跳到对应的一节。</p>
+</div>
+<div class="note" data-label="供应链">制品从哪来、经过了谁的手，这件事叫<b>供应链安全</b>。2024 年 xz 压缩库被人花两年时间混进后门，就是从依赖链的深处下手。业界的做法是给制品附上来源证明（谁、在哪台构建机上、用哪份代码构建的，并签名），SLSA 框架把这件事分成了几个等级。本章的清单是其中最基础的一步。</div>
+</section>
+
+<section class="end" id="summary">
+<h2>本章小结</h2>
+<div class="summary-grid">
+  <div><b>依赖</b>代码只是一小部分：本机环境 5.57 GB 的依赖，是本站代码的 7 千多倍。还有驱动、系统库、编码这些看不见的依赖。</div>
+  <div><b>解析与锁定</b>回溯搜索找出一组互相满足的版本；需求文件今天和明天装出的结果不同，锁文件（版本 + 哈希）不会。</div>
+  <div><b>容器</b>镜像是一叠按内容寻址的层，运行时从下往上叠；除内核以外的整个环境都在里面。</div>
+  <div><b>构建缓存</b>某层的键一变，后面全部重建：依赖放前面、代码放后面。后面的层删文件，镜像不会变小。</div>
+  <div><b>配置与密钥</b>默认值 &lt; 配置文件 &lt; 环境变量，启动时校验。密钥不进代码和镜像；泄漏了只能作废换新。</div>
+  <div><b>制品</b>固定时间和顺序，打包可复现；清单记下每个文件的哈希和来历，交付以后能校验。</div>
+</div>
+</section>
+
+<section class="end" id="exercises">
+<h2>练习</h2>
+<ol class="exercises">
+  <li>在你自己的 Python 环境里运行 deps_demo.py（可以把起点从 torchvision 换成你常用的包）。你的代码和依赖的大小之比是多少？哪个包最大，大在哪里？ <span class="lvl e">基础</span>
+  <details><summary>提示</summary><p>把 <code>walk("torchvision", dists)</code> 的起点换掉即可。大的包通常是因为带了编译好的动态库（torch、tensorflow、opencv），或者带了大量数据文件（比如时区数据、字体）。</p></details></li>
+  <li>在解析器的交互图里，把安装日期设为 2026-06-01、只用基本的需求文件。解析结果里为什么多了 fonts？如果这一天改用旧 pip 的办法，会不会出问题？ <span class="lvl e">基础</span>
+  <details><summary>答案</summary><p>这一天最新的 plots 是 3.1，它依赖 fonts&gt;=1.1，所以 fonts 被带进来。旧办法在这一天碰巧没问题：numlib 2.0 还没发布，最新的 numlib 1.5 同时满足 trainer 1.2 和 plots 3.1。同一个旧解析器，有时装出好的环境，有时装出坏的，取决于哪天安装，这正是它难以排查的地方。</p></details></li>
+  <li>给 resolver.py 的 resolve 加一个功能：除了“每个包选最新的版本”，还支持“每个包选满足约束的最老版本”（uv 的 <code>--resolution lowest</code>）。这有什么用？ <span class="lvl m">进阶</span>
+  <details><summary>提示</summary><p>把 candidates 的排序反过来即可。用最低版本测试，可以检查需求文件里写的下限是不是真的够用：如果你写了 numlib&gt;=1.4，却用了 1.5 才有的函数，平时总是装到最新版发现不了，用户环境里恰好是 1.4 时就会出错。</p></details></li>
+  <li>用 mini_image.py 写一个构建文件：先 <code>COPY</code> 一个包含密钥的 <code>.env</code> 文件，在下一条 RUN 里删掉它。构建以后，从仓库的层文件里把这个密钥找出来。怎样修改构建文件才能让它不进入任何一层？ <span class="lvl m">进阶</span>
+  <details><summary>提示</summary><p>层就是 tar 包，用 <code>tarfile</code> 打开 COPY 那一层就能看到 .env 的内容。根本的办法是不把密钥放进构建过程：运行时用环境变量注入。如果构建时确实需要（比如从私有仓库下载包），Docker 的 <code>RUN --mount=type=secret</code> 只在这一步把密钥挂载进来，不写进层。</p></details></li>
+  <li>config_demo.py 的熵检查对十六进制串用 3.0 的阈值，对其他串用 4.0。为什么不能用同一个阈值？一个 32 位的随机十六进制串，熵的上限是多少？一个 32 位的随机 base64 串呢？ <span class="lvl m">进阶</span>
+  <details><summary>答案</summary><p>熵的上限是 log<sub>2</sub>(字符种类数)，而且受长度限制：32 个字符最多有 32 种不同的字符，熵不超过 log<sub>2</sub>32 = 5。十六进制只有 16 种字符，上限是 4；base64 有 64 种，但 32 个字符的串最多 5。随机的十六进制串熵通常在 3.6–3.9 之间，用 4.0 的阈值就永远抓不到它。</p></details></li>
+  <li>artifact_demo.py 的清单里记了代码版本、数据版本、锁文件哈希和训练指标。想象三个月后线上的模型出了问题，你手里只有这个制品。清单里的哪些信息能帮你重现训练？还缺什么？ <span class="lvl h">挑战</span>
+  <details><summary>提示</summary><p>代码版本和锁文件能让你重建训练环境，数据版本能让你找回训练数据。可能还缺：随机种子和全部超参数（应该放在 config 里）、训练用的硬件和 CUDA 版本（会影响浮点结果）、训练命令本身、上游数据处理脚本的版本。下一门课的项目实践会把这些都记进实验记录。</p></details></li>
+</ol>
+</section>
+
+<section class="end" id="more">
+<h2>延伸阅读与代码</h2>
+<ul class="resources">
+  <li><a href="代码示例/deps_demo.py">deps_demo.py</a> <span class="muted">— 读本机环境的包元数据：依赖关系、条件依赖、磁盘占用</span></li>
+  <li><a href="代码示例/resolver.py">resolver.py</a>、<a href="代码示例/resolve_demo.py">resolve_demo.py</a> <span class="muted">— 从零写的依赖解析器：不回头的旧办法、回溯搜索、锁文件、无解的解释</span></li>
+  <li><a href="代码示例/mini_image.py">mini_image.py</a>、<a href="代码示例/image_demo.py">image_demo.py</a> <span class="muted">— 从零写的镜像构建器：层、白化、内容寻址、构建缓存、可复现构建</span></li>
+  <li><a href="代码示例/config_demo.py">config_demo.py</a> <span class="muted">— 三层配置和启动校验；密钥扫描（规则 + 熵）；git 历史里的密钥</span></li>
+  <li><a href="代码示例/artifact_demo.py">artifact_demo.py</a> <span class="muted">— 可复现的打包、清单、校验，在干净的进程里加载</span></li>
+  <li><a href="https://pip.pypa.io/en/stable/topics/dependency-resolution/">pip 文档：Dependency Resolution</a> <span class="muted">— pip 的回溯解析器是怎样工作的，遇到冲突时怎样排查</span></li>
+  <li><a href="https://peps.python.org/pep-0751/">PEP 751</a> <span class="muted">— Python 的标准锁文件格式 pylock.toml</span></li>
+  <li><a href="https://docs.docker.com/build/cache/">Docker 文档：Build cache</a> <span class="muted">— 缓存键怎样计算，怎样安排指令顺序；多阶段构建</span></li>
+  <li><a href="https://github.com/opencontainers/image-spec">OCI Image Specification</a> <span class="muted">— 容器镜像的标准格式：层、白化文件、清单、内容寻址</span></li>
+  <li><a href="https://reproducible-builds.org/docs/source-date-epoch/">Reproducible Builds：SOURCE_DATE_EPOCH</a> <span class="muted">— 让构建产物不随时间变化的通行做法</span></li>
+  <li><a href="https://12factor.net/config">The Twelve-Factor App：Config</a> <span class="muted">— 配置放在环境里，而不是代码里</span></li>
+  <li><a href="https://slsa.dev/">SLSA</a> <span class="muted">— 软件供应链的分级框架：制品的来源证明</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+const D = {"artifact":{"zip":{"普通 zip":["3036952120eca932d4f7ab0fde30da3e7734b1bb3243d3fa773f99b3b60de9ea","15facb010059db9de1fe4ab798d9dc5d4913e97fa7b60282d327da6ea9eb7b1f"],"可复现的 zip":["210613ebc48d17b25489fce92b28006a6c7601cb68bc99482151250328f7b1d5","210613ebc48d17b25489fce92b28006a6c7601cb68bc99482151250328f7b1d5"]},"manifest":{"files":{"config.json":{"sha256":"c89fc8489e108f5c1747d22373223ee3f89881767dbb40193a46e2e9931511f8","bytes":174},"predict.py":{"sha256":"ab034e0cc6d82d41701f41ec75d2bd1a7ea1577c1e781eca19e3ccd94cea5088","bytes":585},"requirements.lock":{"sha256":"5e6d55d17a3de59f3187483e217af4f7968325ffc490ab74ad6f806b0c314d6d","bytes":14},"weights.npy":{"sha256":"b8e8c8356521442a456ec40a071bac6e6605933af5b98d99fbf9e6f8e8e83022","bytes":200}},"name":"toy-classifier","version":"1.0.0","code":"cb65afeabfcb","data":"synthetic-3class seed=0 n=600","lock":"5e6d55d17a3d","metrics":{"train_acc":0.9517},"python":"3.12.10"},"same":true},"deps":{"edges":[["torchvision","numpy",""],["torchvision","torch","==2.7.1+cu118"],["torchvision","pillow","!=8.3.*,>=5.3.0"],["torch","filelock",""],["torch","typing-extensions",">=4.10.0"],["torch","sympy",">=1.13.3"],["torch","networkx",""],["torch","jinja2",""],["torch","fsspec",""],["torch","setuptools",""],["jinja2","markupsafe",">=2.0"],["sympy","mpmath","<1.4,>=1.1.0"]],"versions":{"jinja2":"3.1.6","mpmath":"1.3.0","torch":"2.7.1+cu118","typing-extensions":"4.16.0","sympy":"1.14.0","pillow":"12.3.0","torchvision":"0.22.1+cu118","networkx":"3.6.1","setuptools":"78.1.0","fsspec":"2026.7.0","markupsafe":"3.0.3","numpy":"2.2.6","filelock":"3.32.3"},"missing":[],"extra":[230,135],"torch_lib":4495881872,"sizes":[["torch",5451727339,13093],["numpy",42613307,1311],["sympy",26804889,3105],["torchvision",14980233,768],["pillow",14751656,219],["networkx",6978488,1182],["setuptools",4294720,872],["mpmath",1942524,180],["fsspec",747383,119],["jinja2",494556,57],["filelock",349976,48],["typing-extensions",182344,7],["markupsafe",36126,14]],"ours":[293,768810]},"image":{"first":[{"line":"COPY requirements.txt /app/","kind":"执行","digest":"34f4afc4dece6487e8431e23f8569b00c3fce2024a214493970c6a9d130b9675","size":10240,"secs":0.007185900001786649},{"line":"RUN pip_install","kind":"执行","digest":"2caded125db047fb0f25f1808ecb9fbb69fe4cf245147145ee03b856f08a2a27","size":43192320,"secs":3.287382599999546},{"line":"COPY main.py /app/","kind":"执行","digest":"f6996cb6c9a5877a80213b807c1d60005992e27cd4a513abbff82139a0997b31","size":10240,"secs":0.00929339999856893},{"line":"ENV APP_MODE=prod","kind":"元数据"},{"line":"CMD main.py","kind":"元数据"}],"rebuild":[["好的顺序，改代码后",0.02891290000115987,["COPY main.py"]],["坏的顺序，第一次构建",3.6190845999954036,["COPY .","RUN pip_install"]],["坏的顺序，改代码后",4.090534600007231,["COPY .","RUN pip_install"]],["好的顺序，再改一次",0.025744200000190176,["COPY main.py"]]],"big":{"分三条 RUN":30033920,"合成一条 RUN":20480},"same":true},"resolve":{"index":{"numlib":{"1.4":[{},"2025-11-03"],"1.5":[{},"2026-02-17"],"2.0":[{},"2026-06-09"],"2.1":[{},"2026-09-22"]},"trainer":{"1.2":[{"numlib":">=1.4"},"2025-12-01"],"1.3":[{"numlib":">=2.0"},"2026-07-14"]},"plots":{"3.0":[{"numlib":">=1.5"},"2026-03-05"],"3.1":[{"numlib":">=1.5,<2.0","fonts":">=1.1"},"2026-05-20"]},"fonts":{"1.0":[{},"2025-10-01"],"1.1":[{},"2026-04-02"]},"datakit":{"0.9":[{"numlib":">=1.4"},"2026-01-12"],"1.0":[{"numlib":">=2.0","trainer":"<1.3"},"2026-08-30"]}},"reqs":{"trainer":">=1.2","plots":">=3.0","datakit":">=0.9"},"naive":[{"trainer":"1.3","plots":"3.1","datakit":"1.0","numlib":"2.1","fonts":"1.1"},[["plots 3.1","numlib",">=1.5,<2.0","2.1"],["datakit 1.0","trainer","<1.3","1.3"]]],"trace":[["试","trainer","1.3","项目",">=1.2"],["试","numlib","2.1","trainer 1.3",">=2.0"],["试","plots","3.1","项目",">=3.0"],["冲突","numlib","2.1","plots 3.1",">=1.5,<2.0"],["退回","plots","3.1","项目",">=3.0"],["试","plots","3.0","项目",">=3.0"],["试","datakit","1.0","项目",">=0.9"],["冲突","trainer","1.3","datakit 1.0","<1.3"],["退回","datakit","1.0","项目",">=0.9"],["试","datakit","0.9","项目",">=0.9"]],"best":{"trainer":"1.3","numlib":"2.1","plots":"3.0","datakit":"0.9"},"days":{"2026-04-01":{"trainer":"1.2","numlib":"1.5","plots":"3.0","datakit":"0.9"},"2026-06-01":{"trainer":"1.2","numlib":"1.5","plots":"3.1","fonts":"1.1","datakit":"0.9"},"2026-08-01":{"trainer":"1.3","numlib":"2.0","plots":"3.0","datakit":"0.9"},"2026-10-01":{"trainer":"1.3","numlib":"2.1","plots":"3.0","datakit":"0.9"}}}};
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 200,
+    groups: [{ x: 8, y: 10, w: 270, h: 180, label: "环境里有什么" }, { x: 290, y: 10, w: 562, h: 180, label: "怎样把它固定下来、交出去" }],
+    nodes: [
+      { s: 1, x: 143, y: 70, t: "依赖", w: 150, cls: "accent" },
+      { s: 2, x: 143, y: 145, t: "解析与锁定", w: 150 },
+      { s: 3, x: 400, y: 70, t: "容器", w: 130 },
+      { s: 4, x: 400, y: 145, t: "分层与缓存", w: 130 },
+      { s: 5, x: 580, y: 108, t: "配置与密钥", w: 130 },
+      { s: 6, x: 760, y: 108, t: "可交付的制品", w: 140, cls: "accent" }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 1, b: 3 }, { a: 2, b: 4 }, { a: 3, b: 4 }, { a: 4, b: 5 }, { a: 3, b: 5 }, { a: 5, b: 6 }]
+  });
+
+  /* ---------- 依赖有多重 ---------- */
+  (function () {
+    const host = V.$("#viz-deps"), dp = D.deps;
+    const size = {}; dp.sizes.forEach(([n, b]) => size[n] = b);
+    const kids = {}; dp.edges.forEach(([a, b]) => (kids[a] = kids[a] || []).push(b));
+    const levels = [["torchvision"], ["torch", "numpy", "pillow"],
+      ["filelock", "fsspec", "jinja2", "networkx", "setuptools", "sympy", "typing-extensions"], ["markupsafe", "mpmath"]];
+    const pos = {}, W = 860, bw = 108, bh = 34;
+    levels.forEach((row, r) => row.forEach((n, i) => { const gap = W / row.length; pos[n] = [gap * (i + .5), 26 + r * 74]; }));
+    pos.markupsafe[0] = pos.jinja2[0]; pos.mpmath[0] = pos.sympy[0];
+    const svg = V.svg(host, W, 300);
+    const gE = V.g(svg), gN = V.g(svg);
+    const fmt = b => b >= 1e9 ? (b / 1e9).toFixed(2) + " GB" : b >= 1e6 ? (b / 1e6).toFixed(1) + " MB" : (b / 1e3).toFixed(0) + " KB";   // 和 deps_demo.py 一样用十进制单位
+    const shade = n => { const t = Math.log10(Math.max(size[n], 1e4)) - 4; return Math.min(1, t / 6); };
+    const edgeEls = dp.edges.map(([a, b, spec]) => {
+      const [x1, y1] = pos[a], [x2, y2] = pos[b];
+      const ln = V.line(gE, x1, y1 + bh / 2, x2, y2 - bh / 2, "mute");
+      return { a, b, ln };
+    });
+    const nodeEls = {};
+    Object.keys(pos).forEach(n => {
+      const [x, y] = pos[n];
+      const g = V.g(gN, { cls: "v-click" });
+      const r = V.s("rect", { x: x - bw / 2, y: y - bh / 2, width: bw, height: bh, rx: 7, fill: "var(--blue)", "fill-opacity": .12 + .7 * shade(n), stroke: "var(--blue)", "stroke-width": 1 }, g);
+      const ink = shade(n) > .55 ? { style: "fill:#fff" } : {};
+      V.text(g, x, y - 5, n, "xs b", "middle", ink);
+      V.text(g, x, y + 9, fmt(size[n]), "xs mono", "middle", ink);
+      nodeEls[n] = { g, r };
+      g.addEventListener("mouseenter", () => focus(n));
+      g.addEventListener("mouseleave", () => focus(null));
+    });
+    const info = V.text(svg, 8, 292, "", "sm", "start");
+    function closure(n) { const s = new Set([n]), st = [n]; while (st.length) { const x = st.pop(); (kids[x] || []).forEach(k => { if (!s.has(k)) { s.add(k); st.push(k); } }); } return s; }
+    function focus(n) {
+      const s = n ? closure(n) : null;
+      Object.entries(nodeEls).forEach(([k, e]) => e.g.style.opacity = !s || s.has(k) ? 1 : .25);
+      edgeEls.forEach(e => { e.ln.style.opacity = !s || (s.has(e.a) && s.has(e.b)) ? 1 : .15; });
+      if (!n) { info.textContent = `从 torchvision 出发共 ${Object.keys(pos).length} 个包，合计 ${fmt(dp.sizes.reduce((a, x) => a + x[1], 0))}`; return; }
+      const tot = [...s].reduce((a, k) => a + size[k], 0);
+      const spec = dp.edges.filter(e => e[1] === n).map(e => `${e[0]} 要求 ${e[2] || "任何版本"}`).join("；");
+      info.textContent = `${n} ${dp.versions[n]}：连同它的依赖共 ${s.size} 个包，${fmt(tot)}` + (spec ? `。${spec}` : "");
+    }
+    focus(null);
+    // 面积对比
+    const H2 = 250, svg2 = V.svg(host, W, H2 + 30);
+    const total = dp.sizes.reduce((a, x) => a + x[1], 0), area = W * H2;
+    let x0 = 0;
+    const order = dp.sizes.slice();
+    order.forEach(([n, b], i) => {
+      const w = b / total * W;
+      if (n === "torch") {
+        const libH = dp.torch_lib / b * H2;
+        V.s("rect", { x: x0, y: 0, width: w, height: H2 - libH, fill: "var(--blue)", "fill-opacity": .55, stroke: "var(--surface)", "stroke-width": 2 }, svg2);
+        V.s("rect", { x: x0, y: H2 - libH, width: w, height: libH, fill: "var(--blue)", "fill-opacity": .85, stroke: "var(--surface)", "stroke-width": 2 }, svg2);
+        V.text(svg2, x0 + w / 2, (H2 - libH) / 2 + 5, `torch 其余部分 ${fmt(b - dp.torch_lib)}`, "sm inv");
+        V.text(svg2, x0 + w / 2, H2 - libH / 2, `torch/lib 动态库（CUDA 等）${fmt(dp.torch_lib)}`, "sm b inv");
+      } else {
+        V.s("rect", { x: x0, y: 0, width: Math.max(w, .6), height: H2, fill: "var(--orange)", "fill-opacity": .5 + (i % 2) * .25 }, svg2);
+      }
+      x0 += w;
+    });
+    const rest = total - size.torch;
+    V.text(svg2, W - 4, H2 + 16, `其余 12 个包共 ${fmt(rest)}（右边那条橙色窄条）`, "xs mute", "end");
+    const side = Math.sqrt(dp.ours[1] / total * area);
+    V.s("rect", { x: W - 40 - side, y: H2 - 30 - side, width: side, height: side, fill: "var(--aqua)", stroke: "var(--text)", "stroke-width": .6 }, svg2);
+    V.text(svg2, W - 48 - side, H2 - 34, `本站 ${dp.ours[0]} 个 .py 文件，${fmt(dp.ours[1])} →`, "xs b inv", "end");
+    V.text(svg2, 4, H2 + 16, `总面积 = ${fmt(total)}；依赖是本站代码的 ${Math.round(total / dp.ours[1]).toLocaleString()} 倍`, "xs", "start");
+  })();
+
+  /* ---------- 解析器 ---------- */
+  (function () {
+    const host = V.$("#viz-resolve"), R = D.resolve, IDX = R.index;
+    const num = s => s.split(".").map(Number);
+    const cmp = (a, b) => { const x = num(a), y = num(b); for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d; } return 0; };
+    const OPS = [[">=", c => c >= 0], ["<=", c => c <= 0], ["==", c => c === 0], ["!=", c => c !== 0], [">", c => c > 0], ["<", c => c < 0]];
+    const ok = (v, spec) => spec.split(",").map(s => s.trim()).filter(Boolean).every(c => { const [op, f] = OPS.find(([o]) => c.startsWith(o)); return f(cmp(v, c.slice(op.length))); });
+    const cands = (n, date) => Object.keys(IDX[n]).filter(v => IDX[n][v][1] <= date).sort((a, b) => cmp(b, a));
+    function naive(reqs, date) {
+      const chosen = {}, conf = [], todo = Object.entries(reqs).map(([n, s]) => ["项目", n, s]), log = [];
+      while (todo.length) {
+        const [who, n, s] = todo.shift();
+        if (n in chosen) { if (!ok(chosen[n], s)) { conf.push([who, n, s]); log.push(["冲突", `${who} 要求 ${n}${s}，装的却是 ${n} ${chosen[n]}（不回头）`]); } continue; }
+        const v = cands(n, date).find(v => ok(v, s));
+        if (!v) { log.push(["冲突", `${n} 没有满足 ${s} 的版本`]); conf.push([who, n, s]); continue; }
+        chosen[n] = v; log.push(["试", `${n} ${v}（${who} 要求 ${n}${s}，选最新的）`]);
+        Object.entries(IDX[n][v][0]).forEach(([d, sp]) => todo.push([`${n} ${v}`, d, sp]));
+      }
+      return { chosen, conf, log };
+    }
+    function resolve(reqs, date) {
+      const log = []; let steps = 0;
+      function go(chosen, cons, todo) {
+        if (!todo.length) return chosen;
+        const [who, n, s] = todo[0];
+        cons = Object.assign({}, cons, { [n]: (cons[n] || []).concat([[who, s]]) });
+        if (n in chosen) {
+          if (ok(chosen[n], s)) return go(chosen, cons, todo.slice(1));
+          log.push(["冲突", `已选 ${n} ${chosen[n]}，可 ${who} 要求 ${n}${s}`]); return null;
+        }
+        for (const v of cands(n, date)) {
+          if (!cons[n].every(([, sp]) => ok(v, sp))) continue;
+          steps++; log.push(["试", `${n} ${v}（${who} 要求 ${n}${s}）`]);
+          const deps = Object.entries(IDX[n][v][0]).map(([d, sp]) => [`${n} ${v}`, d, sp]);
+          const r = go(Object.assign({}, chosen, { [n]: v }), cons, deps.concat(todo.slice(1)));
+          if (r) return r;
+          log.push(["退回", `${n} ${v}`]);
+        }
+        return null;
+      }
+      const chosen = go({}, {}, Object.entries(reqs).map(([n, s]) => ["项目", n, s]));
+      return { chosen, steps, log };
+    }
+    const BASE = { trainer: ">=1.2", plots: ">=3.0", datakit: ">=0.9" };
+    const LOCK = resolve(BASE, "2026-04-01").chosen;
+    let date = "2026-10-01", mode = "回溯搜索", extraT = false, extraP = false;
+    const row = V.controls(host);
+    V.seg(row, ["2026-04-01", "2026-06-01", "2026-08-01", "2026-10-01"], date, v => { date = v; draw(); });
+    const row2 = V.controls(host);
+    V.seg(row2, ["旧 pip（不回头）", "回溯搜索", "照 4 月的锁文件"], mode, v => { mode = v; draw(); });
+    const bT = V.button(row2, "加 trainer>=1.3", () => { extraT = !extraT; bT.classList.toggle("on", extraT); draw(); });
+    const bP = V.button(row2, "加 plots>=3.1", () => { extraP = !extraP; bP.classList.toggle("on", extraP); draw(); });
+    const pk = ["trainer", "plots", "datakit", "numlib", "fonts"];
+    const svg = V.svg(host, 860, 40 + pk.length * 42);
+    const out = V.h("div", { class: "viz-out", style: "font-family:var(--mono);font-size:13px;line-height:1.7;max-height:220px;overflow:auto;margin-top:8px" });
+    host.appendChild(out);
+    function draw() {
+      V.clear(svg);
+      const reqs = Object.assign({}, BASE);
+      if (extraT) reqs.trainer = ">=1.3";
+      if (extraP) reqs.plots = ">=3.1";
+      let chosen = {}, bad = new Set(), lines = [];
+      if (mode.startsWith("旧")) {
+        const r = naive(reqs, date); chosen = r.chosen; r.conf.forEach(c => { bad.add(c[1]); if (c[0] !== "项目") bad.add(c[0].split(" ")[0]); });
+        lines = r.log; lines.push([r.conf.length ? "冲突" : "结果", r.conf.length ? `装完了，但有 ${r.conf.length} 处约束没满足：程序运行时才会出错` : "碰巧没有冲突"]);
+      } else if (mode.startsWith("回溯")) {
+        const r = resolve(reqs, date); chosen = r.chosen || {}; lines = r.log;
+        lines.push(r.chosen ? ["结果", `找到一组都满足的版本，试了 ${r.steps} 个版本`] : ["冲突", `试了 ${r.steps} 个版本，无解`]);
+      } else {
+        chosen = Object.assign({}, LOCK);
+        lines = Object.keys(LOCK).sort().map(n => ["试", `${n}==${LOCK[n]}（锁文件里写死的版本，不做解析）`]);
+        const viol = Object.entries(reqs).filter(([n, s]) => !ok(LOCK[n], s));
+        viol.forEach(([n]) => bad.add(n));
+        lines.push(viol.length ? ["冲突", `需求文件改了，锁文件已经过期：${viol.map(([n, s]) => n + s).join("、")} 和锁定的版本不符，要重新生成锁文件`] : ["结果", "和 4 月 1 日装出来的完全一样，与安装日期无关"]);
+      }
+      V.text(svg, 10, 20, "包", "xs mute", "start");
+      V.text(svg, 110, 20, "需求", "xs mute", "start");
+      pk.forEach((n, r) => {
+        const y = 32 + r * 42;
+        V.text(svg, 10, y + 21, n, "sm b", "start");
+        V.text(svg, 110, y + 21, reqs[n] || "（间接）", "xs mono mute", "start");
+        const vs = Object.keys(IDX[n]).sort(cmp);
+        vs.forEach((v, i) => {
+          const x = 200 + i * 162, rel = IDX[n][v][1] <= date, sel = chosen[n] === v;
+          const fill = sel ? (bad.has(n) ? "var(--red)" : "var(--green)") : "var(--surface-2)";
+          V.s("rect", { x, y, width: 150, height: 32, rx: 6, fill, "fill-opacity": sel ? .85 : 1, stroke: "var(--border)", opacity: rel ? 1 : .35 }, svg);
+          V.text(svg, x + 10, y + 21, v, "sm b mono" + (sel ? " inv" : ""), "start");
+          V.text(svg, x + 140, y + 21, IDX[n][v][1].slice(0, 7), "xs mono" + (sel ? " inv" : " mute"), "end");
+        });
+      });
+      out.innerHTML = lines.map(([k, t]) => `<div><span style="display:inline-block;width:3em;color:${k === "冲突" ? "var(--red)" : k === "退回" ? "var(--orange)" : k === "结果" ? "var(--green)" : "var(--text-2)"}">${k}</span>${t}</div>`).join("");
+    }
+    draw();
+  })();
+
+  /* ---------- 镜像的层 ---------- */
+  (function () {
+    const host = V.$("#viz-layers");
+    const L = [
+      { name: "第 1 层  COPY main.py /app/", add: { "app/main.py": "应用代码" }, del: [], bytes: 10240 },
+      { name: "第 2 层  RUN fetch_data", add: { "tmp/raw.bin": "30.00 MB" }, del: [], bytes: 30003200 },
+      { name: "第 3 层  RUN make_index", add: { "app/index.txt": "64 B" }, del: [], bytes: 10240 },
+      { name: "第 4 层  RUN clean_tmp", add: {}, del: ["tmp/raw.bin"], bytes: 10240 }];
+    const on = L.map(() => true);
+    const [a, b] = V.grid2(host, null, null, "1fr 1fr");
+    const svg = V.svg(a, 420, 250), svg2 = V.svg(b, 420, 250);
+    function draw() {
+      V.clear(svg); V.clear(svg2);
+      V.text(svg, 210, 16, "镜像（从下往上叠）", "xs mute");
+      L.forEach((l, i) => {
+        const y = 200 - i * 46;
+        const g = V.g(svg, { cls: "v-click" });
+        V.s("rect", { x: 20, y, width: 380, height: 38, rx: 7, fill: on[i] ? `var(--${["blue", "orange", "aqua", "violet"][i]})` : "var(--surface-2)", "fill-opacity": on[i] ? .25 : 1, stroke: "var(--border)", "stroke-dasharray": on[i] ? "" : "4 3" }, g);
+        V.text(g, 32, y + 16, l.name, "sm b", "start");
+        const what = Object.keys(l.add).map(k => "+ " + k).concat(l.del.map(k => "白化 .wh." + k.split("/").pop())).join("  ");
+        V.text(g, 32, y + 31, what, "xs mono mute", "start");
+        V.text(g, 390, y + 24, (l.bytes / 1e6).toFixed(2) + " MB", "xs mono", "end");
+        g.addEventListener("click", () => { on[i] = !on[i]; draw(); });
+      });
+      const total = L.reduce((s, l, i) => s + (on[i] ? l.bytes : 0), 0);
+      V.text(svg, 210, 246, `要下载、要存的：${(total / 1e6).toFixed(2)} MB`, "sm b");
+      // 合并视图
+      const fs = {};
+      L.forEach((l, i) => { if (!on[i]) return; Object.entries(l.add).forEach(([k, v]) => fs[k] = [v, i]); l.del.forEach(k => delete fs[k]); });
+      V.text(svg2, 210, 16, "容器里看到的文件", "xs mute");
+      const files = Object.keys(fs).sort();
+      files.forEach((k, j) => {
+        const y = 40 + j * 30;
+        V.s("rect", { x: 20, y, width: 380, height: 24, rx: 5, fill: "var(--surface-2)" }, svg2);
+        V.text(svg2, 32, y + 16, "/" + k, "sm mono", "start");
+        V.text(svg2, 390, y + 16, `${fs[k][0]}（第 ${fs[k][1] + 1} 层）`, "xs mute", "end");
+      });
+      if (!files.length) V.text(svg2, 210, 60, "（空）", "sm mute");
+      const hidden = on[1] && on[3];
+      V.text(svg2, 210, 200, hidden ? "raw.bin 看不见了，但第 2 层的 30 MB 一字节没少" : on[1] ? "拿掉第 4 层，raw.bin 又出现了" : "拿掉第 2 层，镜像才真的变小", "sm b" + (hidden ? "" : ""));
+      V.text(svg2, 210, 222, "白化条目只是把下面的文件“藏起来”", "xs mute");
+    }
+    draw();
+  })();
+
+  /* ---------- 构建缓存 ---------- */
+  (function () {
+    const host = V.$("#viz-cache"), F = D.image.first;
+    const tPip = F[1].secs, tCopy = F[0].secs;
+    const good = [["COPY requirements.txt /app/", "req"], ["RUN pip_install", null], ["COPY main.py /app/", "code"], ["ENV APP_MODE=prod", null], ["CMD main.py", null]];
+    const bad = [["COPY . /app", "all"], ["RUN pip_install", null], ["ENV APP_MODE=prod", null], ["CMD main.py", null]];
+    let change = "改代码";
+    const row = V.controls(host);
+    V.seg(row, ["什么都不改", "改代码", "改依赖清单"], change, v => { change = v; draw(); });
+    const svg = V.svg(host, 860, 260);
+    function plan(lines) {
+      let broken = false, t = 0;
+      return lines.map(([ln, dep]) => {
+        const meta = ln.startsWith("ENV") || ln.startsWith("CMD");
+        const touched = dep && ((dep === "all" && change !== "什么都不改") || (dep === "req" && change === "改依赖清单") || (dep === "code" && change === "改代码"));
+        if (touched) broken = true;
+        const st = meta ? "元数据" : broken ? "执行" : "缓存";
+        if (st === "执行") t += ln.includes("pip") ? tPip : tCopy;
+        return [ln, st, t];
+      });
+    }
+    function col(x, title, lines) {
+      const p = plan(lines);
+      V.text(svg, x, 18, title, "sm b", "start");
+      p.forEach(([ln, st], i) => {
+        const y = 32 + i * 38;
+        const fill = st === "缓存" ? "var(--green)" : st === "执行" ? "var(--orange)" : "var(--surface-2)";
+        V.s("rect", { x, y, width: 400, height: 30, rx: 6, fill, "fill-opacity": st === "元数据" ? 1 : .3, stroke: "var(--border)" }, svg);
+        V.text(svg, x + 12, y + 20, ln, "sm mono", "start");
+        V.text(svg, x + 390, y + 20, st === "缓存" ? "命中缓存" : st === "执行" ? "重新执行" : "只改元数据", "xs", "end");
+        if (i) V.arrow(svg, x - 10, y - 22, x - 10, y + 6, { cls: "mute" });
+      });
+      const t = p[p.length - 1][2];
+      V.text(svg, x, 250, `这次构建约 ${t < 0.1 ? t.toFixed(2) : t.toFixed(1)} 秒（按第一次构建时各步的实测耗时估算）`, "sm b", "start");
+    }
+    function draw() { V.clear(svg); col(30, "好的顺序：先装依赖，再复制代码", good); col(450, "坏的顺序：先复制整个目录", bad); }
+    draw();
+  })();
+
+  /* ---------- 配置从哪来 ---------- */
+  (function () {
+    const host = V.$("#viz-config");
+    const KEYS = ["port", "workers", "log_level", "debug", "model_path", "db_url", "timeout_s"];
+    const DEF = { port: 8000, workers: 2, log_level: "info", debug: false, model_path: "models/latest", db_url: "sqlite:///dev.db", timeout_s: 2.0 };
+    const ENVS = {   // 和 config_demo.py 第 1、2 部分用的完全一样
+      "第 1 部分的例子": { file: { workers: 4, log_level: "warning", model_path: "models/v12" }, env: { port: 9090, debug: true } },
+      "开发": { file: {}, env: { debug: true, log_level: "debug" } },
+      "预发布": { file: {}, env: { workers: 4, db_url: "postgres://stg/app" } },
+      "生产": { file: {}, env: { workers: 16, db_url: "postgres://prod/app", timeout_s: 0.5 } }
+    };
+    let envName = "第 1 部分的例子", useFile = true, useEnv = true;
+    const row = V.controls(host);
+    V.seg(row, Object.keys(ENVS), envName, v => { envName = v; draw(); });
+    const bF = V.button(row, "配置文件 开", () => { useFile = !useFile; bF.textContent = "配置文件 " + (useFile ? "开" : "关"); draw(); });
+    const bE = V.button(row, "环境变量 开", () => { useEnv = !useEnv; bE.textContent = "环境变量 " + (useEnv ? "开" : "关"); draw(); });
+    const svg = V.svg(host, 860, 330);
+    const C = { "默认值": "var(--surface-2)", "配置文件": "var(--blue)", "环境变量": "var(--orange)" };
+    function draw() {
+      V.clear(svg);
+      const E = ENVS[envName];
+      const layers = [["默认值", DEF, true], ["配置文件", E.file, useFile], ["环境变量", E.env, useEnv]];
+      const cx = [190, 360, 530, 705];
+      ["默认值（代码里）", "配置文件（随环境）", "环境变量（启动时）", "最终的值"].forEach((t, i) => V.text(svg, cx[i], 18, t, "xs mute"));
+      KEYS.forEach((k, r) => {
+        const y = 30 + r * 40;
+        V.text(svg, 12, y + 15, k, "sm mono b", "start");
+        let val = DEF[k], src = "默认值";
+        layers.forEach(([name, obj, en], i) => {
+          const has = k in obj;
+          if (has) V.s("rect", { x: cx[i] - 75, y, width: 150, height: 30, rx: 6, fill: C[name], "fill-opacity": en ? (name === "默认值" ? 1 : .3) : .08, stroke: "var(--border)", "stroke-dasharray": en ? "" : "4 3" }, svg);
+          if (has) V.text(svg, cx[i], y + 15, String(obj[k]), "xs mono" + (en ? "" : " mute"));
+          if (has && en) { val = obj[k]; src = name; }
+        });
+        V.s("rect", { x: cx[3] - 85, y, width: 170, height: 30, rx: 6, fill: C[src], "fill-opacity": src === "默认值" ? 1 : .55, stroke: "var(--text)", "stroke-width": .8 }, svg);
+        V.text(svg, cx[3], y + 15, String(val), "sm mono b");
+        V.text(svg, 850, y + 15, src, "xs mute", "end");
+      });
+      V.text(svg, 430, 322, "右边的层盖住左边的层；虚线表示这一层被关掉了", "xs mute");
+    }
+    draw();
+  })();
+
+  /* ---------- 像不像密钥 ---------- */
+  (function () {
+    const host = V.$("#viz-entropy");
+    let s = "u8jzPde0IgxLd6GncfBAepfJ";
+    const row = V.controls(host);
+    const inp = V.input(row, "字符串", s, v => { s = v; draw(); }, { style: "width:420px;font-family:var(--mono)" });
+    ["hunter2go", "logs/app-2026-03-02.json", "daeeb975729fae923d5a4fd12aabfe22", "u8jzPde0IgxLd6GncfBAepfJ", "aaaaaaaaaaaaaaaaaaaaaaaa"].forEach(ex =>
+      V.button(row, ex.length > 14 ? ex.slice(0, 12) + "…" : ex, () => { s = ex; const el = row.querySelector("input"); if (el) el.value = ex; draw(); }));
+    const svg = V.svg(host, 860, 220);
+    function draw() {
+      V.clear(svg);
+      const n = s.length, cnt = {};
+      for (const c of s) cnt[c] = (cnt[c] || 0) + 1;
+      const H = n ? -Object.values(cnt).reduce((a, c) => a + c / n * Math.log2(c / n), 0) : 0;
+      const hex = /^[0-9a-f]+$/.test(s), limit = hex ? 3.0 : 4.0;
+      const long = n >= 20, flag = long && H > limit;
+      const maxH = Math.log2(Math.min(n || 1, hex ? 16 : 64));
+      V.text(svg, 10, 24, `长度 ${n}，${Object.keys(cnt).length} 种字符，熵 ${H.toFixed(2)} 比特/字符`, "sm b", "start");
+      V.text(svg, 10, 46, `${hex ? "十六进制串，阈值 3.0" : "一般字符串，阈值 4.0"}；这个长度和字符集下熵最多 ${maxH.toFixed(2)}`, "xs mute", "start");
+      V.text(svg, 850, 24, !long ? "不到 20 个字符，不检查" : flag ? "会被报告：像密钥" : "不会被报告", "sm b", "end");
+      V.s("rect", { x: 600, y: 34, width: 250, height: 14, rx: 7, fill: "var(--surface-2)" }, svg);
+      V.s("rect", { x: 600, y: 34, width: 250 * Math.min(H / 6, 1), height: 14, rx: 7, fill: flag ? "var(--red)" : "var(--green)", "fill-opacity": .75 }, svg);
+      V.s("line", { x1: 600 + 250 * limit / 6, x2: 600 + 250 * limit / 6, y1: 30, y2: 52, stroke: "var(--text)", "stroke-width": 1.5 }, svg);
+      const keys = Object.keys(cnt).sort((a, b) => cnt[b] - cnt[a] || (a < b ? -1 : 1)).slice(0, 40);
+      const bw = Math.min(20, 840 / Math.max(keys.length, 1)), maxc = Math.max(1, ...Object.values(cnt));
+      keys.forEach((c, i) => {
+        const h = cnt[c] / maxc * 120, x = 10 + i * bw;
+        V.s("rect", { x: x + 1, y: 190 - h, width: bw - 2, height: h, rx: 3, fill: "var(--blue)", "fill-opacity": .6 }, svg);
+        V.text(svg, x + bw / 2, 206, c === " " ? "␣" : c, "xs mono");
+      });
+    }
+    draw();
+  })();
+
+  /* ---------- 从代码到一个能跑的服务 ---------- */
+  (function () {
+    const secs = [...document.querySelectorAll("section.sec")];
+    const go = i => () => secs[i] && secs[i].scrollIntoView({ behavior: "smooth" });
+    V.diagram("#viz-flow", { w: 860, h: 250, nodes: [
+      { id: "code", x: 90, y: 50, w: 150, h: 46, label: "代码", sub: "git 里的一个版本" },
+      { id: "req", x: 90, y: 130, w: 150, h: 46, label: "需求文件", sub: "能接受的版本范围" },
+      { id: "lock", x: 290, y: 130, w: 150, h: 46, label: "锁文件", sub: "确切版本 + 哈希", cls: "yellow" },
+      { id: "img", x: 500, y: 90, w: 160, h: 50, label: "镜像", sub: "一叠按内容寻址的层", cls: "info" },
+      { id: "weights", x: 90, y: 210, w: 150, h: 46, label: "训练好的权重" },
+      { id: "art", x: 500, y: 210, w: 160, h: 46, label: "制品 + 清单", sub: "每个文件的哈希", cls: "ok" },
+      { id: "cfg", x: 720, y: 40, w: 150, h: 46, label: "配置", sub: "按环境注入" },
+      { id: "sec", x: 720, y: 220, w: 150, h: 46, label: "密钥", sub: "运行时注入" },
+      { id: "svc", x: 720, y: 130, w: 150, h: 50, label: "运行的服务", cls: "accent" }],
+      edges: [{ a: "req", b: "lock", label: "解析" }, { a: "code", b: "img" }, { a: "lock", b: "img", label: "照锁安装" }, { a: "weights", b: "art" }, { a: "code", b: "art", dash: true },
+        { a: "img", b: "svc" }, { a: "art", b: "svc" }, { a: "cfg", b: "svc" }, { a: "sec", b: "svc", dash: true }] });
+    const map = { code: 0, req: 1, lock: 1, img: 2, weights: 5, art: 5, cfg: 4, sec: 4, svc: 3 };
+    V.$("#viz-flow").querySelectorAll("g").forEach(g => {
+      const t = g.querySelector("text"); if (!t) return;
+      const n = { "代码": "code", "需求文件": "req", "锁文件": "lock", "镜像": "img", "训练好的权重": "weights", "制品 + 清单": "art", "配置": "cfg", "密钥": "sec", "运行的服务": "svc" }[t.textContent];
+      if (n !== undefined) { g.classList.add("v-click"); g.addEventListener("click", go(map[n])); }
+    });
+  })();
+});
+</script>
+</body>
+</html>

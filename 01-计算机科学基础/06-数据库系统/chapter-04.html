@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 4 章 查询处理与优化 · 数据库系统 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="06" data-chapter="4">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">数据库系统 · 第 4 章</p>
+  <h1>查询处理与优化</h1>
+  <p class="lead">SQL 只说要什么，不说怎么做——那么“怎么做”由谁决定？答案是<b>查询优化器</b>。同一条查询可以有成百上千种执行方法：先连接哪两张表、用哪种连接算法、走索引还是全表扫描……它们的结果完全相同，速度却可能差上千倍。这一章跟着一条 SQL 走完从文本到结果的全过程，看优化器怎样枚举候选计划、估计代价、挑出最便宜的那个，以及怎样读懂它的决定。</p>
+  <p class="question"><b>核心问题</b>同一条 SQL，数据库为什么能有快慢差上千倍的执行方法？</p>
+  <div class="chips"><span class="chip">约 150 分钟</span><span class="chip">7 节</span><span class="chip">交互：查询处理流水线 · 谓词下推 · 扫描方式的代价 · 三种连接算法 · 连接代价 · 直方图估计 · 连接顺序 · EXPLAIN</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>从 SQL 到执行计划</h2>
+<div class="key">一条 SQL 依次经过：<b>解析</b>（文本 → 语法树）、<b>绑定</b>（对照系统目录检查表名、列名、类型）、<b>重写</b>（展开视图、化简表达式、把子查询改写成连接）、<b>优化</b>（在等价的执行方案中挑出估计代价最低的<b>物理计划</b>）、<b>执行</b>（按计划调用各个算子产生结果）。前三步回答“这条 SQL 是什么意思”，优化回答“怎样最快地算出来”。</div>
+<div class="viz" id="viz-pipe">
+  <p class="viz-title">一条查询的旅程</p>
+  <p class="viz-hint">单步执行，观察每个阶段产生的东西。</p>
+</div>
+<p>执行阶段最常见的是<b>迭代器模型</b>（又叫火山模型）：每个算子都提供 <code>open()</code>、<code>next()</code>、<code>close()</code> 三个接口，上层算子每调用一次下层的 <code>next()</code>，就拿到一行。行像流水一样从叶子（扫描）向根（输出）流动，不必把中间结果全部物化。只有某些算子——排序、哈希连接的建表阶段、分组聚合——必须先读完全部输入才能输出第一行，它们叫<b>阻塞算子</b>。</p>
+</section>
+
+<section class="sec">
+<h2>关系代数</h2>
+<div class="key">优化器内部用<b>关系代数</b>表示查询：每个运算符接收一个或两个关系，产生一个新关系。最基本的几个：<b>选择</b> σ（按条件过滤行）、<b>投影</b> π（保留某些列）、<b>连接</b> ⋈、<b>笛卡尔积</b> ×、并 ∪、差 −，以及分组聚合 γ。查询写成一棵运算符树；代数中的<b>等价变换规则</b>让优化器在不改变结果的前提下改写这棵树。</div>
+<div class="viz" id="viz-ra">
+  <p class="viz-title">同一个查询的三棵等价的树</p>
+  <p class="viz-hint">students 有 1,000 行，grades 有 100,000 行，其中 SQL 课程且分数 &gt; 80 的有 2,000 行。线上的数字是流过的行数。</p>
+</div>
+<p>最重要的变换是<b>谓词下推</b>：选择条件越早执行，后续算子要处理的行就越少。条件 <code>course = 'SQL' AND score &gt; 80</code> 只涉及 grades，所以可以推到连接之下，直接在扫描 grades 时过滤。类似地，<b>投影下推</b>尽早丢掉用不到的列，让每行更窄。这些规则几乎总是有益的，所以在重写阶段就会应用；而连接顺序、算法选择这类没有绝对优劣的决定，要靠代价估计。</p>
+</section>
+
+<section class="sec">
+<h2>扫描：全表还是走索引</h2>
+<div class="key">读取一张表有两种基本方式：<b>顺序扫描</b>读遍所有页；<b>索引扫描</b>先在索引中找到满足条件的行的位置，再逐个取回。索引扫描的代价随命中行数增长，而且取回每一行通常是一次<b>随机读</b>；顺序扫描的代价是固定的，而且是顺序读。所以条件的<b>选择率</b>（满足条件的行占全表的比例）很低时走索引，高到一定程度就该全表扫描。</div>
+<div class="viz" id="viz-scan">
+  <p class="viz-title">选择率与扫描代价</p>
+  <p class="viz-hint">表有 100 万行、1 万页。顺序读一页的代价记为 1，随机读一页的代价可调（PostgreSQL 默认 4）。两个坐标轴都是对数刻度。</p>
+</div>
+<p>介于两者之间的还有<b>位图扫描</b>：先从索引中收集所有匹配行的位置，按页号排序后再去读，把随机读变成近似顺序的读，同一页上的多行只读一次。另外，如果索引列的顺序与数据的物理顺序高度相关（例如按时间递增插入的日志表上的时间列），命中的行集中在少数几页，索引扫描在很高的选择率下依然划算——优化器用统计信息中的<b>相关度</b>来估计这一点。</p>
+</section>
+
+<section class="sec">
+<h2>连接算法</h2>
+<div class="key">三类基本的连接算法：<b>嵌套循环</b>对外表的每一行扫描一遍内表，简单但代价是两表大小的乘积（内表有索引时变成<b>索引嵌套循环</b>，非常高效）；<b>哈希连接</b>先用较小的表建一个哈希表，再用另一张表逐行探测，只适用于等值连接；<b>排序归并</b>把两表都按连接键排序，然后像归并排序一样同步向前扫描，输入已经有序时尤其划算。</div>
+<div class="viz" id="viz-join">
+  <p class="viz-title">三种算法，同一个连接</p>
+  <p class="viz-hint">students ⋈ grades ON id = student_id。单步执行，数一数各需要多少次比较。</p>
+</div>
+<p><code>hash_join_model.py</code> 用几行 Python 实现了哈希连接，并验证它与嵌套循环的结果完全相同。真实的数据量下，比较次数不是重点，<b>读多少页</b>才是。下面的计算器用教科书中的经典公式估计各算法的 I/O 代价：</p>
+<div class="viz" id="viz-jcost">
+  <p class="viz-title">连接的 I/O 代价</p>
+  <p class="viz-hint">R 有 M 页、S 有 N 页，每页 100 行，缓冲池有 B 页可用。横轴是对数刻度。</p>
+</div>
+<p>可以看到，朴素的逐行嵌套循环几乎不可用；只要给块嵌套循环足够的内存，或者改用哈希、排序归并，代价就降到“把两张表各读几遍”的量级。哈希连接在内存放得下小表时只需读一遍两表（M + N），放不下时先把两表按哈希值分区写回磁盘（Grace 哈希连接），代价约为 3(M + N)。</p>
+</section>
+
+<section class="sec">
+<h2>代价估计</h2>
+<div class="key">优化器比较计划的依据是<b>代价估计</b>，而代价主要取决于每个算子要处理多少行，即<b>基数估计</b>。数据库定期收集<b>统计信息</b>：每张表的行数和页数、每列的不同值个数、最常见的值，以及描述值分布的<b>直方图</b>。估计条件的选择率时，查直方图看有多少比例的值落在条件范围内。</div>
+<div class="viz" id="viz-hist">
+  <p class="viz-title">用直方图估计范围条件的行数</p>
+  <p class="viz-hint">一列订单金额共 10,000 个值，分布严重偏斜。拖动查询范围，比较三种估计方法与真实行数。</p>
+</div>
+<p>多个条件同时出现时，优化器通常假设它们<b>相互独立</b>，把选择率相乘。这在列之间有关联时会严重出错：如果 10% 的用户在“浙江省”、10% 的用户在“杭州市”，独立假设估计两者同时成立的比例为 1%，而实际上杭州的用户全在浙江，真实比例是 10%——低估了 10 倍。连接多张表时，这种误差会逐层相乘放大，这是优化器选错计划最常见的原因。PostgreSQL 的 <code>CREATE STATISTICS</code> 可以为相关的列收集联合统计信息。</p>
+</section>
+
+<section class="sec">
+<h2>连接顺序</h2>
+<div class="key">连接满足交换律和结合律，所以 n 张表的连接有大量等价的顺序。不同顺序产生的<b>中间结果</b>大小可能相差几个数量级，而中间结果越大，后续工作越多。经典的 <b>Selinger 优化器</b>（System R，1979）用<b>动态规划</b>求解：先算出每张表的最佳访问方式，再算每两张表的最佳连接方式，再到每三张表……每个表子集只保留最便宜的计划。</div>
+<div class="viz" id="viz-order">
+  <p class="viz-title">四张表的所有左深连接顺序</p>
+  <p class="viz-hint">orders（100 万行）连接 customers、products、dates，三张维度表先按条件过滤。点击左侧的一个顺序，右侧显示它的计划树。代价 = 所有中间结果行数之和。</p>
+</div>
+<p>n 张表的左深连接顺序有 n! 种，10 张表就是 360 万种；动态规划只需考虑 2ⁿ 个子集（10 张表约 1000 个），所以优化器能在毫秒级完成。表再多时（例如几十张表），PostgreSQL 会切换到遗传算法等启发式搜索。另一个常用的启发式规则是<b>避免笛卡尔积</b>：只考虑之间有连接条件的表——不过上面的例子也说明，两张很小的表做笛卡尔积有时反而是最好的选择。</p>
+</section>
+
+<section class="sec">
+<h2>读懂 EXPLAIN</h2>
+<div class="key">几乎所有数据库都提供 <b>EXPLAIN</b> 命令显示优化器选中的计划，<b>EXPLAIN ANALYZE</b> 还会真正执行一遍，在每个节点旁标出实际的行数和耗时。阅读方法：计划是一棵树，缩进越深越先执行，从最内层的叶子向外读；重点比较每个节点的<b>估计行数</b>和<b>实际行数</b>——相差几十倍的地方，通常就是计划出错的根源。</div>
+<div class="viz" id="viz-explain">
+  <p class="viz-title">两份 PostgreSQL 执行计划</p>
+  <p class="viz-hint">点击计划下方的按钮逐个查看节点。第二份计划执行前刚批量导入了 5 万条 12 月的新订单，但统计信息还没有更新。</p>
+</div>
+<p>SQLite 的输出更简洁。<code>query_plan.py</code> 在 (category, value) 上建了复合索引，<code>EXPLAIN QUERY PLAN</code> 会显示类似 <code>SEARCH records USING COVERING INDEX records_category_value (category=? AND value&gt;?)</code> 的一行：SEARCH 表示用索引定位（SCAN 则是全表扫描），COVERING 表示不必回表，括号里是索引使用的条件。养成习惯：写完一条重要的查询，先看一眼它的执行计划。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>处理流程</b>解析 → 绑定 → 重写 → 优化 → 执行；执行常用迭代器模型。</div>
+  <div><b>关系代数</b>σ π ⋈ × ∪ − γ；等价变换让优化器改写查询树。</div>
+  <div><b>谓词下推</b>尽早过滤、尽早丢列，几乎总是有益的。</div>
+  <div><b>扫描选择</b>选择率低走索引，高则顺序扫描；随机读代价和数据相关度决定分界点。</div>
+  <div><b>连接算法</b>嵌套循环（有索引时很快）、哈希连接（等值）、排序归并（已有序时划算）。</div>
+  <div><b>代价估计</b>统计信息 + 直方图估计行数；独立性假设在相关列上会严重低估。</div>
+  <div><b>连接顺序</b>中间结果大小相差数量级；动态规划按子集求最优。</div>
+  <div><b>EXPLAIN</b>从内向外读；对比估计行数与实际行数，找出估错的地方。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>把查询 <code>SELECT c.name FROM customers c JOIN orders o ON c.id = o.customer_id WHERE o.amount &gt; 1000 AND c.city = 'Hangzhou'</code> 写成关系代数表达式，然后应用谓词下推。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>原始：π<sub>c.name</sub>(σ<sub>amount &gt; 1000 ∧ city = 'Hangzhou'</sub>(customers ⋈<sub>c.id = o.customer_id</sub> orders))。两个条件各只涉及一张表，拆开后分别下推：π<sub>c.name</sub>(σ<sub>city = 'Hangzhou'</sub>(customers) ⋈ σ<sub>amount &gt; 1000</sub>(orders))。进一步做投影下推，customers 只需保留 id 和 name，orders 只需保留 customer_id。</div></details></li>
+  <li><p>一张表 100 万行、1 万页，在某列上有一个非聚簇索引（树高 3），随机读一页的代价是顺序读的 4 倍。选择率超过多少时，全表扫描比索引扫描便宜？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>全表扫描代价 10,000。索引扫描约 3 + 1,000,000 × s × 4（每个命中的行一次随机读）。令两者相等：s ≈ 10,000 / 4,000,000 = 0.25%。也就是说，只要条件命中超过约 2,500 行，全表扫描就更便宜——比很多人的直觉低得多。</div></details></li>
+  <li><p>块嵌套循环连接：R 有 1000 页，S 有 500 页，缓冲池有 102 页（留 1 页给内表、1 页给输出）。分别以 R、S 为外表，代价各是多少？由此得出什么规律？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>每次把外表的 100 页读入内存，再扫描一遍内表。R 作外表：1000 + ⌈1000/100⌉ × 500 = 1000 + 5000 = 6000。S 作外表：500 + ⌈500/100⌉ × 1000 = 500 + 5000 = 5500。规律：较小的表作外表更好；而如果外表能整个放进内存（B ≥ 外表页数 + 2），代价降到 M + N，只需各读一遍。</div></details></li>
+  <li><p>什么情况下优化器会选择排序归并连接而不是哈希连接？什么连接条件下哈希连接根本不能用？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>排序归并更划算的情况：两个输入已经按连接键有序（例如都来自连接键上的 B+ 树索引扫描，或下层已经排过序）；查询本身要求按连接键 ORDER BY，排序的结果可以复用；内存很小而哈希表会大量溢出。哈希连接只能处理等值条件，对于 <code>a.x &lt; b.y</code>、<code>BETWEEN</code> 这样的不等值连接，相等的键才会落进同一个桶这一前提不成立，只能用嵌套循环或排序后做范围归并。</div></details></li>
+  <li><p>表 users 有 100 万行，<code>country</code> 有 100 个不同的值，<code>language</code> 有 50 个不同的值。按独立性和均匀分布假设，<code>WHERE country = 'CN' AND language = 'zh'</code> 估计返回多少行？实际上可能是多少？估错会导致什么后果？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>估计：1,000,000 × 1/100 × 1/50 = 200 行。实际上 country 和 language 高度相关，而且 CN 可能远比平均更常见（例如占 30%），其中绝大多数的语言是 zh，真实结果可能是 25 万行——低估 1000 倍以上。后果：优化器以为结果很小，会选择索引嵌套循环，对 25 万行各做一次索引查找；或者把这个结果放在连接顺序的最前面并用它建哈希表。修正方法：收集最常见值统计（解决偏斜），对相关列建立多列统计信息（解决独立性假设），然后重新 ANALYZE。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/query_plan.py">query_plan.py</a> <span class="muted">— 在复合索引上查询，并取出 SQLite 的 EXPLAIN QUERY PLAN</span></li>
+  <li><a href="代码示例/hash_join_model.py">hash_join_model.py</a> <span class="muted">— 哈希连接的建表与探测，与嵌套循环的结果对照</span></li>
+  <li><b>延伸</b> <span class="muted">— Selinger 等, <i>Access Path Selection in a Relational Database Management System</i>（1979，查询优化的奠基论文）；Leis 等, <i>How Good Are Query Optimizers, Really?</i>（2015，基数估计误差的实证研究）；PostgreSQL 文档 “Using EXPLAIN”；CMU 15-445 第 10–15 讲。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 206,
+    groups: [{ x: 8, y: 10, w: 414, h: 88, label: "逻辑表示" }, { x: 430, y: 10, w: 422, h: 88, label: "物理算子" }, { x: 214, y: 108, w: 638, h: 88, label: "优化器" }],
+    nodes: [
+      { s: 1, x: 110, y: 62, t: "从 SQL 到执行计划", w: 170 },
+      { s: 2, x: 315, y: 62, t: "关系代数", w: 170, cls: "accent" },
+      { s: 3, x: 535, y: 62, t: "全表还是走索引", w: 170 },
+      { s: 4, x: 745, y: 62, t: "连接算法", w: 170, cls: "accent" },
+      { s: 5, x: 745, y: 160, t: "代价估计", w: 170, cls: "accent" },
+      { s: 6, x: 535, y: 160, t: "连接顺序", w: 170 },
+      { s: 7, x: 315, y: 160, t: "读懂 EXPLAIN", w: 170 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 4, b: 5 }, { a: 5, b: 6 }, { a: 6, b: 7 }]
+  });
+  const fmtN = n => n >= 1e6 ? (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + "M" : n >= 1e4 ? Math.round(n / 1e3) + "K" : Math.round(n).toLocaleString();
+  const sup = e => "10" + String(e).split("").map(c => c === "-" ? "⁻" : "⁰¹²³⁴⁵⁶⁷⁸⁹"[+c]).join("");
+
+  /* 4.1 流水线 */
+  (function () {
+    const host = V.$("#viz-pipe");
+    const svg = V.svg(host, 790, 70);
+    const art = V.h("div", { style: "margin-top:8px" }); host.appendChild(art);
+    const ST = ["解析", "绑定", "重写", "优化", "执行"];
+    const A = [
+      ["sql", `SELECT s.name, g.score
+FROM students s JOIN grades g ON s.id = g.student_id
+WHERE g.course = 'SQL' AND g.score > 70 + 10;`, "输入是一段文本。"],
+      [[["Select", "语法树的根：一条 SELECT 语句"], ["├─ targets: [s.name, g.score]", "要输出的列"], ["├─ from: Join(students AS s, grades AS g,", "FROM 子句：一个连接"], ["│          on: Eq(s.id, g.student_id))", ""], ["└─ where: And(Eq(g.course, 'SQL'),", "WHERE 子句：两个条件的与"], ["              Gt(g.score, Add(70, 10)))", "70 + 10 还没有算"]],
+        "<b>解析</b>：词法分析把文本切成单词，语法分析按 SQL 文法组织成一棵语法树。拼错关键字、少了括号的语法错误在这一步报告。此时还不知道 students 是不是真的有一张表。"],
+      [[["s → students(id INTEGER, name TEXT, major TEXT)", "别名 s 绑定到表 students"], ["g → grades(student_id INTEGER, course TEXT, score INTEGER)", "别名 g 绑定到表 grades"], ["s.name → students.name : TEXT", "列存在"], ["s.id = g.student_id : INTEGER = INTEGER", "✓ 类型匹配"], ["g.course = 'SQL' : TEXT = TEXT", "✓ 类型匹配"]],
+        "<b>绑定</b>（语义分析）：查系统目录，把每个名字绑定到具体的表和列，检查类型是否匹配、当前用户有没有权限。写错列名会在这一步报 “no such column”。"],
+      [[["g.score > 70 + 10   ⇒   g.score > 80", "常量折叠"], ["σ[course='SQL' ∧ score>80](s ⋈ g)", "条件只涉及 g"], ["⇒   s ⋈ σ[course='SQL' ∧ score>80](g)", "谓词下推（下一节）"]],
+        "<b>重写</b>：应用总是有益的规则——常量折叠、展开视图、把子查询改写成连接、谓词下推。结果是一棵逻辑计划树。"],
+      [[["Hash Join (s.id = g.student_id)", "估计 2,000 行"], ["├─ Seq Scan on students s", "估计 1,000 行，小表用来建哈希表"], ["└─ Index Scan on grades g using idx_course_score", "估计 2,000 行"], ["     Index Cond: course = 'SQL' AND score > 80", "用索引直接定位"]],
+        "<b>优化</b>：为每个逻辑运算选择物理算法（哈希连接还是嵌套循环？索引扫描还是顺序扫描？），决定连接顺序，用统计信息估计每个候选计划的代价，选出最便宜的物理计划。"],
+      [[["HashJoin.open()", "初始化"], ["  SeqScan(students).next() × 1000", "读完 students 建哈希表（阻塞）"], ["HashJoin.next()", "上层要一行"], ["  IndexScan(grades).next() → (3, 'SQL', 92)", "从索引取出一行"], ["  probe(id = 3) → 'Bo'", "查哈希表，匹配"], ["  return ('Bo', 92)", "交给客户端"], ["… until IndexScan returns EOF", "重复，直到输入耗尽"]],
+        "<b>执行</b>：执行器按迭代器模型驱动计划树，结果一行行流向客户端。哈希连接必须先读完 students 建好哈希表（阻塞），之后 grades 的每一行都能立即产出结果。"]
+    ];
+    function annot(rows) {
+      const g = V.h("div", { style: "display:grid;grid-template-columns:max-content 1fr;gap:2px 22px;background:var(--code-bg);border:1px solid var(--border);border-radius:9px;padding:10px 14px;overflow-x:auto;align-items:baseline" });
+      rows.forEach(([c, n]) => {
+        const a = V.h("span", { style: "font:13px/1.75 var(--mono);white-space:pre;color:var(--code-text)" }); a.textContent = c;
+        const b = V.h("span", { style: "font-size:13px;color:var(--text-3)" }); b.textContent = n;
+        g.appendChild(a); g.appendChild(b);
+      });
+      art.appendChild(g);
+    }
+    V.stepper(host, { steps: A.map(a => ({ text: a[a.length - 1] })), auto: 2400, render(S, i) {
+      V.clear(svg);
+      ["SQL 文本"].concat(ST).forEach((t, k) => {
+        V.box(svg, 8 + k * 131, 14, 112, 40, { label: t, cls: k === i ? "hl" : k < i ? "ok" : "fill", labelCls: "sm b" });
+        if (k < ST.length) V.arrow(svg, 122 + k * 131, 34, 137 + k * 131, 34, { cls: k < i ? "ok" : "" });
+      });
+      V.clear(art);
+      if (A[i][0] === "sql") V.codeView(art, A[i][1], "sql");
+      else annot(A[i][0]);
+    } });
+  })();
+
+  /* 4.2 关系代数树 */
+  (function () {
+    const host = V.$("#viz-ra");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 300);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let k = "orig";
+    V.seg(row, [["orig", "原始的树"], ["push", "谓词下推"], ["proj", "再做投影下推"]], k, v => { k = v; draw(); });
+    function node(x, y, label, cls, w) { V.box(svg, x - (w || 150) / 2, y - 18, w || 150, 36, { label, cls: cls || "violet", labelCls: "sm b" }); }
+    function edge(x1, y1, x2, y2, t, lx, ly, anchor, hot) { V.line(svg, x1, y1, x2, y2, hot ? "hl" : ""); V.text(svg, lx, ly, t, "xs b" + (hot ? " hl" : ""), anchor || "start"); }
+    function draw() {
+      V.clear(svg);
+      const P = k === "proj";
+      if (k === "orig") {
+        node(395, 30, "π name, score");
+        node(395, 100, "σ course='SQL' ∧ score>80", "violet", 230);
+        node(395, 170, "⋈ s.id = g.student_id");
+        node(250, 260, "students s", "info", 130); node(540, 260, "grades g", "info", 130);
+        edge(395, 48, 395, 82, "2,000 行", 405, 66);
+        edge(395, 118, 395, 152, "100,000 行", 405, 136, "start", true);
+        edge(375, 188, 260, 242, "1,000 行", 306, 222, "end");
+        edge(415, 188, 530, 242, "100,000 行", 484, 222, "start");
+      } else {
+        node(395, 30, "π name, score");
+        node(395, 110, "⋈ s.id = g.student_id");
+        node(560, 190, "σ course='SQL' ∧ score>80", "violet", 230);
+        node(230, 260, P ? "students（只读 id, name）" : "students s", "info", P ? 200 : 130);
+        node(560, 270, P ? "grades（只读 student_id, course, score）" : "grades g", "info", P ? 280 : 130);
+        edge(395, 48, 395, 92, "2,000 行", 405, 70);
+        edge(375, 128, 240, 242, "1,000 行" + (P ? " × 2 列" : ""), 296, 185, "end");
+        edge(415, 128, 540, 172, "2,000 行" + (P ? " × 2 列" : ""), 490, 138, "start", true);
+        edge(560, 208, 560, 252, "100,000 行" + (P ? " × 3 列" : ""), 570, 232);
+      }
+      out.innerHTML = { orig: "按 SQL 字面翻译：先连接，再过滤，再投影。连接要处理 grades 的全部 100,000 行，产生 100,000 行中间结果（橙色），然后才被过滤掉 98%。<br>π<sub>name,score</sub>(σ<sub>course='SQL' ∧ score&gt;80</sub>(students ⋈ grades))",
+        push: "条件只涉及 grades，把 σ 推到连接下方：先过滤，连接只需处理 2,000 行。结果完全相同，连接的输入少了 98%。<br>π<sub>name,score</sub>(students ⋈ σ<sub>course='SQL' ∧ score&gt;80</sub>(grades))",
+        proj: "再把投影推下去：扫描时只取后面用得到的列——students 只要 id、name；grades 只要 student_id、course、score，而 course 过滤完就没用了，送进连接的每行只剩 2 列。行数不变，但每行变窄，哈希表更小、内存更省；对列存储来说，没用到的列根本不用读。" }[k];
+    }
+    draw();
+  })();
+
+  /* 4.3 扫描代价 */
+  (function () {
+    const host = V.$("#viz-scan");
+    const row = V.controls(host);
+    let rc = 4, corr = "no";
+    V.slider(row, "随机读代价", 1, 10, rc, 0.5, v => { rc = v; draw(); }, v => v + " 倍");
+    V.seg(row, [["no", "索引顺序与物理顺序无关"], ["yes", "高度相关（聚簇）"]], corr, v => { corr = v; draw(); });
+    const pct = v => { const p = v * 100; return (p >= 1 ? +p.toPrecision(3) : +p.toPrecision(2)) + "%"; };
+    const ch = V.chart(host, { w: 790, h: 300, margin: { r: 20 }, endLabels: false, x: { log: true, min: 1e-6, max: 1, label: "选择率（命中行占全表的比例）", name: "选择率", fmt: pct, tipFmt: pct }, y: { log: true, min: 1, max: 1e7, label: "代价（顺序读一页 = 1）", fmt: v => sup(Math.round(Math.log10(v))), tipFmt: v => Math.round(v).toLocaleString() } });
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function draw() {
+      const N = 1e6, P = 1e4, xs = V.range(61).map(i => 10 ** (-6 + i * 0.1));
+      const idx = s => corr === "no" ? 3 * rc + s * N * rc : 3 * rc + Math.max(1, s * P);
+      ch.update([{ name: "顺序扫描", slot: 2, pts: xs.map(s => [s, P]) }, { name: "索引扫描", slot: 1, pts: xs.map(s => [s, idx(s)]) }]);
+      const cross = corr === "no" ? (P - 3 * rc) / (N * rc) : null;
+      if (cross) V.line(ch.gData, ch.fx(cross), ch.fy(1), ch.fx(cross), ch.fy(1e7), "thin dash");
+      out.innerHTML = corr === "no" ? `分界点约在选择率 <b>${pct(cross)}</b>，也就是命中约 ${Math.round(cross * N).toLocaleString()} 行。低于它走索引，高于它全表扫描。随机读越贵（机械硬盘），分界点越低；SSD 上随机读便宜，分界点右移。`
+        : "索引顺序与物理顺序一致时，命中的行挤在连续的页里，索引扫描读的页数约等于选择率 × 总页数，几乎在任何选择率下都不比顺序扫描差。";
+    }
+    draw();
+  })();
+
+  /* 4.4 连接算法 */
+  (function () {
+    const host = V.$("#viz-join");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 232);
+    const R = [[1, "Lin"], [2, "Mei"], [3, "Bo"]], S0 = [[3, 70], [1, 80], [2, 95], [4, 60], [1, 90]];
+    let alg = "hash";
+    function steps() {
+      const st = [];
+      if (alg === "nlj") {
+        let c = 0, outp = [];
+        R.forEach((r, i) => S0.forEach((s, j) => { c++; const m = r[0] === s[0]; if (m) outp = outp.concat([[r[1], s[1]]]); st.push({ ri: i, sj: j, c, outp: outp.slice(), m, text: `外表第 ${i + 1} 行 id=${r[0]}，与内表第 ${j + 1} 行 student_id=${s[0]} 比较：${m ? "<b>匹配</b>，输出 (" + r[1] + ", " + s[1] + ")" : "不匹配"}。` + (c === 15 ? " 共比较 3 × 5 = <b>15</b> 次：外表每一行都要把内表完整扫一遍。" : "") }); }));
+      } else if (alg === "hash") {
+        const H = [[], []];
+        R.forEach((r, i) => { H[r[0] % 2].push(r); st.push({ phase: "build", ri: i, H: H.map(b => b.slice()), c: 0, outp: [], text: `<b>建表阶段</b>：读 students 第 ${i + 1} 行，h(${r[0]}) = ${r[0]} mod 2 = ${r[0] % 2}，放入桶 ${r[0] % 2}。` }); });
+        let c = 0, outp = [];
+        S0.forEach((s, j) => { const b = H[s[0] % 2]; const m = b.filter(r => r[0] === s[0]); c += b.length; m.forEach(r => outp.push([r[1], s[1]])); st.push({ phase: "probe", sj: j, bk: s[0] % 2, H, c, outp: outp.slice(), m: m.length > 0, text: `<b>探测阶段</b>：grades 第 ${j + 1} 行 student_id=${s[0]}，h = ${s[0] % 2}，只和桶 ${s[0] % 2} 里的 ${b.length} 个键比较：` + (m.length ? `匹配 ${m[0][1]}，输出。` : "没有匹配。") + (j === S0.length - 1 ? ` 探测共比较 <b>${c}</b> 次。建表和探测都只扫描一遍各自的输入。` : "") }); });
+      } else {
+        const S = S0.slice().sort((a, b) => a[0] - b[0]);
+        st.push({ sorted: true, S, i: -1, j: -1, c: 0, outp: [], text: "<b>排序阶段</b>：把两张表都按连接键排好序（students 本来就按 id 有序）。真实数据量下，这一步可能需要外部排序。" });
+        let i = 0, j = 0, c = 0, outp = [];
+        while (i < R.length && j < S.length) {
+          c++;
+          const a = R[i][0], b = S[j][0];
+          if (a === b) { outp.push([R[i][1], S[j][1]]); st.push({ sorted: true, S, i, j, c, outp: outp.slice(), m: true, text: `${a} = ${b}：<b>匹配</b>，输出 (${R[i][1]}, ${S[j][1]})，内表指针前进（内表可能还有同样的键）。` }); j++; }
+          else if (a < b) { st.push({ sorted: true, S, i, j, c, outp: outp.slice(), text: `${a} &lt; ${b}：外表的键较小，外表指针前进。` }); i++; }
+          else { st.push({ sorted: true, S, i, j, c, outp: outp.slice(), text: `${a} &gt; ${b}：内表的键较小，内表指针前进。` }); j++; }
+        }
+        st[st.length - 1].text += ` 归并共比较 <b>${c}</b> 次，两边各只扫描一遍。`;
+      }
+      return st;
+    }
+    const lst = (x, title, rows, fmt, cls) => { V.text(svg, x + 65, 14, title, "xs b mute"); rows.forEach((r, k) => V.box(svg, x, 26 + k * 40, 130, 32, { label: fmt(r), cls: cls(k) || "fill", labelCls: "sm mono" })); };
+    const st = V.stepper(host, { steps: steps(), auto: 900, render(T, idx) {
+      V.clear(svg);
+      const Sx = T.sorted ? T.S : S0;
+      lst(20, "students（外表 / 建表）", R, r => "id=" + r[0] + " " + r[1], k => (alg === "nlj" && k === T.ri) || (alg === "hash" && T.phase === "build" && k === T.ri) || (alg === "merge" && k === T.i) ? "hl" : "info");
+      lst(640, "grades（内表 / 探测）", Sx, s => "sid=" + s[0] + " " + s[1], k => (alg === "nlj" && k === T.sj) || (alg === "hash" && T.phase === "probe" && k === T.sj) || (alg === "merge" && k === T.j) ? (T.m ? "ok" : "hl") : "violet");
+      if (alg === "hash" && T.H) {
+        V.text(svg, 290, 14, "哈希表（在内存中）", "xs b mute");
+        T.H.forEach((b, k) => { V.box(svg, 200, 26 + k * 70, 60, 56, { label: "桶 " + k, cls: T.bk === k && T.phase === "probe" ? "hl" : "yellow", labelCls: "xs b" }); b.forEach((r, q) => V.box(svg, 270 + q * 70, 34 + k * 70, 62, 40, { label: "id=" + r[0], cls: "info", labelCls: "xs mono" })); });
+      } else {
+        if (alg === "nlj") ["for r in students:", "  for s in grades:", "    if r.id == s.sid:", "      emit(r, s)"].forEach((t, q) => V.text(svg, 196, 44 + q * 22, t.replace(/ /g, "\u00a0"), "sm mono", "start"));
+        else V.text(svg, 300, 110, "两个指针同步向前，各扫一遍", "sm mute", "middle");
+      }
+      V.text(svg, 300, 200, "比较次数：" + T.c, "lg b");
+      V.text(svg, 520, 14, "输出", "xs b mute");
+      T.outp.forEach((o, k) => V.box(svg, 470, 26 + k * 36, 100, 28, { label: o[0] + ", " + o[1], cls: "ok", labelCls: "xs mono" }));
+    } });
+    V.seg(row, [["nlj", "嵌套循环"], ["hash", "哈希连接"], ["merge", "排序归并"]], alg, v => { alg = v; st.setSteps(steps(), 0); });
+  })();
+
+  /* 4.4b 连接代价计算器 */
+  (function () {
+    const host = V.$("#viz-jcost");
+    const row = V.controls(host);
+    let M = 1000, N = 500, B = 100;
+    V.slider(row, "M", 100, 10000, M, 100, v => { M = v; draw(); }, v => v + " 页");
+    V.slider(row, "N", 100, 10000, N, 100, v => { N = v; draw(); }, v => v + " 页");
+    V.slider(row, "B", 3, 2000, B, 1, v => { B = v; draw(); }, v => v + " 页");
+    const svg = V.svg(host, 790, 236);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function draw() {
+      V.clear(svg);
+      const small = Math.min(M, N), big = Math.max(M, N);
+      const C = [
+        ["逐行嵌套循环", M + 100 * M * N, "M + (100M) × N：外表每一行扫一遍内表"],
+        ["块嵌套循环", small + Math.ceil(small / Math.max(1, B - 2)) * big, "小表作外表，每次装入 B − 2 页"],
+        ["索引嵌套循环", M + 100 * M * 4, "外表每行在内表索引上查一次（约 4 页）"],
+        ["排序归并", B >= Math.sqrt(big) ? 3 * (M + N) : 5 * (M + N), B >= Math.sqrt(big) ? "两趟外部排序 + 归并 ≈ 3(M + N)" : "内存太小，排序要多一趟 ≈ 5(M + N)"],
+        ["哈希连接", B >= small + 2 ? M + N : B >= Math.sqrt(small) ? 3 * (M + N) : 5 * (M + N), B >= small + 2 ? "小表整个放进内存：M + N" : "Grace 哈希：先分区再连接 ≈ 3(M + N)"]
+      ];
+      const lo = 2, hi = 11, X0 = 130, W = 520, fx = v => X0 + (Math.log10(Math.max(v, 100)) - lo) / (hi - lo) * W;
+      for (let e = lo; e <= hi; e++) { V.s("line", { x1: fx(10 ** e), y1: 8, x2: fx(10 ** e), y2: 196, cls: "v-grid" }, svg); V.text(svg, fx(10 ** e), 210, sup(e), "xs mono mute"); }
+      const best = Math.min(...C.map(c => c[1]));
+      C.forEach(([n, v, d], i) => {
+        const y = 14 + i * 37;
+        V.text(svg, X0 - 10, y + 12, n, "sm b", "end");
+        V.rect(svg, X0, y, Math.max(3, fx(v) - X0), 24, v === best ? "ok" : "info", 4);
+        V.text(svg, fx(v) + 6, y + 12, Math.round(v).toLocaleString(), "xs mono b", "start");
+      });
+      V.text(svg, X0 + W / 2, 228, "I/O 页数（对数刻度）", "xs mute");
+      out.innerHTML = C.map(c => `<b>${c[0]}</b>：${c[2]}`).join("；") + "。";
+    }
+    draw();
+  })();
+
+  /* 4.5 直方图 */
+  (function () {
+    const host = V.$("#viz-hist");
+    const row = V.controls(host);
+    let lo = 0, hi = 10, kind = "ed";
+    const sLo = V.slider(row, "下界", 0, 99, lo, 1, v => { lo = v; if (hi <= lo) hi = lo + 1; draw(); });
+    const sHi = V.slider(row, "上界", 1, 100, hi, 1, v => { hi = v; if (lo >= hi) lo = hi - 1; draw(); });
+    V.seg(row, [["ew", "等宽直方图"], ["ed", "等深直方图"]], kind, v => { kind = v; draw(); });
+    const svg = V.svg(host, 790, 250);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    // 偏斜分布：大部分订单金额集中在低端
+    const r = (s => () => { s = (s * 16807) % 2147483647; return s / 2147483647; })(97);
+    const vals = V.range(10000).map(() => Math.min(99.99, 100 * Math.pow(r(), 2.5))).sort((a, b) => a - b);
+    const bins = V.range(100).map(i => vals.filter(v => v >= i && v < i + 1).length);
+    const ewB = V.range(5).map(i => ({ a: i * 20, b: (i + 1) * 20, n: vals.filter(v => v >= i * 20 && v < (i + 1) * 20).length }));
+    const edB = V.range(5).map(i => ({ a: i === 0 ? 0 : vals[i * 2000], b: i === 4 ? 100 : vals[(i + 1) * 2000], n: 2000 }));
+    const est = H => H.reduce((s, h) => s + (h.b > h.a ? h.n * Math.max(0, Math.min(hi, h.b) - Math.max(lo, h.a)) / (h.b - h.a) : 0), 0);
+    function draw() {
+      V.clear(svg);
+      const X0 = 50, W = 720, Y0 = 200, TOP = 26, CAP = 700;
+      const fx = v => X0 + v / 100 * W, fy = c => Y0 - Math.min(c, CAP) / CAP * (Y0 - TOP);
+      V.s("rect", { x: fx(lo), y: TOP - 10, width: fx(hi) - fx(lo), height: Y0 - TOP + 10, style: "fill:var(--hl-soft)" }, svg);
+      bins.forEach((c, i) => V.rect(svg, fx(i) + 0.5, fy(c), W / 100 - 1, Y0 - fy(c), "fill", 0));
+      bins.forEach((c, i) => { if (c > CAP) V.text(svg, fx(i) + 12, TOP + 4, "↑ " + c + "（截断）", "xs mute", "start"); });
+      const H = kind === "ew" ? ewB : edB;
+      H.forEach(h => { const d = h.n / (h.b - h.a); V.s("rect", { x: fx(h.a), y: fy(d), width: fx(h.b) - fx(h.a), height: Y0 - fy(d), style: "fill:none;stroke:var(--accent);stroke-width:2" }, svg); });
+      V.line(svg, X0, Y0, X0 + W, Y0);
+      [0, 20, 40, 60, 80, 100].forEach(v => V.text(svg, fx(v), Y0 + 14, v, "xs mono mute"));
+      V.text(svg, X0 + W / 2, Y0 + 36, "订单金额（每个灰色柱宽 1，高度为落在其中的订单数）", "xs mute");
+      V.text(svg, X0 + W, TOP + 4, "灰色：真实分布　蓝框：" + (kind === "ew" ? "等宽" : "等深") + "直方图的 5 个桶（桶内假设均匀）", "xs mute", "end");
+      const actual = vals.filter(v => v >= lo && v < hi).length, uni = 10000 * (hi - lo) / 100, e = est(H);
+      const err = x => { const f = Math.max(x, 1) / Math.max(actual, 1); return f > 1.15 ? "高估 " + f.toFixed(1) + " 倍" : f < 1 / 1.15 ? "低估 " + (1 / f).toFixed(1) + " 倍" : "误差在 15% 以内"; };
+      out.innerHTML = `条件 ${lo} ≤ 金额 &lt; ${hi}：真实 <b>${actual}</b> 行。只知道最小值和最大值、假设均匀分布：估计 ${Math.round(uni)} 行（${err(uni)}）。${kind === "ew" ? "等宽" : "等深"}直方图：估计 <b>${Math.round(e)}</b> 行（${err(e)}）。` + (kind === "ew" ? "等宽直方图的每个桶覆盖相同的值域，数据密集的低端只有一个桶，桶内的偏斜看不出来。" : "等深直方图的每个桶装相同数量（2000 个）的值，数据密集的地方桶就窄，所以精度高。PostgreSQL、Oracle 等都使用等深直方图。");
+    }
+    draw();
+  })();
+
+  /* 4.6 连接顺序 */
+  (function () {
+    const host = V.$("#viz-order");
+    const [L, Rr] = V.grid2(host, null, null, "1.15fr 0.85fr");
+    const svg = V.svg(L, 450, 330), tsvg = V.svg(Rr, 330, 330);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const T = { o: ["orders", 1e6], c: ["σ customers", 100], p: ["σ products", 100], d: ["σ dates", 30] };
+    const SEL = { oc: 1e-4, op: 1e-3, od: 1 / 365 };
+    const size = set => { let s = set.reduce((a, t) => a * T[t][1], 1); Object.keys(SEL).forEach(e => { if (set.includes(e[0]) && set.includes(e[1])) s *= SEL[e]; }); return s; };
+    const perms = []; (function P(pre, rest) { if (!rest.length) { perms.push(pre); return; } rest.forEach((t, i) => P(pre.concat(t), rest.slice(0, i).concat(rest.slice(i + 1)))); })([], ["o", "c", "p", "d"]);
+    const seen = new Set(), orders = [];
+    perms.forEach(p => {
+      const key = [p[0], p[1]].sort().join("") + p[2] + p[3];
+      if (seen.has(key)) return; seen.add(key);
+      const s2 = size(p.slice(0, 2)), s3 = size(p.slice(0, 3));
+      orders.push({ p, s2, s3, cost: s2 + s3, cross: !p.slice(0, 2).includes("o"), cross3: !p.slice(0, 3).includes("o") });
+    });
+    orders.sort((a, b) => a.cost - b.cost);
+    let sel = 0;
+    const lbl = p => p.map(t => ({ o: "O", c: "C", p: "P", d: "D" })[t]);
+    function draw() {
+      V.clear(svg); V.clear(tsvg);
+      const X0 = 96, W = 300, lo = 2, hi = 6, fx = v => X0 + (Math.log10(Math.max(v, 100)) - lo) / (hi - lo) * W;
+      for (let e = lo; e <= hi; e++) { V.s("line", { x1: fx(10 ** e), y1: 4, x2: fx(10 ** e), y2: 300, cls: "v-grid" }, svg); V.text(svg, fx(10 ** e), 314, sup(e), "xs mono mute"); }
+      orders.forEach((o, i) => {
+        const y = 6 + i * 24.5, g = V.s("g", { cls: "v-click" }, svg);
+        V.s("rect", { x: 0, y: y - 2, width: 450, height: 23, rx: 4, style: i === sel ? "fill:var(--hl-soft);stroke:var(--hl);stroke-width:1.5" : "fill:transparent" }, g);
+        V.text(g, X0 - 8, y + 10, "((" + lbl(o.p).slice(0, 2).join("⋈") + ")⋈" + lbl(o.p)[2] + ")⋈" + lbl(o.p)[3], "xs mono b", "end");
+        V.rect(g, X0, y + 2, Math.max(3, fx(o.cost) - X0), 15, i === 0 ? "ok" : o.cross || o.cross3 ? "bad" : "info", 3);
+        V.text(g, fx(o.cost) + 5, y + 10, fmtN(o.cost), "xs mono", "start");
+        g.addEventListener("click", () => { sel = i; draw(); });
+      });
+      V.text(svg, X0 + W / 2, 328, "中间结果行数之和（对数刻度）", "xs mute");
+      const o = orders[sel], P = o.p;
+      const nd = (x, y, t, n, cls, w) => { V.box(tsvg, x - (w || 120) / 2, y - 16, w || 120, 32, { label: t, sub: n, cls, labelCls: "xs b", subCls: "xs" }); };
+      nd(170, 30, "⋈", fmtN(size(P)) + " 行（结果）", "violet", 130);
+      nd(110, 110, "⋈", fmtN(o.s3) + " 行", o.cross3 ? "bad" : "yellow", 110);
+      nd(65, 190, "⋈", fmtN(o.s2) + " 行", o.cross ? "bad" : "yellow", 110);
+      nd(275, 110, T[P[3]][0], fmtN(T[P[3]][1]) + " 行", "info", 100);
+      nd(220, 190, T[P[2]][0], fmtN(T[P[2]][1]) + " 行", "info", 100);
+      nd(55, 270, T[P[0]][0], fmtN(T[P[0]][1]) + " 行", "info", 100);
+      nd(170, 270, T[P[1]][0], fmtN(T[P[1]][1]) + " 行", "info", 100);
+      [[170, 46, 110, 94], [170, 46, 275, 94], [110, 126, 65, 174], [110, 126, 220, 174], [65, 206, 55, 254], [65, 206, 170, 254]].forEach(([a, b, c, d]) => V.line(tsvg, a, b, c, d));
+      V.text(tsvg, 165, 318, "O = orders，C/P/D = 过滤后的维度表", "xs mute");
+      const worst = orders[orders.length - 1].cost;
+      out.innerHTML = `选中的顺序：中间结果 ${fmtN(o.s2)} + ${fmtN(o.s3)} = <b>${fmtN(o.cost)}</b> 行${o.cross || o.cross3 ? "，其中包含没有连接条件的<b>笛卡尔积</b>（红色）" : ""}。最好的顺序（绿色）只有 ${fmtN(orders[0].cost)} 行，最差的 ${fmtN(worst)} 行，相差 ${Math.round(worst / orders[0].cost)} 倍。规律：先连接过滤得最狠的维度表，让中间结果尽快变小。`;
+    }
+    draw();
+  })();
+
+  /* 4.7 EXPLAIN */
+  (function () {
+    const host = V.$("#viz-explain");
+    const row = V.controls(host);
+    const box = V.h("div", {}); host.appendChild(box);
+    const btns = V.h("div", { style: "display:flex;flex-wrap:wrap;gap:6px;margin:8px 0" }); host.appendChild(btns);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const PL = {
+      good: { sql: `EXPLAIN ANALYZE
+SELECT c.name, o.amount
+FROM orders o JOIN customers c ON o.customer_id = c.id
+WHERE c.city = 'Hangzhou';`, plan: `Hash Join  (cost=36.50..2410.75 rows=980) (actual time=0.61..12.84 rows=1043 loops=1)
+  Hash Cond: (o.customer_id = c.id)
+  ->  Seq Scan on orders o  (cost=0.00..1890.00 rows=100000) (actual time=0.01..5.92 rows=100000 loops=1)
+  ->  Hash  (cost=35.25..35.25 rows=100) (actual time=0.55..0.55 rows=104 loops=1)
+        Buckets: 1024  Batches: 1  Memory Usage: 14kB
+        ->  Index Scan using idx_city on customers c  (cost=0.29..35.25 rows=100) (actual time=0.03..0.40 rows=104 loops=1)
+              Index Cond: (city = 'Hangzhou')
+Planning Time: 0.31 ms
+Execution Time: 13.10 ms`, nodes: [
+        [6, "Index Scan（最先执行）", "在 idx_city 索引上查找 city = 'Hangzhou' 的顾客。估计 100 行，实际 104 行：估计很准。cost=0.29..35.25 中，前一个数是返回第一行前的启动代价，后一个是返回全部行的总代价，单位是“顺序读一页”。"],
+        [4, "Hash", "把杭州的 104 位顾客装进内存中的哈希表：1024 个桶，只占 14 kB，1 个批次（Batches: 1）说明完全放得下内存，不需要写临时文件。这是一个阻塞算子。"],
+        [3, "Seq Scan on orders", "顺序扫描全部 10 万个订单。看起来很浪费？但杭州顾客的订单占 1%，散布在整张表里，按 0.25% 左右的分界点（第 3 节），全表扫描反而更便宜。"],
+        [1, "Hash Join（根）", "用每个订单的 customer_id 探测哈希表，匹配上的输出。估计 980 行、实际 1043 行。整个查询 13 ms，计划合理。"]
+      ] },
+      bad: { sql: `EXPLAIN ANALYZE
+SELECT c.name, o.amount
+FROM orders o JOIN customers c ON o.customer_id = c.id
+WHERE o.created_at > '2026-12-01';`, plan: `Nested Loop  (cost=0.71..16.75 rows=1) (actual time=0.05..2841.30 rows=50210 loops=1)
+  ->  Index Scan using idx_created on orders o  (cost=0.42..8.44 rows=1) (actual time=0.02..38.70 rows=50210 loops=1)
+        Index Cond: (created_at > '2026-12-01')
+  ->  Index Scan using customers_pkey on customers c  (cost=0.29..8.31 rows=1) (actual time=0.05..0.05 rows=1 loops=50210)
+        Index Cond: (id = o.customer_id)
+Planning Time: 0.28 ms
+Execution Time: 2860.42 ms`, nodes: [
+        [2, "Index Scan on orders", "<b>问题的根源</b>：估计 rows=1，实际 rows=50210，差了五万倍。统计信息是在批量导入之前收集的，优化器以为 12 月以后几乎没有订单。"],
+        [4, "Index Scan on customers（内层）", "loops=50210：这个节点被执行了 50210 次，每次都在主键索引上查一个顾客。单次只要 0.05 ms，乘以五万次就是两秒多。"],
+        [1, "Nested Loop（根）", "因为以为外层只有 1 行，优化器选择了索引嵌套循环——对 1 行来说这确实是最快的。但外层实际有 5 万行，总耗时 2.8 秒。修复：<code>ANALYZE orders;</code> 更新统计信息后，优化器会改选哈希连接，耗时降到几十毫秒。"]
+      ] }
+    };
+    let k = "good", cv;
+    function setK(v) {
+      k = v; V.clear(box); V.clear(btns);
+      V.codeView(box, PL[k].sql, "sql");
+      const p = V.h("div", { style: "margin-top:6px" }); box.appendChild(p);
+      cv = V.codeView(p, PL[k].plan, "text");
+      cv.el.style.fontSize = "12px";
+      PL[k].nodes.forEach(([ln, t, d], i) => V.button(btns, (i + 1) + ". " + t, () => show(i)));
+      show(0);
+    }
+    function show(i) {
+      const [ln, t, d] = PL[k].nodes[i];
+      cv.hl(ln, k === "bad" && i === 0 ? "bad" : "hl");
+      [...btns.children].forEach((b, j) => b.classList.toggle("primary", j === i));
+      out.innerHTML = d;
+    }
+    V.seg(row, [["good", "计划一：估计准确"], ["bad", "计划二：统计信息过期"]], k, setK);
+    setK(k);
+  })();
+});
+</script>
+</body>
+</html>

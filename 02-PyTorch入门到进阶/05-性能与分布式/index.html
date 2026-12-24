@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>性能与分布式 · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="05">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">阶段 05 · 规模</p>
+  <h1>性能与分布式</h1>
+  <p class="lead">阶段 04 的小 GPT 训练 3000 步要 3 分多钟。模型再大十倍、数据再多十倍，问题就不再是“结构对不对”，而是“算得够不够快、显存够不够用”。这一阶段先把一张 GPU 用好：搞清楚计算和显存花在了哪里，用 16 位浮点数；再学会测量，找到真正的瓶颈；最后让多张 GPU 一起训练，包括模型大到一张卡放不下的情况。</p>
+</header>
+
+<h2 id="map">阶段地图</h2>
+<p>三章是一条线：先用好一张卡，再找出这张卡上的浪费，最后扩到多张卡。第 1 章的显存账本（每个参数 16 字节）是第 3 章 ZeRO 的出发点；第 2 章的测量方法在多卡时同样要用。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">从一张卡到多张卡</p>
+  <p class="viz-hint">点击方框进入对应章节。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>阶段 03 的训练循环，阶段 04 第 3 章的小 GPT：本阶段的大部分实验都以它为“工作负载”，只是放大到 1135 万个参数。了解优化器 AdamW 每个参数要存哪些状态会有帮助，第 1 章会再讲一遍。</p></div>
+  <div><h4>学习环境</h4><p>第 1、2 章需要一块 NVIDIA GPU：本阶段的数字都来自一块 4 GB 显存的 RTX 3050 笔记本显卡，换一块卡数字会变，但规律不变。第 3 章的多卡部分用几个 CPU 进程（gloo 后端）模拟，一张卡也能跑；更大规模的部分用公式计算。</p></div>
+  <div><h4>学习方法</h4><p>这一阶段的核心习惯是“先测量，再优化”。每看到一个结论，先想一想它在你的卡上会不会成立，再运行对应的脚本验证。有几处实测结果和常见的经验说法不一致，书里照实写出来了，这正是要自己测的原因。</p></div>
+</div>
+
+<h2 id="code">配套代码</h2>
+<p>都在本阶段的 <a href="代码示例/">代码示例/</a> 目录下，在命令行里运行（例如 <code>python gpu_basics.py</code>）。大部分脚本加上 <code style="white-space:nowrap">--json data.json</code> 会把网页可视化用的数据另存一份。GPU 上的计时每次都会有小的波动。</p>
+<table>
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="代码示例/common.py">common.py</a></td><td>—</td><td>本阶段的公用部分：复用阶段 04 的 GPT 和语料，GPU 计时函数</td></tr>
+    <tr><td><a href="代码示例/gpu_basics.py">gpu_basics.py</a></td><td>1</td><td>CPU 与 GPU 的矩阵乘法、数据搬运、异步与计时、核函数启动开销</td></tr>
+    <tr><td><a href="代码示例/memory_ledger.py">memory_ledger.py</a></td><td>1</td><td>训练一步的显存账本、激活值按模块分类、批次大小的影响</td></tr>
+    <tr><td><a href="代码示例/float_formats.py">float_formats.py</a></td><td>1</td><td>三种浮点格式的范围和精度、累加误差、真实梯度在 FP16 里的下溢</td></tr>
+    <tr><td><a href="代码示例/amp_train.py">amp_train.py</a></td><td>1</td><td>不同精度的矩阵乘法速度；四种精度各训练 400 步</td></tr>
+    <tr><td><a href="代码示例/accum_ckpt.py">accum_ckpt.py</a></td><td>1</td><td>梯度累积的等价性；激活检查点的显存与用时</td></tr>
+    <tr><td><a href="代码示例/measure_first.py">measure_first.py</a></td><td>2</td><td>用 CUDA 事件分段计时；优化阶梯，每级只改一处</td></tr>
+    <tr><td><a href="代码示例/profile_step.py">profile_step.py</a></td><td>2</td><td>torch.profiler：按算子汇总、导出时间线、按类别和阶段统计核函数</td></tr>
+    <tr><td><a href="代码示例/dataloader_bench.py">dataloader_bench.py</a></td><td>2</td><td>只加载、只训练、一起跑；0、1、2、4 个工作进程</td></tr>
+    <tr><td><a href="代码示例/roofline.py">roofline.py</a></td><td>2</td><td>测峰值带宽和峰值算力；一组运算在屋顶线上的位置</td></tr>
+    <tr><td><a href="代码示例/fusion.py">fusion.py</a></td><td>2</td><td>手写 GELU 与融合核函数的显存读写；TorchDynamo 的计算图与图断开</td></tr>
+    <tr><td><a href="代码示例/allreduce_sim.py">allreduce_sim.py</a></td><td>3</td><td>用普通张量模拟 4 个工作者的环形 All-Reduce；两种做法的通信量</td></tr>
+    <tr><td><a href="代码示例/ddp_demo.py">ddp_demo.py</a></td><td>3</td><td>2 个进程跑 DDP：和单进程等价、DistributedSampler、no_sync、ZeroRedundancyOptimizer</td></tr>
+    <tr><td><a href="代码示例/tensor_parallel.py">tensor_parallel.py</a></td><td>3</td><td>2 个进程切开一个 MLP；流水线气泡的比例</td></tr>
+    <tr><td><a href="代码示例/parallel_math.py">parallel_math.py</a></td><td>3</td><td>DDP 和 ZeRO-1/2/3 的显存与通信量；同步一次梯度要多久</td></tr>
+  </tbody>
+</table>
+
+<h2 id="extras">学完之后</h2>
+<p>第 2 章的优化阶梯把一步训练从 205.5 ms 降到 75.3 ms，profiler 显示 GPU 有 97% 的时间在忙；第 3 章算过，7B 参数的模型光模型状态就要 112 GB，必须分到多张卡上。到这里，训练这一半已经完整了。阶段 06 讲训练好的模型怎样交付使用：导出成服务、量化压缩，以及大语言模型推理里时间和显存花在哪里，其中最重要的是 KV 缓存。</p>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ch = n => "chapter-0" + n + ".html";
+  V.diagram("#course-map", { w: 860, h: 270,
+    nodes: [
+      { id: "p", x: 85, y: 135, w: 140, h: 60, label: "阶段 04", sub: "小 GPT · 3 分钟", cls: "ghost" },
+      { id: "c1", x: 300, y: 62, w: 210, h: 66, label: "1 GPU 与混合精度", sub: "异步 · 显存账本 · BF16", href: ch(1), cls: "accent" },
+      { id: "c2", x: 300, y: 208, w: 210, h: 66, label: "2 性能分析与优化", sub: "Profiler · 屋顶线 · 算子融合", href: ch(2), cls: "accent" },
+      { id: "led", x: 560, y: 62, w: 200, h: 60, label: "显存账本", sub: "第 1 章 · 每个参数 16 字节", href: ch(1) + "#s4" },
+      { id: "c3", x: 560, y: 208, w: 200, h: 66, label: "3 分布式训练", sub: "DDP · ZeRO · 张量 / 流水线", href: ch(3), cls: "accent" },
+      { id: "n", x: 780, y: 208, w: 120, h: 60, label: "阶段 06", sub: "部署与推理", cls: "ghost" }
+    ],
+    edges: [{ a: "p", b: "c1" }, { a: "c1", b: "c2" }, { a: "c1", b: "led" }, { a: "led", b: "c3" }, { a: "c2", b: "c3" }, { a: "c3", b: "n", dash: true }]
+  });
+});
+</script>
+</body>
+</html>

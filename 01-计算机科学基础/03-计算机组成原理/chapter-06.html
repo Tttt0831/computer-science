@@ -1,0 +1,512 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 6 章 并行与加速器 · 计算机组成原理 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="03" data-chapter="6">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">计算机组成原理 · 第 6 章</p>
+  <h1>并行与加速器</h1>
+  <p class="lead">2005 年前后，单核 CPU 的主频停在了 3–4 GHz，再也没有大幅上涨。此后计算机变快的方式彻底改变了：一块芯片上放多个核、一条指令处理一组数据、把大规模数据并行交给 GPU 等专用加速器。这一章看这些并行硬件怎样工作，它们带来了哪些新问题，以及怎样判断一个程序的瓶颈在计算还是在数据搬运。</p>
+  <p class="question"><b>核心问题</b>单核不再变快之后，性能从哪里来？</p>
+  <div class="chips"><span class="chip">约 120 分钟</span><span class="chip">8 节</span><span class="chip">交互：功耗模型 · 多核结构 · MESI · 伪共享 · SIMD · 线程束分歧 · Roofline · 中断与 DMA</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>功耗墙与多核</h2>
+<div class="key">芯片的动态功耗约为 <b>P ≈ C × V² × f</b>（电容 × 电压² × 频率）。提高频率通常要同时提高电压，于是功耗大约随频率的<b>三次方</b>增长，热量很快超出芯片和散热器能承受的范围——这就是<b>功耗墙</b>。晶体管还在按摩尔定律变多，但已不能用来提高主频，于是被用来放更多的核：几个较慢的核，在相同功耗下能提供更高的<b>总</b>性能——前提是程序能并行。</div>
+<div class="viz" id="viz-power">
+  <p class="viz-title">同样的功耗，换来多少性能</p>
+  <p class="viz-hint">简化模型：电压与频率成正比，所以每个核的功耗 ∝ f³。以“1 核、频率 1.0”为基准（虚线）。性能还取决于程序的可并行比例（第 4 章的 Amdahl 定律）。</p>
+</div>
+<p>“免费的午餐结束了”：过去，同一个程序什么都不用改，换一台新电脑就能快一倍；多核时代，单线程程序几乎不再自动变快，想用上多出来的核，程序员必须把工作拆开并行执行——同时也要面对随之而来的通信与同步问题。</p>
+</section>
+
+<section class="sec">
+<h2>共享内存的多核</h2>
+<div class="key">今天的多核 CPU 是一种<b>共享内存</b>多处理器：所有核看到同一个物理地址空间，可以直接读写同一块内存来交换数据。每个核有自己私有的 L1、L2 缓存，所有核共享 L3 和内存。共享带来便利，也带来两个硬件层面的问题：同一份数据在多个私有缓存中的副本怎样保持一致（下一节），以及多个核同时修改同一份数据时怎样协调（「操作系统」第 3 章的锁与原子操作）。</div>
+<div class="viz" id="viz-mc">
+  <p class="viz-title">一颗 4 核处理器</p>
+  <p class="viz-hint">切换高亮：哪些部件是每个核私有的，哪些是共享的。</p>
+</div>
+<p>操作系统把线程调度到不同的核上同时运行。对程序员来说，最常见的并行模式是<b>数据划分</b>：把一个大数组切成几段，每个线程处理一段，最后合并各段的结果（见配套代码 <code>partition.py</code>）。只要各段互不干扰，几乎可以获得线性加速。</p>
+<details class="deep"><summary>深入：内存一致性模型</summary><div>
+<p>缓存一致性只保证<b>同一个地址</b>的读写最终被所有核以相同顺序看到。对于<b>不同地址</b>，为了性能，硬件（乱序执行、写缓冲）和编译器都可能重排读写，于是另一个核可能看到“先写的后生效”。x86 的规则相对严格（TSO），ARM 和 RISC-V 更宽松。正确的并发程序必须通过锁、原子操作或内存屏障（fence）明确地建立顺序，而不能依赖“代码写在前面就先发生”。C++、Java、Rust 都在语言层面定义了内存模型来描述这些保证。</p>
+</div></details>
+</section>
+
+<section class="sec">
+<h2>缓存一致性：MESI</h2>
+<div class="key">如果核 0 和核 1 都缓存了变量 X，核 0 修改了它，核 1 的副本就过期了。<b>缓存一致性协议</b>保证不会有核读到过期数据。最经典的是 <b>MESI</b>：每个缓存行处于四种状态之一——<b>M</b>（已修改，只有我有，内存是旧的）、<b>E</b>（独占，只有我有，与内存一致）、<b>S</b>（共享，多个核都有，只读）、<b>I</b>（无效）。各核的缓存控制器监听（snoop）总线上的请求，按规则改变自己的状态。</div>
+<div class="viz" id="viz-mesi">
+  <p class="viz-title">两个核轮流读写同一个变量 X</p>
+  <p class="viz-hint">状态颜色：M 红、E 绿、S 蓝、I 虚线。橙色箭头是本步在总线上发生的通信。</p>
+</div>
+<p>关键规则只有一条：<b>写之前必须独占</b>。一个核要写处于 S 状态的行，必须先广播“失效”消息，让所有其他副本变成 I；之后别人再读，就会缺失并从持有 M 的核那里拿到最新值。E 状态是一个优化：只有自己有这份数据时，写入可以直接从 E 变 M，不用发任何消息。</p>
+<p>可以看出，一致性是有代价的：核之间每“传递”一次缓存行，都要几十个周期。共享数据被多个核频繁写入时，性能会急剧下降——即使它们写的根本不是同一个变量。</p>
+</section>
+
+<section class="sec">
+<h2>伪共享</h2>
+<div class="key">一致性协议以<b>缓存行</b>（64 字节）为单位工作。如果两个线程各自修改<b>不同</b>的变量，而这两个变量恰好位于同一个缓存行中，每次写入仍然会让对方的副本失效，缓存行在两个核之间来回传递。这叫<b>伪共享</b>（false sharing）：逻辑上没有共享，硬件上却在激烈争抢。</div>
+<div class="viz" id="viz-fs">
+  <p class="viz-title">两个线程各自累加自己的计数器</p>
+  <p class="viz-hint">线程 0 在核 0 上反复执行 a++，线程 1 在核 1 上反复执行 b++。比较 a、b 相邻存放与填充到不同缓存行。</p>
+</div>
+<pre data-lang="c" data-title="C：用填充消除伪共享">
+// 有伪共享：counts[0] 与 counts[1] 在同一个缓存行里
+long counts[NTHREADS];
+
+// 没有伪共享：每个计数器独占一个 64 字节的缓存行
+struct padded { _Alignas(64) long value; };
+struct padded counts2[NTHREADS];
+</pre>
+<p>伪共享在代码中完全看不出来，只能靠理解硬件或者性能分析工具（如 Linux 的 <code>perf c2c</code>）发现。另一个更根本的办法是让每个线程先累加到自己的局部变量，最后只写一次共享结果——这也减少了对锁的需求。</p>
+</section>
+
+<section class="sec">
+<h2>SIMD：一条指令处理一组数据</h2>
+<div class="key"><b>SIMD</b>（单指令多数据）在一个核内部实现数据并行：一个宽向量寄存器装下多个元素（如 256 位寄存器装 8 个 float），一条指令对所有元素同时做相同的运算。x86 的 SSE / AVX、ARM 的 NEON / SVE、RISC-V 的 V 扩展都是 SIMD 指令集。图像处理、音视频编解码、矩阵运算、数据库扫描大量依赖它。</div>
+<div class="viz" id="viz-simd">
+  <p class="viz-title">c[i] = a[i] + b[i]，16 个元素</p>
+  <p class="viz-hint">比较标量与不同宽度的 SIMD 需要多少条加法指令。</p>
+</div>
+<pre data-lang="c" data-title="C：AVX 内建函数，每次处理 8 个 float">
+#include &lt;immintrin.h&gt;
+for (int i = 0; i &lt; n; i += 8) {
+    __m256 va = _mm256_loadu_ps(a + i);
+    __m256 vb = _mm256_loadu_ps(b + i);
+    _mm256_storeu_ps(c + i, _mm256_add_ps(va, vb));
+}
+</pre>
+<p>实践中很少需要手写这样的代码：编译器在 -O2 / -O3 下会自动向量化简单的循环，NumPy 的数组运算内部也使用 SIMD——这是 <code>a + b</code> 比 Python for 循环快上百倍的原因之一（另一个原因是避开了解释器开销）。阻碍自动向量化的常见因素：循环内的分支、元素之间的依赖（如前缀和）、可能重叠的指针、不连续的访问。</p>
+</section>
+
+<section class="sec">
+<h2>GPU 与 SIMT</h2>
+<div class="key">CPU 为<b>低延迟</b>设计：少数几个强大的核，大量芯片面积用于缓存、分支预测和乱序执行，让单个线程尽快跑完。GPU 为<b>高吞吐</b>设计：成千上万个简单的核，同时运行海量线程；某些线程在等内存时，立刻切换去执行别的线程，用并行度掩盖延迟。GPU 的线程以 32 个为一组（NVIDIA 称为 <b>warp</b>，线程束）执行同一条指令，这种方式叫 <b>SIMT</b>（单指令多线程）。</div>
+<div class="viz" id="viz-simt">
+  <p class="viz-title">线程束中的分支分歧</p>
+  <p class="viz-hint">为了画得下，这里一个线程束只有 8 个线程。每个线程执行 if (x 是偶数) A else B，A、B 各需 4 个周期。</p>
+</div>
+<table>
+  <thead><tr><th></th><th>CPU</th><th>GPU</th></tr></thead>
+  <tbody>
+    <tr><td>核数</td><td>几个到几十个复杂的核</td><td>数千个简单的计算单元</td></tr>
+    <tr><td>设计目标</td><td>单线程尽快完成（低延迟）</td><td>单位时间完成最多工作（高吞吐）</td></tr>
+    <tr><td>掩盖内存延迟</td><td>大缓存、乱序执行、预取</td><td>切换到其他线程束</td></tr>
+    <tr><td>擅长</td><td>分支多、逻辑复杂、串行的任务</td><td>大量数据做相同运算：图形、矩阵、深度学习</td></tr>
+  </tbody>
+</table>
+<pre data-lang="c" data-title="CUDA：每个线程计算一个元素">
+__global__ void add(const float *a, const float *b, float *c, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;   // 我是第几个线程
+    if (i &lt; n) c[i] = a[i] + b[i];
+}
+// 启动 n 个线程，每 256 个一组：add&lt;&lt;&lt;(n + 255) / 256, 256&gt;&gt;&gt;(a, b, c, n);
+</pre>
+<p>深度学习框架（如 PyTorch）把张量运算交给 GPU 上高度优化的内核执行。除了 GPU，还有更专门的加速器：Google 的 TPU 为矩阵乘法设计了脉动阵列，手机芯片里有 NPU，视频编解码有专用电路。专用硬件放弃通用性，换来数量级的能效提升——这是功耗墙之后的另一条出路。</p>
+</section>
+
+<section class="sec">
+<h2>Roofline 模型</h2>
+<div class="key">一个计算的速度要么受限于<b>算力</b>（每秒能做多少次浮点运算），要么受限于<b>带宽</b>（每秒能从内存搬多少字节）。关键指标是<b>算术强度</b> I = 浮点运算次数 ÷ 搬运的字节数。可达性能 = <b>min(峰值算力, 带宽 × I)</b>。画在对数坐标上就是一条“屋顶线”：斜坡区是<b>访存受限</b>，平顶区是<b>计算受限</b>。</div>
+<div class="viz" id="viz-roof">
+  <p class="viz-title">Roofline：这个计算的瓶颈在哪里</p>
+  <p class="viz-hint">拖动峰值算力和内存带宽。圆点是几种典型计算的位置；拐点左边的计算，提高算力毫无用处。</p>
+</div>
+<p>以向量加法 c[i] = a[i] + b[i] 为例：每个元素做 1 次加法，却要读 8 字节、写 4 字节（float），算术强度只有 1/12。再快的处理器也只能等内存。相反，大矩阵乘法每个数据可以被重复使用很多次，算术强度高，能逼近峰值算力——前提是像第 5 章说的那样做好分块，让数据留在缓存里。所以优化访存受限的程序，要减少数据搬运（复用、压缩、融合多个操作）；优化计算受限的程序，才轮到 SIMD 和更多的核。</p>
+</section>
+
+<section class="sec">
+<h2>I/O：总线、中断与 DMA</h2>
+<div class="key">CPU 通过<b>总线</b>和外部设备（磁盘、网卡、显卡）交换数据，现代 PC 中主要是 <b>PCIe</b>。设备的控制寄存器被映射到特定的地址（<b>内存映射 I/O</b>），CPU 读写这些地址就是在向设备下命令。设备何时完成工作？有三种配合方式：<b>轮询</b>（CPU 反复查询状态）、<b>中断</b>（设备完成后发信号打断 CPU）、<b>DMA</b>（设备在 DMA 控制器帮助下直接读写内存，全部完成后才中断一次）。</div>
+<div class="viz" id="viz-io">
+  <p class="viz-title">从设备读入 4 块数据，CPU 在忙什么</p>
+  <p class="viz-hint">设备每 5 个时间单位准备好一块数据。绿色是 CPU 在做有用的工作。</p>
+</div>
+<p>三种方式各有用处：极高速、延迟极敏感的场景（如高性能网卡驱动）反而会用轮询，因为中断本身也有几微秒的开销；键盘、鼠标这类偶发事件适合中断；磁盘、网络的大块传输都用 DMA。中断发生后 CPU 怎样保存现场、跳到处理程序，是「操作系统」第 1 章的内容。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>功耗墙</b>P ≈ CV²f，主频难再提高；晶体管转而用于多核与专用硬件。</div>
+  <div><b>共享内存多核</b>私有 L1/L2，共享 L3 与内存；数据划分是最常见的并行方式。</div>
+  <div><b>MESI</b>写前必须独占；失效消息让其他副本变 I。一致性有通信代价。</div>
+  <div><b>伪共享</b>不同变量同在一个缓存行，写入互相失效。用填充或局部累加避免。</div>
+  <div><b>SIMD</b>一条指令处理一组数据；编译器自动向量化，NumPy 内部使用。</div>
+  <div><b>GPU / SIMT</b>海量线程掩盖延迟，高吞吐；分支分歧会降低利用率。</div>
+  <div><b>Roofline</b>性能 ≤ min(峰值算力, 带宽 × 算术强度)；先判断瓶颈再优化。</div>
+  <div><b>I/O</b>内存映射 I/O；轮询、中断、DMA；大块传输用 DMA。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>某处理器把电压和频率都降低 15%，动态功耗变为原来的多少？如果用省下的功耗再加一个同样的核，总性能（假设程序完全可并行）是原来的多少？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>功耗 ∝ V²f = 0.85³ ≈ 0.61。两个这样的核功耗约 1.23，略高于原来；性能 2 × 0.85 = 1.7 倍。用约 1.2 倍的功耗换来 1.7 倍的性能——这正是多核的逻辑。</div></details></li>
+  <li><p>两个核按顺序执行：核 0 读 X，核 1 读 X，核 1 写 X，核 1 再写 X，核 0 读 X。写出每一步之后两个核中 X 所在缓存行的 MESI 状态，并指出哪几步需要总线通信。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>
+  1. 核 0 读：E / I（总线读）。<br>2. 核 1 读：S / S（总线读，核 0 降为 S）。<br>3. 核 1 写：I / M（广播失效）。<br>4. 核 1 再写：I / M（已经是 M，无需通信）。<br>5. 核 0 读：S / S（总线读，核 1 提供数据并写回内存）。<br>需要通信的是第 1、2、3、5 步。</div></details></li>
+  <li><p>8 个线程各自统计一部分数据，结果写在 <code>int results[8]</code> 的对应元素里。为什么这样可能很慢？给出两种修改方法。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>8 个 int 共 32 字节，位于同一个缓存行，各线程的写入互相使对方失效，形成伪共享。方法一：每个元素填充到 64 字节（对齐到缓存行）。方法二：每个线程先累加到自己的局部变量（在寄存器或自己的栈上），结束时只写一次 results[i]。</div></details></li>
+  <li><p>一台机器峰值 1000 GFLOP/s，内存带宽 100 GB/s。某计算的算术强度为 2 FLOP/字节，它最多能达到多少 GFLOP/s？瓶颈在哪里？算术强度至少多大才能达到峰值？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>min(1000, 100 × 2) = 200 GFLOP/s，访存受限，只用到峰值的 20%。拐点在 1000 / 100 = 10 FLOP/字节，算术强度至少达到 10 才可能计算受限。</div></details></li>
+  <li><p>一个线程束有 32 个线程，代码为 <code>if (cond) A(); else B();</code>，A 需 30 个周期，B 需 10 个周期。若 cond 对恰好一半线程为真，这个线程束执行该 if 语句需要多少周期？计算单元的平均利用率是多少？如果能让 cond 相同的线程处在同一个线程束中呢？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>分歧时两条路径依次执行：30 + 10 = 40 周期；A 期间 16 个线程工作，B 期间 16 个线程工作，利用率 (16 × 30 + 16 × 10) / (32 × 40) = 50%。若重新组织数据，使一个线程束全走 A（30 周期）、另一个全走 B（10 周期），两个线程束的利用率都是 100%。这就是 GPU 编程中常常先按条件排序或分组数据的原因。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/partition.py">partition.py</a> <span class="muted">— 把数据均匀划分给多个工作者，分别求和后合并</span></li>
+  <li><a href="代码示例/roofline.py">roofline.py</a> <span class="muted">— 用 Roofline 公式计算不同算术强度下的性能上限</span></li>
+  <li><b>延伸</b> <span class="muted">— 《计算机组成与设计》第 6 章（并行处理器）；《深入理解计算机系统》第 12 章（并发编程）；NVIDIA《CUDA C++ Programming Guide》的编程模型一章；Williams 等人的论文《Roofline: An Insightful Visual Performance Model》。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 210,
+    groups: [{ x: 8, y: 10, w: 124, h: 190, label: "为什么并行" }, { x: 144, y: 10, w: 266, h: 190, label: "多核" }, { x: 422, y: 10, w: 240, h: 190, label: "数据并行" }, { x: 674, y: 10, w: 178, h: 190, label: "瓶颈与外设" }],
+    nodes: [
+      { s: 1, x: 70, y: 105, t: "功耗墙", w: 100 },
+      { s: 2, x: 215, y: 62, t: "共享内存多核", w: 120 },
+      { s: 3, x: 215, y: 150, t: "MESI", w: 120 },
+      { s: 4, x: 345, y: 150, t: "伪共享", w: 100 },
+      { s: 5, x: 482, y: 105, t: "SIMD", w: 100 },
+      { s: 6, x: 600, y: 105, t: "GPU 与 SIMT", w: 110 },
+      { s: 7, x: 763, y: 62, t: "Roofline", w: 140, cls: "accent" },
+      { s: 8, x: 763, y: 150, t: "I/O 与 DMA", w: 140 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 1, b: 5, curve: 0 }, { a: 5, b: 6 }, { a: 6, b: 7 }]
+  });
+
+  /* 6.1 功耗 */
+  (function () {
+    const host = V.$("#viz-power");
+    const row = V.controls(host), row2 = V.controls(host);
+    let n = 1, f = 1, p = 1;
+    const sN = V.slider(row, "核数", 1, 8, n, 1, v => { n = v; draw(); });
+    const sF = V.slider(row, "每核频率", 0.5, 1.5, f, 0.05, v => { f = v; draw(); }, v => v.toFixed(2) + "×");
+    V.seg(row, [["1", "可并行 100%"], ["0.9", "90%"], ["0.5", "50%"]], "1", v => { p = +v; draw(); });
+    const set = (a, b) => { sN.value = a; sN.dispatchEvent(new Event("input")); sF.value = b; sF.dispatchEvent(new Event("input")); };
+    V.button(row2, "基准：1 核 1.0×", () => set(1, 1));
+    V.button(row2, "单核超频到 1.3×", () => set(1, 1.3));
+    V.button(row2, "双核降频到 0.8×", () => set(2, 0.8));
+    V.button(row2, "8 核降频到 0.6×", () => set(8, 0.6));
+    const svg = V.svg(host, 780, 170);
+    function draw() {
+      V.clear(svg);
+      const perf = f / ((1 - p) + p / n), pow = n * f ** 3;
+      const x0 = 110, sc = 600 / 6;
+      [["性能", perf, "ok"], ["功耗", pow, "bad"]].forEach(([name, v, c], i) => {
+        const y = 20 + i * 52;
+        V.text(svg, x0 - 10, y + 17, name, "sm b", "end");
+        V.rect(svg, x0, y, Math.min(v, 6) * sc, 34, c, 4);
+        V.text(svg, x0 + Math.min(v, 6) * sc + 8, y + 17, v.toFixed(2) + "×" + (v > 6 ? "（超出画布）" : ""), "sm mono b", "start");
+      });
+      V.line(svg, x0 + sc, 12, x0 + sc, 112, "dash");
+      V.text(svg, x0 + sc, 128, "基准 1×", "xs mute");
+      const eff = perf / pow;
+      V.text(svg, 390, 156, `每单位功耗的性能（能效）= ${eff.toFixed(2)}，是基准的 ${eff.toFixed(2)} 倍`, "sm b " + (eff >= 1 ? "ok" : "bad"));
+    }
+    draw();
+  })();
+
+  /* 6.2 多核结构 */
+  (function () {
+    const host = V.$("#viz-mc");
+    const row = V.controls(host);
+    const nodes = [];
+    [0, 1, 2, 3].forEach(i => {
+      nodes.push({ id: "c" + i, x: 110 + i * 190, y: 56, w: 150, h: 44, label: "核 " + i, sub: "寄存器 · 流水线" });
+      nodes.push({ id: "l1" + i, x: 110 + i * 190, y: 114, w: 150, h: 32, label: "L1（32–64 KB）" });
+      nodes.push({ id: "l2" + i, x: 110 + i * 190, y: 160, w: 150, h: 32, label: "L2（0.5–2 MB）" });
+    });
+    nodes.push({ id: "l3", x: 395, y: 230, w: 720, h: 38, label: "共享 L3 缓存（8–64 MB）" });
+    nodes.push({ id: "mc", x: 395, y: 290, w: 260, h: 34, label: "内存控制器" });
+    nodes.push({ id: "dram", x: 395, y: 360, w: 300, h: 40, label: "内存 DRAM（所有核看到同一个地址空间）" });
+    const edges = [];
+    [0, 1, 2, 3].forEach(i => { edges.push({ a: "c" + i, b: "l1" + i, both: true }); edges.push({ a: "l1" + i, b: "l2" + i, both: true }); edges.push({ a: "l2" + i, b: "l3", both: true }); });
+    edges.push({ a: "l3", b: "mc", both: true }); edges.push({ a: "mc", b: "dram", both: true });
+    const D = V.diagram(host, { w: 790, h: 390, nodes, edges, groups: [{ x: 22, y: 8, w: 746, h: 302, label: "处理器芯片" }] });
+    function mark(v) {
+      [0, 1, 2, 3].forEach(i => ["c", "l1", "l2"].forEach(k => D.set(k + i, v === "pri" ? "accent" : null)));
+      ["l3", "mc", "dram"].forEach(k => D.set(k, v === "sha" ? "hl" : null));
+    }
+    V.seg(row, [["pri", "每核私有"], ["sha", "所有核共享"]], "pri", mark);
+    mark("pri");
+  })();
+
+  /* 6.3 MESI */
+  (function () {
+    const host = V.$("#viz-mesi");
+    const svg = V.svg(host, 790, 330);
+    const ST = { M: "bad", E: "ok", S: "info", I: "ghost" };
+    const steps = [
+      { st: ["I", "I"], v: [null, null], mem: 0, fresh: true, msg: [], text: "初始：X = 0 只在内存中，两个核的缓存里都没有（I）。" },
+      { op: [0, "读 X"], st: ["E", "I"], v: [0, null], mem: 0, fresh: true, msg: [["c0", "bus", "总线读"], ["mem", "c0", "数据"]], text: "核 0 读 X：缺失，发出总线读。没有其他核持有 X，由内存提供数据。核 0 是唯一持有者，进入 <b>E</b>（独占）。" },
+      { op: [0, "写 X = 1"], st: ["M", "I"], v: [1, null], mem: 0, fresh: false, msg: [], text: "核 0 写 X = 1：处于 E，确定没有别人有副本，<b>无需任何通信</b>，直接变为 <b>M</b>。此时内存中的 0 已经过期。" },
+      { op: [1, "读 X"], st: ["S", "S"], v: [1, 1], mem: 1, fresh: true, msg: [["c1", "bus", "总线读"], ["c0", "c1", "核 0 提供数据"], ["c0", "mem", "写回"]], text: "核 1 读 X：缺失，发出总线读。核 0 监听到请求，发现自己持有 M，于是提供最新的数据并写回内存。两个核都变为 <b>S</b>（共享）。" },
+      { op: [1, "写 X = 2"], st: ["I", "M"], v: [null, 2], mem: 1, fresh: false, msg: [["c1", "bus", "失效"], ["bus", "c0", "失效"]], text: "核 1 写 X = 2：它处于 S，写之前必须独占，于是广播<b>失效</b>消息。核 0 的副本变为 <b>I</b>，核 1 变为 <b>M</b>。" },
+      { op: [0, "读 X"], st: ["S", "S"], v: [2, 2], mem: 2, fresh: true, msg: [["c0", "bus", "总线读"], ["c1", "c0", "核 1 提供数据"], ["c1", "mem", "写回"]], text: "核 0 读 X：副本是 I，缺失。核 1 提供最新值 2 并写回内存，两者都变为 S。核 0 读到的是 2，不是过期的 1——这就是一致性。" },
+      { op: [0, "写 X = 3"], st: ["M", "I"], v: [3, null], mem: 2, fresh: false, msg: [["c0", "bus", "失效"], ["bus", "c1", "失效"]], text: "核 0 写 X = 3：同样先广播失效，核 1 变为 I，核 0 变为 M。若两个核这样交替写，缓存行就会在它们之间来回传递。" }
+    ];
+    const P = { c0: [195, 130], c1: [595, 130], mem: [395, 250], bus: [395, 190] };
+    V.stepper(host, { steps, auto: 1800, render(S) {
+      V.clear(svg);
+      V.line(svg, 60, 190, 730, 190, "");
+      V.text(svg, 735, 190, "总线", "xs b mute", "start");
+      [0, 1].forEach(i => {
+        const x = i ? 460 : 60, active = S.op && S.op[0] === i;
+        V.rect(svg, x, 16, 270, 114, active ? "hl" : "region", 10);
+        V.text(svg, x + 16, 34, "核 " + i + (active ? "：" + S.op[1] : ""), "sm b", "start");
+        V.rect(svg, x + 20, 50, 150, 56, ST[S.st[i]], 6);
+        V.text(svg, x + 95, 70, "X 所在的缓存行", "xs mute");
+        V.text(svg, x + 95, 90, S.v[i] == null ? "—" : "X = " + S.v[i], "sm mono b");
+        V.rect(svg, x + 186, 50, 64, 56, ST[S.st[i]], 6);
+        V.text(svg, x + 218, 78, S.st[i], "lg b");
+        V.line(svg, x + 135, 130, x + 135, 190, "dim thin");
+      });
+      V.line(svg, 395, 190, 395, 236, "dim");
+      V.rect(svg, 285, 236, 220, 60, S.fresh ? "fill" : "yellow", 8);
+      V.text(svg, 395, 256, "内存：X = " + S.mem, "sm mono b");
+      V.text(svg, 395, 278, S.fresh ? "与最新值一致" : "已过期（最新值在某个 M 行里）", "xs " + (S.fresh ? "mute" : "b"));
+      const R = {
+        "c0>bus": [110, 132, 110, 188, 116, 162, "start"], "c1>bus": [680, 132, 680, 188, 674, 162, "end"],
+        "bus>c0": [150, 188, 150, 132, 156, 162, "start"], "bus>c1": [640, 188, 640, 132, 634, 162, "end"],
+        "c0>c1": [332, 62, 458, 62, 395, 52, "middle"], "c1>c0": [458, 100, 332, 100, 395, 90, "middle"],
+        "c0>mem": [300, 132, 350, 234, 318, 200, "end"], "c1>mem": [490, 132, 440, 234, 472, 200, "start"],
+        "mem>c0": [330, 234, 250, 132, 286, 212, "end"]
+      };
+      S.msg.forEach(([a, b, l]) => {
+        const r = R[a + ">" + b];
+        V.arrow(svg, r[0], r[1], r[2], r[3], { cls: "hl" });
+        V.text(svg, r[4], r[5], l, "xs b hl", r[6]);
+      });
+      V.text(svg, 395, 318, "M 已修改　E 独占　S 共享　I 无效", "xs mute");
+    } });
+  })();
+
+  /* 6.4 伪共享 */
+  (function () {
+    const host = V.$("#viz-fs");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 270);
+    let pad = false, st;
+    function sim() {
+      const ops = [0, 1, 0, 1, 0, 1, 0, 1];
+      const steps = [{ k: 0, own: [null, null], cnt: 0, a: 0, b: 0, text: pad ? "a 与 b 被填充到两个不同的缓存行。" : "a 与 b 相邻，位于同一个 64 字节缓存行。" }];
+      let own = pad ? [null, null] : null, holder = null, cnt = 0, a = 0, b = 0, has = [false, false];
+      ops.forEach((c, k) => {
+        let text;
+        if (c === 0) a++; else b++;
+        const v = c === 0 ? "a" : "b";
+        if (pad) {
+          text = has[c] ? `核 ${c} 执行 ${v}++：它独占自己的缓存行（M），<b>不需要任何通信</b>。` : `核 ${c} 执行 ${v}++：第一次访问，从内存调入自己的缓存行，进入 M。`;
+          has[c] = true;
+        } else {
+          if (holder === null) text = `核 ${c} 执行 ${v}++：从内存调入整行，进入 M。`;
+          else if (holder === c) text = `核 ${c} 执行 ${v}++：行仍在本核（M），直接写。`;
+          else { cnt++; text = `核 ${c} 执行 ${v}++：行在核 ${1 - c} 那里（M）。核 ${1 - c} 交出数据并失效，<b>整行搬到核 ${c}</b>。第 ${cnt} 次核间传递。`; }
+          holder = c;
+        }
+        steps.push({ k: k + 1, c, holder, has: has.slice(), cnt, a, b, text });
+      });
+      return steps;
+    }
+    V.seg(row, [["0", "a、b 相邻（同一缓存行）"], ["1", "填充到不同缓存行"]], "0", v => { pad = v === "1"; st.setSteps(sim(), 0); });
+    st = V.stepper(host, { steps: sim(), auto: 1000, render(S) {
+      V.clear(svg);
+      [0, 1].forEach(i => {
+        const x = i ? 420 : 30, active = S.c === i;
+        V.rect(svg, x, 14, 340, 150, active ? "hl" : "region", 10);
+        V.text(svg, x + 16, 32, `核 ${i}（线程 ${i}：反复执行 ${i ? "b" : "a"}++）`, "sm b", "start");
+        const lines = pad ? [S.has && S.has[i] ? i : null] : [S.holder === i ? 0 : null];
+        const ln = lines[0];
+        const y = 60;
+        V.text(svg, x + 16, y - 6, "L1 中的缓存行（64 字节 = 8 个 long）", "xs mute", "start");
+        for (let k = 0; k < 8; k++) {
+          const has = ln != null;
+          let lab = "", cls = has ? "fill" : "ghost";
+          if (has && !pad) { if (k === 0) lab = "a=" + S.a; if (k === 1) lab = "b=" + S.b; }
+          if (has && pad && k === 0) lab = (i ? "b=" + S.b : "a=" + S.a);
+          if (has && lab) cls = (lab[0] === (i ? "b" : "a")) ? "info" : "fill";
+          V.rect(svg, x + 16 + k * 38, y, 36, 40, cls, 3);
+          if (lab) V.text(svg, x + 16 + k * 38 + 18, y + 20, lab, "xs mono b");
+        }
+        V.box(svg, x + 16, y + 56, 120, 34, { label: ln != null ? "状态 M" : "状态 I（无此行）", cls: ln != null ? "bad" : "ghost", labelCls: "xs b" });
+      });
+      if (!pad && S.k > 0 && S.text.includes("搬到")) V.arrow(svg, S.c ? 370 : 420, 120, S.c ? 420 : 370, 120, { cls: "hl", label: "整行传递", ly: -10 });
+      V.text(svg, 395, 200, "核间传递缓存行的次数", "sm mute");
+      V.text(svg, 395, 236, S.cnt, "lg b " + (S.cnt ? "bad" : "ok"));
+      V.text(svg, 395, 260, "每次传递约耗费几十到上百个周期", "xs mute");
+    } });
+  })();
+
+  /* 6.5 SIMD */
+  (function () {
+    const host = V.$("#viz-simd");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 250);
+    const a = V.range(16).map(i => i + 1), b = V.range(16).map(i => 10 * (i % 4 + 1));
+    let w = 1, st;
+    const mk = () => V.range(16 / w + 1).map(k => ({ k, text: k === 0 ? (w === 1 ? "标量：每条加法指令处理 1 个元素。" : `SIMD：向量寄存器有 ${w} 个通道，一条指令同时处理 ${w} 个元素。`) : `第 ${k} 条加法指令：c[${(k - 1) * w}${w > 1 ? "…" + (k * w - 1) : ""}] 完成。` + (k === 16 / w ? ` 共 ${16 / w} 条加法指令（另有同样数量的读、写指令）。` : "") }));
+    V.seg(row, [["1", "标量"], ["4", "SIMD 4 路（128 位）"], ["8", "SIMD 8 路（256 位）"]], "1", v => { w = +v; st.setSteps(mk(), 0); });
+    st = V.stepper(host, { steps: mk(), auto: 500, render(S) {
+      V.clear(svg);
+      const x0 = 70, cw = 42;
+      const lo = (S.k - 1) * w, hi = S.k * w;
+      [["a", a, 20], ["b", b, 64], ["c", null, 188]].forEach(([n, arr, y]) => {
+        V.text(svg, x0 - 12, y + 16, n, "sm b mono", "end");
+        for (let i = 0; i < 16; i++) {
+          const cur = S.k > 0 && i >= lo && i < hi, done = i < hi && S.k > 0;
+          const cls = n === "c" ? (cur ? "hl" : done ? "ok" : "ghost") : (cur ? "info" : "");
+          V.rect(svg, x0 + i * cw, y, cw - 3, 32, cls, 4);
+          const val = n === "c" ? (done ? a[i] + b[i] : "") : arr[i];
+          V.text(svg, x0 + i * cw + (cw - 3) / 2, y + 16, val, "xs mono b");
+        }
+      });
+      if (S.k > 0) {
+        const xa = x0 + lo * cw, ww = w * cw - 3;
+        V.rect(svg, xa - 3, 108, ww + 6, 50, "violet", 6);
+        V.text(svg, xa + ww / 2, 124, w === 1 ? "add" : "vadd（" + w + " 通道）", "xs b");
+        for (let i = 0; i < w; i++) V.text(svg, xa + i * cw + (cw - 3) / 2, 144, "+", "sm b");
+        V.arrow(svg, xa + ww / 2, 160, xa + ww / 2, 186, { cls: "hl" });
+      }
+      V.text(svg, 770, 240, `已执行 ${S.k} / ${16 / w} 条加法指令`, "sm b", "end");
+    } });
+  })();
+
+  /* 6.6 SIMT 分歧 */
+  (function () {
+    const host = V.$("#viz-simt");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 330);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let mode = "div";
+    V.seg(row, [["div", "x = 0, 1, 2, …, 7（分歧）"], ["same", "x = 0, 2, 4, …, 14（无分歧）"]], mode, v => { mode = v; draw(); });
+    function draw() {
+      V.clear(svg);
+      const xs = mode === "div" ? V.range(8) : V.range(8).map(i => 2 * i);
+      const even = xs.map(x => x % 2 === 0);
+      const anyA = even.some(e => e), anyB = even.some(e => !e);
+      const phases = []; if (anyA) phases.push("A"); if (anyB) phases.push("B");
+      const T = phases.length * 4, x0 = 150, cw = 52, y0 = 40;
+      for (let c = 0; c < 8; c++) V.text(svg, x0 + c * cw + cw / 2, y0 - 12, c + 1, "xs mono " + (c < T ? "mute" : "mute"));
+      V.text(svg, x0 - 10, y0 - 12, "周期", "xs mute", "end");
+      let used = 0;
+      xs.forEach((x, i) => {
+        const y = y0 + i * 32;
+        V.text(svg, x0 - 10, y + 13, `线程 ${i}（x=${x}）`, "xs mono b", "end");
+        phases.forEach((ph, pi) => {
+          const act = (ph === "A") === even[i];
+          for (let c = 0; c < 4; c++) {
+            const cc = pi * 4 + c;
+            V.rect(svg, x0 + cc * cw + 2, y + 1, cw - 4, 26, act ? (ph === "A" ? "info" : "violet") : "ghost", 3);
+            V.text(svg, x0 + cc * cw + cw / 2, y + 14, act ? ph : "等待", "xs " + (act ? "b" : "mute"));
+            if (act) used++;
+          }
+        });
+      });
+      phases.forEach((ph, pi) => V.text(svg, x0 + (pi * 4 + 2) * cw, y0 + 8 * 32 + 18, ph === "A" ? "执行 A（偶数线程），奇数线程被屏蔽" : "执行 B（奇数线程），偶数线程被屏蔽", "xs b"));
+      const util = used / (8 * T);
+      out.innerHTML = mode === "div"
+        ? `一个线程束同一时刻只能执行同一条指令。线程走向不同分支时，硬件只能<b>依次</b>执行两条路径，每次屏蔽不走这条路的线程。共 ${T} 个周期，计算单元利用率 <b>${Math.round(util * 100)}%</b>。`
+        : `所有线程走同一条分支，只需执行 A：${T} 个周期，利用率 <b>${Math.round(util * 100)}%</b>。写 GPU 程序时，让同一线程束内的线程行为一致非常重要。`;
+    }
+    draw();
+  })();
+
+  /* 6.7 Roofline */
+  (function () {
+    const host = V.$("#viz-roof");
+    const row = V.controls(host);
+    let peak = 1000, bw = 100;
+    const K = [["向量加法", 1 / 12], ["稀疏矩阵乘向量", 0.25], ["未分块的矩阵乘", 0.5], ["模板计算", 1], ["分块矩阵乘", 30]];
+    const series = () => [{ name: "可达性能上限", slot: 1, pts: V.sample(I => Math.min(peak, bw * I), 1 / 32, 128, 200, true) }];
+    const o = { w: 760, h: 340,
+      x: { min: 1 / 32, max: 128, log: true, label: "算术强度（FLOP / 字节，对数）", name: "算术强度", ticks: [1 / 32, 1 / 8, 0.5, 2, 8, 32, 128], fmt: v => v < 1 ? "1/" + Math.round(1 / v) : v, tipFmt: v => v.toFixed(3) },
+      y: { min: 1, max: 4000, log: true, label: "GFLOP/s（对数）", ticks: [1, 10, 100, 1000], tipFmt: v => v.toFixed(0) + " GFLOP/s" },
+      endLabels: false, margin: { r: 40 }, vlines: [] };
+    let C;
+    V.slider(row, "峰值算力", 200, 3000, peak, 100, v => { peak = v; upd(); }, v => v + " GFLOP/s");
+    V.slider(row, "内存带宽", 20, 400, bw, 10, v => { bw = v; upd(); }, v => v + " GB/s");
+    function upd() {
+      o.vlines = [{ x: peak / bw, label: "拐点 I = " + (peak / bw).toFixed(1), cls: "hl" }];
+      C.update(series());
+      K.forEach(([n, I], k) => {
+        const v = Math.min(peak, bw * I), x = C.fx(I), y = C.fy(v);
+        V.s("circle", { cx: x, cy: y, r: 6, cls: "v-fill-" + (I < peak / bw ? 2 : 3), stroke: "var(--surface)", "stroke-width": 2 }, C.gData);
+        V.text(C.gData, x + (k % 2 ? 8 : -8), y + (k % 2 ? 16 : -14), n, "xs b", k % 2 ? "start" : "end");
+      });
+    }
+    C = V.chart(host, o);
+    const note = V.h("div", { class: "legend" });
+    note.innerHTML = '<span><i class="v-fill-2" style="background:var(--orange);border:0"></i>访存受限</span><span><i class="v-fill-3" style="background:var(--aqua);border:0"></i>计算受限</span>';
+    host.appendChild(note);
+    upd();
+  })();
+
+  /* 6.8 I/O */
+  (function () {
+    const host = V.$("#viz-io");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 246);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let mode = "poll";
+    V.seg(row, [["poll", "轮询"], ["irq", "中断"], ["dma", "DMA"]], mode, v => { mode = v; draw(); });
+    function draw() {
+      V.clear(svg);
+      const x0 = 110, sc = 30, T = 21;
+      for (let t = 0; t <= T; t += 5) { V.line(svg, x0 + t * sc, 20, x0 + t * sc, 196, "v-grid"); V.text(svg, x0 + t * sc, 212, t, "xs mono mute"); }
+      const lanes = mode === "dma" ? ["CPU", "设备", "DMA 控制器"] : ["CPU", "设备"];
+      lanes.forEach((l, i) => V.text(svg, x0 - 10, 44 + i * 56, l, "sm b", "end"));
+      const bar = (lane, t0, t1, lab, cls) => { V.rect(svg, x0 + t0 * sc + 1, 28 + lane * 56, (t1 - t0) * sc - 2, 32, cls, 4); if ((t1 - t0) * sc > 30) V.text(svg, x0 + (t0 + t1) / 2 * sc, 44 + lane * 56, lab, "xs b"); };
+      [0, 5, 10, 15].forEach((t, k) => bar(1, t, t + 5, "准备第 " + (k + 1) + " 块", "fill"));
+      let useful = 0;
+      if (mode === "poll") {
+        let t = 0;
+        [5, 10, 15, 20].forEach(e => { bar(0, t, e, "反复查询状态", "bad"); bar(0, e, e + 1, "拷贝", "yellow"); t = e + 1; });
+      } else if (mode === "irq") {
+        let t = 0;
+        [5, 10, 15, 20].forEach(e => { bar(0, t, e, "运行其他程序", "ok"); useful += e - t; bar(0, e, e + 1, "中断处理", "yellow"); t = e + 1; });
+      } else {
+        bar(0, 0, 0.6, "", "yellow");
+        bar(0, 0.6, 20, "运行其他程序（DMA 期间 CPU 完全不参与）", "ok"); useful = 19.4;
+        [5, 10, 15, 20].forEach(e => bar(2, e, e + 0.8, "写内存", "violet"));
+        bar(0, 20, 20.6, "", "yellow");
+      }
+      if (mode === "irq") [5, 10, 15, 20].forEach(e => V.arrow(svg, x0 + e * sc, 82, x0 + e * sc, 62, { cls: "hl" }));
+      if (mode === "dma") { V.arrow(svg, x0 + 20.8 * sc, 140, x0 + 20.3 * sc, 62, { cls: "hl" }); V.text(svg, x0 + 20 * sc, 18, "全部完成后中断一次", "xs b hl", "end"); }
+      [["CPU 做有用的工作", "ok"], ["忙等", "bad"], ["拷贝 / 中断处理", "yellow"], ["DMA 写内存", "violet"]].forEach(([n, c], i) => { V.rect(svg, 150 + i * 150, 224, 14, 14, c, 3); V.text(svg, 170 + i * 150, 231, n, "xs", "start"); });
+      V.text(svg, x0 + T * sc + 20, 212, "时间", "xs mute", "start");
+      const u = Math.round(useful / 21 * 100);
+      out.innerHTML = {
+        poll: "轮询：CPU 在循环里不停读取设备的状态寄存器，直到数据就绪再拷贝。实现最简单、响应最及时，但等待期间 CPU 什么正事也没做——有用工作 <b>0%</b>。",
+        irq: `中断：CPU 发出命令后去运行别的程序；每块数据就绪时设备发中断，CPU 暂停当前工作，进入中断处理程序拷贝数据。有用工作约 <b>${u}%</b>，但每块数据都要中断一次。`,
+        dma: `DMA：CPU 只需告诉 DMA 控制器“把 4 块数据搬到内存某处”，之后由 DMA 直接写内存，全部完成才中断一次。有用工作约 <b>${u}%</b>。大块数据传输（磁盘、网卡、显卡）都用这种方式。`
+      }[mode];
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

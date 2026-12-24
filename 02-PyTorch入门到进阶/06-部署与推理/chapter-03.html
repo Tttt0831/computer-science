@@ -1,0 +1,959 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 3 章 大模型推理 · 部署与推理 · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="06" data-chapter="3">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">部署与推理 · 第 3 章</p>
+  <h1>大模型推理</h1>
+  <p class="lead">大语言模型一次只生成一个词元：把它接到末尾，再把模型跑一遍，生成下一个。本章从最朴素的生成循环出发，一样一样加上推理引擎的核心部件：KV 缓存、CUDA Graph、拼批、连续批处理、分页的缓存。用的模型有两个：阶段 04 训练好的小 GPT（看生成的文字对不对），和一个与 GPT-2 small 一样大小的随机权重模型（测时间和显存）。每加一样东西，都在本机上量一量：时间花在哪里，显存花在哪里。</p>
+  <p class="question"><b>核心问题</b>大语言模型生成一段文字时，时间和显存都花在了哪里？</p>
+  <div class="chips"><span class="chip">约 110 分钟</span><span class="chip">6 节</span><span class="chip">交互：一次一个词元 · 重复算了多少 · 缓存怎样工作 · 缓存的用时 · 预填充 · 解码一步花在哪里 · 拼批 · 显存账本 · 调度时间线 · 预留与分页 · 块表</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>自回归生成：一次一个词元</h2>
+<div class="key"><b>自回归生成</b>：模型每次只预测下一个词元，把它接到序列末尾，再预测下一个。生成 n 个词元，就要把模型跑 n 次。模型每跑一次，都会对输入的每个位置算出一个预测（训练时每个位置的预测都有用），生成时只用最后一个位置的那个。</div>
+<div class="viz" id="viz-ar">
+  <p class="viz-title">一次一个词元</p>
+  <p class="viz-hint">阶段 04 的小 GPT 从“虚拟内存”开始贪心生成（每步取概率最大的字）。看每一步送进模型的有几个字，最后一个位置给出的前 3 名。数据来自 kv_cache.py。</p>
+</div>
+<pre data-lang="out" data-title="kv_cache.py 的输出（第 1 部分）">1) 小 GPT 从“虚拟内存”开始，每一步把目前的整个序列送进模型，取最后一个位置的预测：
+   第 1 步  输入  4 个字  ，:0.179  ⏎:0.092  。:0.078  → 取“，”
+   第 2 步  输入  5 个字  用:0.048  只:0.042  但:0.037  → 取“用”
+   第 3 步  输入  6 个字   :0.347  户:0.250  于:0.042  → 取“ ”
+   第 4 步  输入  7 个字  I:0.070  P:0.064  L:0.050  → 取“I”
+   第 5 步  输入  8 个字  P:0.271  /:0.111  I:0.088  → 取“P”
+   第 6 步  输入  9 个字   :0.448  v:0.173  I:0.156  → 取“ ”
+   第 7 步  输入 10 个字  地:0.147  的:0.116  和:0.067  → 取“地”
+   第 8 步  输入 11 个字  址:0.988  方:0.003  地:0.001  → 取“址”
+   结果：虚拟内存，用 IP 地址</pre>
+<p>第 3 步取的是空格，第 4 步取了“I”：这个小模型是按字符训练的，语料里中英文混排，“用”后面常跟空格和英文缩写。不管生成了什么，做法都一样：第 k 步把目前的 3 + k 个字全部送进模型，得到 3 + k 个位置的预测，只留最后一个。8 步一共送进去 4 + 5 + … + 11 = 60 个位置，其中只有 8 个是新的。</p>
+<div class="viz" id="viz-count">
+  <p class="viz-title">每一步要算哪些位置</p>
+  <p class="viz-hint">提示 4 个字，生成 12 个。每一行是一步，每一格是一个位置。切换两种做法，看一共要算多少格。“用缓存”的做法在下一节讲。</p>
+</div>
+<pre data-lang="out" data-title="kv_cache.py 的输出（第 2 部分）">2) 提示长 P，生成 n 个词元，要送进模型的位置一共有多少个：
+      P      n     不用缓存      用缓存      倍数
+      4    100        5,350         103       52
+     24    500      136,750         523      261
+   1000   1000    1,499,500       1,999      750
+   1000   4000   11,998,000       4,999     2400</pre>
+<p>不用缓存时，第 i 步要算 P + i 个位置，总数是 nP + n(n − 1)/2，随生成长度平方增长。提示 1000 个、生成 4000 个，要算 1200 万个位置；如果前面算过的都不重算，只要 5000 个。</p>
+</section>
+
+<section class="sec">
+<h2>KV 缓存</h2>
+<div class="key">在因果注意力里，位置 i 的 k、v 只取决于前 i 个词元，后面生成的词元不会改变它们。所以算过的 k、v 可以存起来：每一步只为新词元算 q、k、v，把新的 k、v 追加进去，再用新词元的 q 和存着的全部 k、v 做注意力。存 k、v 的这块显存叫 <b>KV 缓存</b>。每一层都有自己的缓存。</div>
+<div class="viz" id="viz-kv">
+  <p class="viz-title">缓存怎样工作（一层注意力）</p>
+  <p class="viz-hint">第 1 步把 4 个字的提示一次算完，k、v 全部存进缓存；之后每步只算 1 个新字。橙色是这一步新算的，蓝色是从缓存里读的。</p>
+</div>
+<p>注意力以外的部分（LayerNorm、MLP、输出层）本来就是逐个位置独立算的，只需要对新词元算。所以有了缓存，每一步真正要算的只有新的那一个位置，再加上它和前面所有位置的注意力。</p>
+<pre data-lang="py" data-title="llm_infer.py：带缓存的前向">class KVCache:
+    """预先分配好的缓存：每层一对形状 (B, H, Tmax, d) 的张量，k 和 v 各一份。"""
+    def __init__(self, model, B, Tmax=None):
+        c, w = model.cfg, model.tok.weight
+        shape = (c["L"], B, c["H"], Tmax or c["T"], c["E"] // c["H"])
+        self.k = torch.zeros(shape, dtype=w.dtype, device=w.device)
+        self.v = torch.zeros_like(self.k)
+
+    def nbytes(self):
+        return 2 * self.k.numel() * self.k.element_size()
+
+    def slot(self, b):
+        """第 b 个序列那一格的视图：往视图里写，就是往整块缓存里写。"""
+        view = object.__new__(KVCache)
+        view.k, view.v = self.k[:, b:b + 1], self.v[:, b:b + 1]
+        return view
+
+@torch.no_grad()
+def forward_cached(model, idx, cache, pos, last_only=False):
+    """idx 是 (B, t) 个新词元，位置是 pos ~ pos+t-1。每层先把它们的 k、v 写进缓存，
+    再让它们的 q 和缓存里 0 ~ pos+t-1 的 k、v 做注意力。
+    t &gt; 1 是预填充（一次处理整段提示），t = 1 是解码（每步一个词元）。"""
+    B, t = idx.shape
+    ar = lambda a, b: torch.arange(a, b, device=idx.device)
+    x = model.tok(idx) + model.pos(ar(pos, pos + t))
+    mask = None
+    if t &gt; 1:                                   # 第 i 个新词元只看位置 0 ~ pos+i
+        mask = ar(0, pos + t)[None, :] &lt;= ar(pos, pos + t)[:, None]
+    for i, blk in enumerate(model.blocks):
+        a, E = blk.attn, x.shape[-1]
+        q, k, v = a.qkv(blk.ln1(x)).split(E, dim=-1)
+        q, k, v = (z.view(B, t, a.H, -1).transpose(1, 2) for z in (q, k, v))
+        cache.k[i, :B, :, pos:pos + t] = k      # 存起来，形状 (B, H, t, d)
+        cache.v[i, :B, :, pos:pos + t] = v
+        K, V = cache.k[i, :B, :, :pos + t], cache.v[i, :B, :, :pos + t]
+        y = F.scaled_dot_product_attention(q, K, V, attn_mask=mask)
+        x = x + a.proj(y.transpose(1, 2).reshape(B, t, E))
+        x = x + blk.mlp(blk.ln2(x))
+    if last_only:                               # 生成时只需要最后一个位置的打分
+        x = x[:, -1:]
+    return model.head(model.ln(x))</pre>
+<p>缓存是预先分配好的一整块（最长 Tmax 个位置），每步往里写，不用每次重新申请显存。同一个函数既能做预填充（t > 1，第 i 个新词元只看位置 0 ~ pos + i，所以要掩码），也能做每步一个词元的解码（t = 1，能看到缓存里的全部位置，不需要掩码）。</p>
+<pre data-lang="out" data-title="kv_cache.py 的输出（第 3 部分）">3) 小 GPT 贪心生成 100 个字：
+   不用缓存：虚拟内存，用 IP 地址空间 地址空间。⏎内存与物理地址空间、堆、栈、栈……
+   用缓存：  虚拟内存，用 IP 地址空间 地址空间。⏎内存与物理地址空间、堆、栈、栈……
+   100 个字完全一样：True；最后一步两种算法的打分最多差 2.9e-06
+   缓存的形状：4 层 × k、v 两份 × (B=1, H=6, Tmax=128, d=32)，FP32 共 768 KB
+   每个词元占 2 × 4 × 192 × 4 字节 = 6 KB</pre>
+<p>两种做法生成的 100 个字完全一样，最后一步的打分只差 2.9 × 10<sup>−6</sup>（浮点运算顺序不同带来的舍入误差）。缓存是用显存换计算：这个小模型每个词元要存 2 × 4 层 × 192 维 × 4 字节 = 6 KB。</p>
+<div class="viz" id="viz-kvtime">
+  <p class="viz-title">缓存的用时</p>
+  <p class="viz-hint">和 GPT-2 small 一样大小的模型（1.24 亿个参数，BF16）。横轴是序列里已经有几个词元，纵轴是生成下一个要多久。鼠标移到图上看数值。</p>
+</div>
+<pre data-lang="out" data-title="kv_cache.py 的输出（第 4 部分）">4) 和 GPT-2 small 一样大小的模型（124.4M 个参数，BF16，随机权重）
+   生成第 n 个词元的用时：
+        n   不用缓存 ms   用缓存 ms   倍数
+       16         7.64        7.14     1.1
+      128         7.43        6.70     1.1
+      256         8.08        7.11     1.1
+      384        12.36        6.66     1.9
+      512        14.96        7.26     2.1
+      640        19.51        7.05     2.8
+      768        24.03        6.58     3.6
+      896        28.93        6.54     4.4
+     1023        32.43        6.68     4.9
+   从 24 个词元的提示生成 500 个：不用缓存 5.52 s，用缓存 3.52 s，快 1.6 倍</pre>
+<p>不用缓存，每一步的用时随序列长度增长：已有 1023 个词元时要 32.4 ms。用缓存，每一步都在 6.5 ~ 7.3 ms 之间，不随长度变化。但从 24 个词元生成 500 个，总用时只快了 1.6 倍（5.52 s 对 3.52 s），远不如第 2 部分算出的 261 倍。原因是用缓存后每一步只处理 1 个词元，计算量很小，可每步仍然要花 7 ms 左右：这 7 ms 并不是在计算。下一节把这一步拆开看。</p>
+</section>
+
+<section class="sec">
+<h2>预填充与解码</h2>
+<div class="key">有了缓存，生成分成两个阶段。<b>预填充</b>（prefill）：把整段提示一次送进模型，算出所有位置的 k、v，同时得到第一个新词元；P 个词元一起做矩阵乘法，计算量大，受<b>算力</b>限制。<b>解码</b>（decode）：之后每步只处理 1 个词元，计算量很小，但全部权重和缓存都要从显存读一遍，受<b>带宽</b>限制。用户感受到的是两个延迟：<b>首字延迟</b>（TTFT，主要是预填充）和<b>字间延迟</b>（TPOT，解码一步）。</div>
+<div class="viz" id="viz-prefill">
+  <p class="viz-title">预填充：一次处理 P 个词元</p>
+  <p class="viz-hint">B = 1，横轴是提示长度 P（对数刻度）。切换三种看法：总用时、平均每个词元的用时、达到的算力（虚线是阶段 05 实测的峰值 9.34 TFLOP/s）。</p>
+</div>
+<pre data-lang="out" data-title="prefill_decode.py 的输出（第 1 部分）">1) 预填充：一次处理 P 个词元（B = 1，只算最后一个位置的打分）。模型 124.4M 个参数
+        P     用时 ms   每个词元 μs    TFLOP/s   占峰值
+        1       6.74       6736.3       0.04       0%
+       16       8.21        513.1       0.34       4%
+       64       7.58        118.4       1.47      16%
+      128       7.58         59.2       2.96      32%
+      256       8.11         31.7       5.68      61%
+      512      15.96         31.2       6.07      65%
+     1024      31.91         31.2       6.67      71%</pre>
+<p>P 从 1 到 256，用时都在 6.7 ~ 8.2 ms：处理 256 个词元和处理 1 个差不多一样快。P 再变大，用时和 P 成正比，每个词元 31 μs，算力达到 6.1 ~ 6.7 TFLOP/s，是峰值的 65% ~ 71%，这时受算力限制。那 P 很小时的 7 ms 花在哪里？</p>
+<div class="viz" id="viz-step">
+  <p class="viz-title">解码一步花在哪里</p>
+  <p class="viz-hint">上一行是 CPU（Python 逐个发射核函数），下一行是 GPU。核函数按平均长度画，是示意；总时间都是实测的。切换到 CUDA Graph 看区别。</p>
+</div>
+<pre data-lang="out" data-title="prefill_decode.py 的输出（第 2 部分）">2) 解码一步（B = 1，上下文 512）：
+   一步发射 150 个核函数，GPU 真正在算的时间合计 2.56 ms
+   逐个发射（普通的 PyTorch）：       7.14 ms
+   录成 CUDA Graph 再重放：           2.69 ms
+   下限：读一遍权重 247 MB 和 KV 缓存 19 MB，按 151.9 GB/s 要 1.75 ms</pre>
+<p>解码一步要发射 150 个核函数（12 层，每层有 LayerNorm、三个矩阵乘法、注意力、写缓存、GELU、残差相加……），每个都很小，GPU 合计只忙 2.56 ms。可 Python 逐个发射它们要 7.1 ms，GPU 大部分时间在等下一个核函数，这就是阶段 05 第 2 章说的发射开销。</p>
+<p><b>CUDA Graph</b> 把这一步的全部核函数录下来，之后每步一次重放：CPU 只发一个命令，GPU 把录好的核函数一个接一个地跑。用时从 7.14 ms 降到 2.69 ms，接近 GPU 真正在忙的 2.56 ms；下限是读一遍 247 MB 权重和 19 MB 缓存的 1.75 ms。</p>
+<pre data-lang="py" data-title="llm_infer.py：录成 CUDA Graph">class GraphedDecode:
+    """把 decode_step 录成一张 CUDA Graph。之后每一步只要把新词元和位置拷进
+    固定的输入张量，再让 GPU 把录好的一百多个核函数原样重放，
+    省掉 Python 逐个发射的开销。录制前的预热会写缓存的第 0 格，
+    所以要在预填充之前创建。"""
+    def __init__(self, model, cache, B):
+        w = model.tok.weight
+        self.tok = torch.zeros(B, 1, dtype=torch.long, device=w.device)
+        self.pos = torch.zeros(B, dtype=torch.long, device=w.device)
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):                   # 在旁路的流上预热几次
+            for _ in range(3):
+                decode_step(model, self.tok, cache, self.pos)
+        torch.cuda.current_stream().wait_stream(s)
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph):
+            self.out = decode_step(model, self.tok, cache, self.pos)
+
+    def __call__(self, tok, pos):
+        self.tok.copy_(tok)
+        self.pos.copy_(pos)
+        self.graph.replay()
+        return self.out</pre>
+<div class="warn">录下来的是固定的核函数和固定的显存地址，所以每步的张量形状、地址都不能变。上一节的 <code>forward_cached</code> 每步看缓存的 <code>:pos + t</code> 段，长度在变，录不了。llm_infer.py 里的 <code>decode_step</code> 改成每步都看整块缓存，用掩码挡住还没写到的格子，形状就固定了；代价是多读了缓存里空着的部分。批大小也录在图里，vLLM 这样的推理引擎会为一组常用的批大小各录一张图。</div>
+<p>解码一步只用了 GPU 的一点点算力：权重读一遍，只为 1 个词元做乘法。如果同时有 B 个请求在生成，把它们拼成一批，权重读一遍就能给 B 个词元用。</p>
+<div class="viz" id="viz-batch">
+  <p class="viz-title">B 个序列一起解码</p>
+  <p class="viz-hint">CUDA Graph，每个序列的上下文 512。切换：每步用时（橙色是输出层那一个矩阵乘法）、每秒生成的词元数、以及 B = 32 时上下文从 128 变到 1024。</p>
+</div>
+<pre data-lang="out" data-title="prefill_decode.py 的输出（第 3、4 部分）">3) B 个序列一起解码（CUDA Graph，上下文 512）：
+      B    每步 ms   其中输出层 ms   词元/秒   KV 缓存 MB   强度 FLOP/字节
+      1      2.70           0.50       370          19        1.0
+      2      3.00           0.58       666          38        1.9
+      4      3.43           1.17      1167          75        3.3
+      8      5.27           1.83      1519         151        5.3
+     16      9.01           3.90      1776         302        7.8
+     32      9.79           1.00      3267         604       10.0
+     64     16.52           1.26      3875        1208       11.7
+   本机的拐点：9.34 TFLOP/s ÷ 151.9 GB/s ≈ 61 FLOP/字节
+
+4) B = 32，上下文从 128 变到 1024（CUDA Graph）：
+     上下文   每步 ms   KV 缓存 MB   权重 MB
+       128      4.91         151       247
+       256      6.60         302       247
+       512      9.84         604       247
+       768     12.91         906       247
+      1024     16.18        1208       247</pre>
+<p>B 从 1 到 64，每步从 2.70 ms 变成 16.5 ms（慢了 6.1 倍），每秒生成的词元从 370 个变成 3875 个（多了 10.5 倍）。算术强度从 1 涨到 11.7 FLOP/字节，仍远低于本机的拐点 61：解码始终受带宽限制，拼批是在用闲着的算力。每步变慢主要是因为要读的 KV 缓存变多了：每个序列 512 个位置 × 36 KB = 19 MB，B = 64 时一共 1208 MB，是权重的 5 倍。第 4 部分固定 B = 32，上下文从 128 到 1024，每步从 4.91 ms 涨到 16.2 ms，和缓存的大小成正比。</p>
+<p>B = 8 和 16 有一处反常：输出层（50257 × 768 的矩阵乘法）单独测要 1.83 ms 和 3.90 ms，比 B = 32 时的 1.00 ms 还慢。这是 cuBLAS 对这两个形状选了一个不合适的核函数。推理引擎要为每个常用的形状挑核函数，原因之一就在这里；自己写的推理代码，换了批大小一定要重新量。</p>
+<div class="note" data-label="首字延迟和字间延迟">用上面测到的数估计一个请求：提示 512 个词元、生成 256 个，B = 1。首字延迟是预填充 512 个词元的 16.0 ms；之后每个字 2.7 ms，生成完一共约 16 + 255 × 2.7 ≈ 705 ms。提示越长，首字延迟越长；同时在生成的请求越多，字间延迟越长。推理服务要在这两个延迟和总吞吐之间取舍。</div>
+</section>
+
+<section class="sec">
+<h2>显存账本：权重与 KV 缓存</h2>
+<div class="key">推理时显存里主要放两样：<b>权重</b>，大小固定；<b>KV 缓存</b>，随请求个数和长度增长。每个词元的 KV 缓存 = 2（k 和 v）× 层数 × KV 头数 × 每头维数 × 每个数的字节数。<b>分组查询注意力</b>（GQA）让几个查询头共用一组 k、v，KV 头数变少，缓存成比例变小；只有一组 k、v 的叫多查询注意力（MQA）。</div>
+<pre data-lang="out" data-title="llm_memory.py 的输出（第 1、2 部分）">1) 每个词元的 KV 缓存（BF16）：2 × 层数 × KV 头数 × 每头维数 × 2 字节
+   模型          层数  头数  KV 头数  每头维数   每词元 KB   4K 词元 GB   权重 GB
+   GPT-2 small     12    12       12        64          36         0.15       0.2
+   Llama-2-7B      32    32       32       128         512         2.15      13.5
+   Llama-2-13B     40    40       40       128         800         3.36      26.0
+   Falcon-7B       32    71        1        64           8         0.03      14.4
+   Llama-3-8B      32    32        8       128         128         0.54      16.1
+   Llama-3-70B     80    64        8       128         320         1.34     141.2
+
+2) GPT-2 small 大小的模型，8 个序列 × 1024 个位置的缓存：
+   公式 301,989,888 字节，实际多占了 301,989,888 字节，一致：True</pre>
+<p>Llama-2-7B 每个查询头都有自己的 k、v，每个词元 512 KB，一个 4096 词元的请求就要 2.15 GB。Llama-3-8B 用 GQA，32 个查询头共用 8 组 k、v，每个词元 128 KB，是前者的 1/4。Falcon-7B 用 MQA，只有 1 组，每个词元 8 KB。第 2 部分在 GPU 上真的分配了一块缓存，多占的显存和公式算的一个字节都不差。</p>
+<div class="viz" id="viz-mem">
+  <p class="viz-title">一张卡的显存账本</p>
+  <p class="viz-hint">选模型、显卡、权重格式和每个请求的长度。条形图是整张卡的显存：权重、能放下的请求的 KV 缓存、按 90% 可用留出的余量。下面是解码一步的时间下限。</p>
+</div>
+<pre data-lang="out" data-title="llm_memory.py 的输出（第 3、4 部分）">3) 权重放上去以后，剩下的显存能放多少词元（按 90% 可用）：
+   显卡   模型          权重   权重 GB   剩下 GB     能放的词元   4K 请求数
+   24 GB  Llama-2-7B    BF16     13.5       8.1         15,488        3.8
+   24 GB  Llama-2-7B    INT4      3.5      18.1         34,570        8.4
+   24 GB  Llama-3-8B    BF16     16.1       5.5         42,267       10.3
+   24 GB  Llama-3-8B    INT4      4.1      17.5        133,206       32.5
+   24 GB  Llama-3-70B   BF16    141.2   放不下
+   24 GB  Llama-3-70B   INT4     36.4   放不下
+   80 GB  Llama-2-7B    BF16     13.5      58.5        111,618       27.3
+   80 GB  Llama-2-7B    INT4      3.5      68.5        130,700       31.9
+   80 GB  Llama-3-8B    BF16     16.1      55.9        426,788      104.2
+   80 GB  Llama-3-8B    INT4      4.1      67.9        517,727      126.4
+   80 GB  Llama-3-70B   BF16    141.2   放不下
+   80 GB  Llama-3-70B   INT4     36.4      35.6        108,633       26.5
+
+4) Llama-3-8B（BF16），每个请求 4096 个词元，解码一步至少要多久：
+   （权重 + 这一批的 KV 缓存）÷ 带宽
+   显卡                  批大小   要读的 GB   每步 ms   每秒词元（整批）
+   24 GB，1008 GB/s       1        16.6      16.5            61
+   24 GB，1008 GB/s       4        18.2      18.1           221
+   24 GB，1008 GB/s       8        20.4      20.2           396
+   80 GB，2039 GB/s       1        16.6       8.1           123
+   80 GB，2039 GB/s       8        20.4      10.0           801
+   80 GB，2039 GB/s      32        33.2      16.3         1,963
+   80 GB，2039 GB/s      96        67.6      33.2         2,896</pre>
+<p>24 GB 的卡放 BF16 的 Llama-3-8B，权重 16.1 GB，剩下的只够 10 个 4K 长度的请求；Llama-2-7B 权重更小，却只能放 3.8 个，因为它每个词元的缓存是 4 倍。权重换成 INT4，Llama-3-8B 能放 32 个。70B 的模型用 INT4 也要 36 GB，放不进 24 GB 的卡，放进 80 GB 的卡后还剩 35.6 GB 给缓存。</p>
+<p>第 4 部分是解码一步的时间下限：权重和这一批的缓存都要读一遍。B = 1 时 1008 GB/s 的卡每步至少 16.5 ms，一秒最多 61 个词元；B = 8 时每步 20.2 ms，整批每秒 396 个。批越大、请求越长，缓存在要读的字节里占得越多：80 GB 的卡上 B = 96 时，缓存 51 GB，是权重的 3 倍。所以压缩 KV 缓存（GQA、把缓存量化成 INT8 或 FP8）和压缩权重一样重要。上一节实测的 B = 1 解码是 2.69 ms，下限 1.75 ms，达到了下限的 65%。</p>
+</section>
+
+<section class="sec">
+<h2>批处理：静态与连续</h2>
+<div class="key"><b>静态批处理</b>：凑够一批请求一起生成，直到这批里最长的那个生成完，才换下一批；先生成完的请求只能占着位置空等。<b>连续批处理</b>（也叫迭代级调度）：每一步结束都检查一遍，哪个请求生成完了，下一步就把排队的请求放进来。生成长度相差越大，两者差得越多。</div>
+<div class="viz" id="viz-sched">
+  <p class="viz-title">16 个槽位的时间线</p>
+  <p class="viz-hint">64 个请求同时到达，每个要生成 4 ~ 88 个字。横轴是解码步数，每一行是一个槽位，每个色块是一个请求从进来到生成完。灰色是空着的槽位。鼠标停在色块上看是哪个请求。数据来自 batching_llm.py 的实际运行。</p>
+</div>
+<pre data-lang="py" data-title="batching_llm.py：一个最小的调度器">def serve(B, policy):
+    """B 个槽位。policy："static" 全空了才放下一批；"continuous" 有空就放。"""
+    cache = KVCache(model, B)
+    step = GraphedDecode(model, cache, B)
+    tok = torch.zeros(B, 1, dtype=torch.long, device=dev)    # 每个槽位最新的词元
+    pos = torch.zeros(B, dtype=torch.long, device=dev)       # 它在序列里的位置
+    act = torch.zeros(B, dtype=torch.long, device=dev)       # 槽位里有没有请求
+    slots, queue, out, info = [None] * B, deque(reqs), {}, {}
+    steps = busy = t_pre = 0
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+
+    def admit(b):                                    # 放一个新请求进第 b 个槽位
+        r = queue.popleft()
+        logits = forward_cached(model, r["prompt"], cache.slot(b), 0,
+                                last_only=True)
+        tok[b, 0] = logits[0, -1].argmax()           # 预填充，得到第一个字
+        pos[b], act[b], slots[b] = r["prompt"].shape[1], 1, r
+        out[r["id"]] = [tok[b, 0].item()]            # .item() 会等 GPU 算完
+        info[r["id"]] = {"slot": b, "s0": steps, "ttft": time.perf_counter() - t0}
+
+    while queue or any(r is not None for r in slots):
+        if policy == "continuous" or all(r is None for r in slots):
+            for b in range(B):                       # 1. 空槽位放新请求
+                if slots[b] is None and queue:
+                    ta = time.perf_counter()
+                    admit(b)
+                    t_pre += time.perf_counter() - ta
+        nxt = step(tok, pos)[:, -1].argmax(-1)       # 2. 所有槽位一起前进一步
+        tok[:, 0] = nxt
+        pos += act
+        steps += 1
+        nl = nxt.tolist()
+        for b, r in enumerate(slots):                # 3. 收下结果，生成完的腾出槽位
+            if r is None:
+                continue
+            busy += 1
+            out[r["id"]].append(nl[b])
+            if len(out[r["id"]]) == r["n"]:
+                info[r["id"]].update(s1=steps, done=time.perf_counter() - t0)
+                slots[b], act[b], pos[b] = None, 0, 0
+    torch.cuda.synchronize()
+    wall = time.perf_counter() - t0
+    m = {"wall": wall, "steps": steps, "util": busy / (steps * B), "pre": t_pre}
+    return out, info, m</pre>
+<p>调度器的循环每次做三件事：有空槽位就放新请求进来（对它的提示做预填充，写进这个槽位的缓存）；所有槽位一起解码一步；收下结果，生成完的请求腾出槽位。两种策略只差循环里第一个 if 的条件。每个槽位有自己的位置 <code>pos</code>，<code>decode_step</code> 按各自的位置写缓存、按各自的长度做掩码，所以长短不同的请求可以拼在一批里。</p>
+<pre data-lang="out" data-title="batching_llm.py 的输出">1) 64 个请求，一共要生成 1697 个字；每个最少 4 个，最多 88 个，中位数 15
+   三种调度（槽位利用率 = 有请求的槽位步数 ÷ 全部槽位步数）：
+   调度        槽位  解码步数  利用率  用时 s  字/秒  平均首字 s  平均完成 s
+   一个一个来     1      1633    100%    0.97   1745        0.47        0.48
+   静态批处理    16       323     32%    0.48   3502        0.21        0.25
+   连续批处理    16       141     72%    0.32   5322        0.12        0.18
+   连续批处理的 0.32 s 里，64 次预填充占 0.19 s，141 步解码占 0.13 s
+
+2) 和单独生成相比，静态和连续批处理生成的文字都一样的请求：64 / 64
+   例如第 21 个请求
+   提示：码？⏎方法用途安全（不改变服务器状态）幂等（执行多次与一次效果相
+   生成：同的 ID 和 ID 和 ID </pre>
+<p>静态批处理要 323 步，槽位只用了 32%：每批 16 个请求，中位数只生成 15 个字，最长的却有 88 个，其余槽位大部分时间空着。连续批处理只要 141 步，槽位利用率 72%，每秒生成 5322 个字，是一个一个来的 3.0 倍，平均首字延迟也最短（0.12 s）。64 个请求生成的文字和单独生成时完全一样：拼批只改变怎样安排计算，不改变结果。</p>
+<p>但连续批处理的 0.32 s 里，有 0.19 s 花在 64 次预填充上：这里的预填充是一个请求一个请求做的，没有拼批，也没有录成 CUDA Graph。推理引擎会把同一时刻进来的多个提示拼在一起预填充，或者把长提示切成几块，和别的请求的解码混在同一步里做（chunked prefill），这样既不浪费算力，正在生成的请求也不会被一个很长的预填充卡住。</p>
+<div class="note" data-label="拼批会不会改变结果">这个小模型用 FP32，64 个请求一个字都没变。大模型用 BF16 时，批大小不同，cuBLAS 可能选不同的核函数，加法的顺序变了，舍入误差就不同，偶尔会让某一步的最大值换一个词元。要让结果和批大小无关，需要专门写“批不变”的核函数。</div>
+</section>
+
+<section class="sec">
+<h2>分页注意力与推理引擎</h2>
+<div class="key">连续批处理让请求随时进出，KV 缓存怎样分配就成了问题：一个请求最后会生成多长，事先不知道。按最大长度连续预留，大部分格子空着。<b>PagedAttention</b>（vLLM）把缓存切成固定大小的块（例如每块 16 个词元），生成到哪里分配到哪里；每个序列有一张<b>块表</b>，记录它的第几个逻辑块放在哪个物理块。这和操作系统的分页是同一个办法。</div>
+<div class="viz" id="viz-frag">
+  <p class="viz-title">连续预留和分页</p>
+  <p class="viz-hint">paged_kv.py 里 1000 个请求的前 8 个。每一行是一个请求占的缓存：蓝色是真正用到的格子，浅红是预留了却没用上的。切换两种分配方式。</p>
+</div>
+<pre data-lang="out" data-title="paged_kv.py 的输出（第 1 部分）">1) 1000 个请求，提示 + 生成的长度：平均 410，中位数 323，最长 1493
+   最长允许 2048 个词元；KV 缓存一共能放 65,536 个词元
+   做法                     每个请求占的格子   真正用到   能同时放的请求
+   连续预留 2048 格                 2048      20.0%           32.0
+   理想：事先知道长度                410     100.0%          159.8
+   分页，每块 16 格                  418      96.7%          157.0
+   分页时每个请求平均只在最后一块里空着 7.5 格</pre>
+<p>请求平均 410 个词元，最长允许 2048 个。按最大长度预留，用到的只有 20%，65536 个格子只能同时放 32 个请求。分页时每个请求只在最后一块里空着几格（平均 7.5 格），用到 96.7%，能放 157 个，和“事先知道每个请求多长”的理想情况（160 个）几乎一样。</p>
+<pre data-lang="py" data-title="paged_kv.py：按块表读写的前向">@torch.no_grad()
+def forward_paged(model, idx, kv, table, pos):
+    """和 forward_cached 做的事一样，只是 k、v 存在分散的物理块里：
+    逻辑位置 p 在物理块 table[p // BS] 的第 p % BS 格。块不够时按需再要一块。"""
+    t = idx.shape[1]
+    while len(table) * BS &lt; pos + t:
+        table.append(kv.alloc())
+    p = torch.arange(pos, pos + t, device=dev)
+    tb = torch.tensor(table, device=dev)
+    blk, off = tb[p // BS], p % BS                    # 地址翻译：(物理块, 块内偏移)
+    mask = None
+    if t &gt; 1:
+        mask = torch.arange(pos + t, device=dev)[None, :] &lt;= p[:, None]
+    x = model.tok(idx) + model.pos(p)
+    for i, b in enumerate(model.blocks):
+        a, E = b.attn, x.shape[-1]
+        q, k, v = a.qkv(b.ln1(x)).split(E, dim=-1)
+        q, k, v = (z.view(1, t, a.H, -1).transpose(1, 2) for z in (q, k, v))
+        kv.k[i, blk, :, off] = k[0].transpose(0, 1)   # 写进各自的物理块，(t, H, d)
+        kv.v[i, blk, :, off] = v[0].transpose(0, 1)
+        # 按块表把各块拼回连续的一段：(块数, H, BS, d) → (1, H, 块数 × BS, d)
+        gather = lambda c: c[i, tb].transpose(0, 1).flatten(1, 2)[None, :, :pos + t]
+        K, V = gather(kv.k), gather(kv.v)
+        y = F.scaled_dot_product_attention(q, K, V, attn_mask=mask)
+        x = x + a.proj(y.transpose(1, 2).reshape(1, t, E))
+        x = x + b.mlp(b.ln2(x))
+    return model.head(model.ln(x[:, -1:]))</pre>
+<p>和 <code>forward_cached</code> 比，只多了一步地址翻译：位置 p 在第 p // 16 个逻辑块的第 p % 16 格，查块表得到物理块号。写的时候按翻译出的地址写，读的时候按块表把各个物理块拼回连续的 k、v，再做注意力。真正的推理引擎不拼：注意力核函数直接按块表去各个块里读。</p>
+<div class="viz" id="viz-paged">
+  <p class="viz-title">块表：逻辑位置 → 物理块</p>
+  <p class="viz-hint">右边是 64 个物理块组成的池。选一个请求、拖动位置 p，看地址怎样翻译。最后一项是两个共用前缀的请求。数据来自 paged_kv.py 的实际运行。</p>
+</div>
+<pre data-lang="out" data-title="paged_kv.py 的输出（第 2、3 部分）">2) 三个请求交替生成，每个 40 个字。块表（逻辑块 0, 1, 2, … 对应的物理块）：
+   “进程和线程的区别” 48 个词元 → 物理块 [36, 29, 20]
+      生成：。⏎核心问题怎样变化？⏎核心问题怎样怎样怎样怎样……
+   “页表把虚拟地址翻译成物理地址，” 55 个词元 → 物理块 [58, 7, 12, 30]
+      生成：内存中的物理地址空间。⏎页表项页框号 + + +……
+   “TCP 的三次握手” 49 个词元 → 物理块 [24, 39, 53]
+      生成：；HTTP 握手；HTTTTTP / / HTT……
+   和连续缓存生成的文字一样：3 / 3
+   用了 10 块 = 160 格，存了 149 个词元的 k、v
+
+3) 两个请求共用 48 个字的开头（3 块），各自再加一句问题、生成 40 个字：
+   “问：什么是死锁？” 块表 [53, 39, 24, 30, 12, 7]
+   “问：什么是缓存？” 块表 [53, 39, 24, 58, 20, 29]
+   前 3 块是同一批物理块，引用计数 [3, 3, 3]（前缀自己 1 次，两个请求各 1 次）
+   不共享要 12 块，共享只用 9 块；前缀的 48 个字也只预填充了一次
+   和不共享时生成的文字一样：2 / 2</pre>
+<p>三个请求交替生成，谁需要新块就从打乱的空闲列表里取一块，所以每个请求的块散落在池子各处，块表把它们串起来；生成的文字和连续缓存的完全一样。第 3 部分两个请求有同样的 48 个字开头，它们的块表前 3 项指向同一批物理块，引用计数是 3；不共享要 12 块，共享只要 9 块，开头的 48 个字也只预填充了一次。共享的块不能被改写：如果共享的部分没有正好填满最后一块，某个请求要往这一块里写新词元时，得先复制一份再写（写时复制）。</p>
+<table>
+  <thead><tr><th>操作系统（虚拟内存）</th><th>KV 缓存（PagedAttention）</th></tr></thead>
+  <tbody>
+    <tr><td>基址与界限：每个程序一段连续内存，有外部碎片</td><td>每个请求按最大长度连续预留，大部分空着</td></tr>
+    <tr><td>虚拟页 / 物理页框</td><td>逻辑块 / 物理块</td></tr>
+    <tr><td>页表：虚拟页号 → 页框号</td><td>块表：逻辑块号 → 物理块号</td></tr>
+    <tr><td>按需调页：用到才分配</td><td>生成到哪里分配到哪里</td></tr>
+    <tr><td>共享页、fork 后写时复制</td><td>共享前缀的块、写时复制</td></tr>
+    <tr><td>内部碎片只出现在每个进程的最后一页</td><td>空格只出现在每个请求的最后一块</td></tr>
+  </tbody>
+</table>
+<p>如果你做过<a href="../../01-计算机科学基础/04-操作系统/lab.html">操作系统的虚拟内存试验台</a>，会发现 v1（基址与界限）到 v2（分页与页表）、v4（按需调页）这几步，和这里从连续预留到分页缓存是同一条路。</p>
+<p>本章的几个脚本加起来，就是一个推理引擎的骨架：KV 缓存、CUDA Graph、按各自位置拼批的解码、连续批处理的调度、分页的缓存。真正的推理引擎在这副骨架上做了大量的工程：</p>
+<table>
+  <thead><tr><th>做什么</th><th>解决什么</th></tr></thead>
+  <tbody>
+    <tr><td>按块表直接读的注意力核函数（PagedAttention、FlashAttention 的分块解码）</td><td>不用把块拼回连续的显存，少读少写</td></tr>
+    <tr><td>预填充拼批、切块预填充（chunked prefill）</td><td>预填充也用满算力，长提示不卡住别人的解码</td></tr>
+    <tr><td>前缀缓存（vLLM 的自动前缀缓存、SGLang 的 RadixAttention）</td><td>相同的系统提示、多轮对话的历史只算一次、只存一份</td></tr>
+    <tr><td>权重量化（第 2 章）、KV 缓存量化（INT8、FP8）</td><td>少读字节、多放请求</td></tr>
+    <tr><td>投机解码：小模型先猜几个词元，大模型一次前向验证</td><td>解码受带宽限制，一次验证几个词元，读一遍权重能产出不止一个词元</td></tr>
+    <tr><td>张量并行（阶段 05 第 3 章）</td><td>一张卡放不下的模型分到几张卡上</td></tr>
+  </tbody>
+</table>
+<p>常见的推理引擎：<b>vLLM</b>（PagedAttention 的出处）、<b>SGLang</b>、NVIDIA 的 <b>TensorRT-LLM</b>（它把连续批处理叫 in-flight batching），以及在 CPU 和个人电脑上跑量化模型的 <b>llama.cpp</b>。它们的接口都差不多：给一批提示和采样参数，返回生成的文字；或者启动一个兼容 OpenAI 接口的 HTTP 服务，和第 1 章的推理服务是一样的结构。</p>
+<div class="tip">选推理方案时先估算：模型权重多大（第 2 章）、每个词元的 KV 缓存多大、要同时服务多少个请求、多长的上下文。用本章的公式算出显存和每步的时间下限，再用推理引擎自带的压测工具实测，看达到了下限的几成。</div>
+</section>
+
+<section class="end" id="summary">
+<h2>本章小结</h2>
+<div class="summary-grid">
+  <div><b>自回归</b>一次生成一个词元，生成 n 个就要跑 n 次模型。不用缓存时要算的位置随长度平方增长。</div>
+  <div><b>KV 缓存</b>存下算过的 k、v，每步只算新词元。用显存换计算，结果和不用缓存一样。</div>
+  <div><b>预填充与解码</b>预填充一次处理整段提示，受算力限制；解码每步一个词元，受带宽和发射开销限制。CUDA Graph 把一步从 7.14 ms 降到 2.69 ms。</div>
+  <div><b>拼批</b>权重读一遍给 B 个序列用。B 从 1 到 64，每秒词元多 10.5 倍；批大了以后，读 KV 缓存成了大头。</div>
+  <div><b>显存账本</b>权重固定；KV 缓存 = 2 × 层数 × KV 头数 × 每头维数 × 字节数，再乘以请求数和长度。GQA、量化都能多放请求。</div>
+  <div><b>连续批处理与分页</b>连续批处理让槽位利用率从 32% 到 72%；分页的缓存按需分配，用块表翻译地址，能放的请求从 32 个到 157 个。</div>
+</div>
+</section>
+
+<section class="end" id="exercises">
+<h2>练习</h2>
+<ol class="exercises">
+  <li>提示 100 个词元，生成 100 个。不用缓存一共要送进模型多少个位置？用缓存呢？ <span class="lvl e">基础</span>
+    <details><summary>查看解答</summary><p>不用缓存：第 i 步（i 从 0 开始）送进 100 + i 个，总共 100 × 100 + (0 + 1 + … + 99) = 10000 + 4950 = 14950 个。用缓存：预填充 100 个，之后 99 步各 1 个，共 199 个，约为前者的 1/75。</p></details></li>
+  <li>Llama-3-8B 的 KV 缓存改用 INT8 存（每个数 1 字节，缩放系数忽略不计）。24 GB 的卡、BF16 权重，能同时放多少个 4096 词元的请求？ <span class="lvl e">基础</span>
+    <details><summary>查看解答</summary><p>每个词元 2 × 32 × 8 × 128 × 1 = 65536 字节 = 64 KB，一个 4096 词元的请求 0.27 GB。可用 24 × 0.9 − 16.06 = 5.54 GB，能放 5.54 / 0.27 ≈ 20.6 个，是 BF16 缓存时（10.3 个）的两倍。</p></details></li>
+  <li>本机上预填充 1 个词元和 256 个词元的用时都在 7 ms 上下，为什么？预填充多长以后才是受算力限制？用算术强度估计：预填充 P 个词元，每读 1 字节权重大约做 P 次浮点运算。 <span class="lvl m">进阶</span>
+    <details><summary>查看解答</summary><p>P 小的时候，时间花在 Python 逐个发射 150 个核函数上（约 7 ms），GPU 真正的计算不到这个数，所以用时几乎不变。按强度看，BF16 每个权重 2 字节、每个词元对它做 2 次运算（乘和加），强度约等于 P；本机拐点是 9.34 TFLOP/s ÷ 151.9 GB/s ≈ 61，P 超过几十以后就该受算力限制了。实测里 P ≥ 256 时每个词元 31 μs，达到峰值的 61% ~ 71%，和这个判断一致；P 在 64 ~ 256 之间被发射开销盖住了，看不出来。</p></details></li>
+  <li>连续批处理的槽位利用率是 72%，不是 100%。空着的槽位出现在什么时候？如果请求不是同时到达，而是源源不断地来，利用率会怎样变化？ <span class="lvl m">进阶</span>
+    <details><summary>查看解答</summary><p>出现在最后：排队的请求放完以后，生成完的槽位没有新请求可放，剩下几个长请求单独跑完（时间线右边越来越稀）。请求源源不断时，只要队列里一直有请求，槽位就一直是满的，利用率接近 100%；这时的限制变成了显存：每个槽位的 KV 缓存要放得下，这就是下一节分页要解决的问题。</p></details></li>
+  <li>一个聊天服务用 INT4 的 Llama-3-8B，所有用户共用一段 2048 个词元的系统提示，同时有 30 个用户在对话。块大小 16。共享前缀能省多少块、多少显存？共享的最后一块会不会需要写时复制？ <span class="lvl h">挑战</span>
+    <details><summary>查看解答</summary><p>2048 个词元正好 128 块。不共享时 30 个用户各存一份，共享时只存一份，省下 29 × 128 = 3712 块，即 29 × 2048 = 59392 个词元 × 128 KB ≈ 7.8 GB。2048 是 16 的整数倍，前缀正好填满最后一块，用户自己的内容从新的一块开始写，不需要写时复制；如果系统提示是 2050 个词元，第 129 块只填了 2 格，每个用户往里写第一个自己的词元前，都要先复制这一块。</p></details></li>
+</ol>
+</section>
+
+<section class="end" id="more">
+<h2>配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/llm_infer.py">llm_infer.py</a> <span class="muted">— 本章的小推理引擎：KV 缓存、带缓存的前向、按各自位置的解码、CUDA Graph</span></li>
+  <li><a href="代码示例/kv_cache.py">kv_cache.py</a> <span class="muted">— 一步一步生成；用不用缓存，算多少个位置、结果是否一样、各要多久</span></li>
+  <li><a href="代码示例/prefill_decode.py">prefill_decode.py</a> <span class="muted">— 预填充的用时和算力；解码一步花在哪里；拼批和上下文长度</span></li>
+  <li><a href="代码示例/llm_memory.py">llm_memory.py</a> <span class="muted">— 每个词元的 KV 缓存；一张卡能放多少请求；解码一步的时间下限</span></li>
+  <li><a href="代码示例/batching_llm.py">batching_llm.py</a> <span class="muted">— 一个一个来、静态批处理、连续批处理的实际运行</span></li>
+  <li><a href="代码示例/paged_kv.py">paged_kv.py</a> <span class="muted">— 连续预留和分页的浪费；块表；共享前缀</span></li>
+  <li><a href="https://arxiv.org/abs/2211.05102" target="_blank" rel="noopener">Pope 等：Efficiently Scaling Transformer Inference</a> <span class="muted">— 预填充、解码、KV 缓存的计算量和显存分析</span></li>
+  <li><a href="https://arxiv.org/abs/1911.02150" target="_blank" rel="noopener">Shazeer：Fast Transformer Decoding: One Write-Head is All You Need</a> <span class="muted">— 多查询注意力</span></li>
+  <li><a href="https://arxiv.org/abs/2305.13245" target="_blank" rel="noopener">Ainslie 等：GQA</a> <span class="muted">— 分组查询注意力</span></li>
+  <li><a href="https://www.usenix.org/conference/osdi22/presentation/yu" target="_blank" rel="noopener">Yu 等：Orca</a> <span class="muted">— 迭代级调度（连续批处理）</span></li>
+  <li><a href="https://arxiv.org/abs/2309.06180" target="_blank" rel="noopener">Kwon 等：Efficient Memory Management for Large Language Model Serving with PagedAttention</a> <span class="muted">— vLLM 的论文</span></li>
+  <li><a href="https://arxiv.org/abs/2403.02310" target="_blank" rel="noopener">Agrawal 等：Sarathi-Serve</a> <span class="muted">— 切块预填充，平衡吞吐和延迟</span></li>
+  <li><a href="https://arxiv.org/abs/2312.07104" target="_blank" rel="noopener">Zheng 等：SGLang</a> <span class="muted">— RadixAttention 前缀缓存</span></li>
+  <li><a href="https://arxiv.org/abs/2211.17192" target="_blank" rel="noopener">Leviathan 等：Fast Inference from Transformers via Speculative Decoding</a> <span class="muted">— 投机解码</span></li>
+  <li><a href="https://pytorch.org/docs/stable/notes/cuda.html#cuda-graphs" target="_blank" rel="noopener">PyTorch 文档：CUDA Graphs</a> <span class="muted">— 录制、重放和限制</span></li>
+  <li><a href="https://docs.vllm.ai/" target="_blank" rel="noopener">vLLM 文档</a> <span class="muted">— 推理引擎的用法和设计</span></li>
+  <li><a href="https://github.com/ggml-org/llama.cpp" target="_blank" rel="noopener">llama.cpp</a> <span class="muted">— 在 CPU 和个人电脑上跑量化模型</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script src="../assets/pt.js"></script>
+<script>
+const D = {"batching_llm":{"batching_llm":{"n":[5,30,17,14,10,50,34,64,82,13,6,4,39,8,6,49,54,24,26,8,7,16,52,10,78,4,4,4,15,7,61,6,5,57,4,5,10,82,13,28,9,7,11,27,61,17,88,17,57,5,14,4,14,14,15,35,79,34,16,5,60,34,5,58],"runs":{"一个一个来":{"B":1,"wall":0.9723,"steps":1633,"util":1.0,"pre":0.1976,"ttft":0.472,"done":0.484,"max":0.9722,"spans":[[0,0,0,4],[0,1,4,33],[0,2,33,49],[0,3,49,62],[0,4,62,71],[0,5,71,120],[0,6,120,153],[0,7,153,216],[0,8,216,297],[0,9,297,309],[0,10,309,314],[0,11,314,317],[0,12,317,355],[0,13,355,362],[0,14,362,367],[0,15,367,415],[0,16,415,468],[0,17,468,491],[0,18,491,516],[0,19,516,523],[0,20,523,529],[0,21,529,544],[0,22,544,595],[0,23,595,604],[0,24,604,681],[0,25,681,684],[0,26,684,687],[0,27,687,690],[0,28,690,704],[0,29,704,710],[0,30,710,770],[0,31,770,775],[0,32,775,779],[0,33,779,835],[0,34,835,838],[0,35,838,842],[0,36,842,851],[0,37,851,932],[0,38,932,944],[0,39,944,971],[0,40,971,979],[0,41,979,985],[0,42,985,995],[0,43,995,1021],[0,44,1021,1081],[0,45,1081,1097],[0,46,1097,1184],[0,47,1184,1200],[0,48,1200,1256],[0,49,1256,1260],[0,50,1260,1273],[0,51,1273,1276],[0,52,1276,1289],[0,53,1289,1302],[0,54,1302,1316],[0,55,1316,1350],[0,56,1350,1428],[0,57,1428,1461],[0,58,1461,1476],[0,59,1476,1480],[0,60,1480,1539],[0,61,1539,1572],[0,62,1572,1576],[0,63,1576,1633]]},"静态批处理":{"B":16,"wall":0.4846,"steps":323,"util":0.316,"pre":0.1948,"ttft":0.2086,"done":0.2535,"max":0.4845,"spans":[[0,0,0,4],[1,1,0,29],[2,2,0,16],[3,3,0,13],[4,4,0,9],[5,5,0,49],[6,6,0,33],[7,7,0,63],[8,8,0,81],[9,9,0,12],[10,10,0,5],[11,11,0,3],[12,12,0,38],[13,13,0,7],[14,14,0,5],[15,15,0,48],[0,16,81,134],[1,17,81,104],[2,18,81,106],[3,19,81,88],[4,20,81,87],[5,21,81,96],[6,22,81,132],[7,23,81,90],[8,24,81,158],[9,25,81,84],[10,26,81,84],[11,27,81,84],[12,28,81,95],[13,29,81,87],[14,30,81,141],[15,31,81,86],[0,32,158,162],[1,33,158,214],[2,34,158,161],[3,35,158,162],[4,36,158,167],[5,37,158,239],[6,38,158,170],[7,39,158,185],[8,40,158,166],[9,41,158,164],[10,42,158,168],[11,43,158,184],[12,44,158,218],[13,45,158,174],[14,46,158,245],[15,47,158,174],[0,48,245,301],[1,49,245,249],[2,50,245,258],[3,51,245,248],[4,52,245,258],[5,53,245,258],[6,54,245,259],[7,55,245,279],[8,56,245,323],[9,57,245,278],[10,58,245,260],[11,59,245,249],[12,60,245,304],[13,61,245,278],[14,62,245,249],[15,63,245,302]]},"连续批处理":{"B":16,"wall":0.3188,"steps":141,"util":0.7238,"pre":0.1908,"ttft":0.1213,"done":0.1827,"max":0.3187,"spans":[[0,0,0,4],[1,1,0,29],[2,2,0,16],[3,3,0,13],[4,4,0,9],[5,5,0,49],[6,6,0,33],[7,7,0,63],[8,8,0,81],[9,9,0,12],[10,10,0,5],[11,11,0,3],[12,12,0,38],[13,13,0,7],[14,14,0,5],[15,15,0,48],[11,16,3,56],[0,17,4,27],[10,18,5,30],[14,19,5,12],[13,20,7,13],[4,21,9,24],[9,22,12,63],[14,23,12,21],[3,24,13,90],[13,25,13,16],[2,26,16,19],[13,27,16,19],[2,28,19,33],[13,29,19,25],[14,30,21,81],[4,31,24,29],[13,32,25,29],[0,33,27,83],[1,34,29,32],[4,35,29,33],[13,36,29,38],[10,37,30,111],[1,38,32,44],[2,39,33,60],[4,40,33,41],[6,41,33,39],[12,42,38,48],[13,43,38,64],[6,44,39,99],[4,45,41,57],[1,46,44,131],[12,47,48,64],[15,48,48,104],[5,49,49,53],[5,50,53,66],[11,51,56,59],[4,52,57,70],[11,53,59,72],[2,54,60,74],[7,55,63,97],[9,56,63,141],[12,57,64,97],[13,58,64,79],[5,59,66,70],[4,60,70,129],[5,61,70,103],[11,62,72,76],[2,63,74,131]]}},"same":64}},"kv_cache":{"kv_cache":{"steps":[{"inp":"虚拟内存","cand":[["，",0.179],["⏎",0.092],["。",0.078]]},{"inp":"虚拟内存，","cand":[["用",0.048],["只",0.042],["但",0.037]]},{"inp":"虚拟内存，用","cand":[[" ",0.347],["户",0.25],["于",0.042]]},{"inp":"虚拟内存，用 ","cand":[["I",0.07],["P",0.064],["L",0.05]]},{"inp":"虚拟内存，用 I","cand":[["P",0.271],["/",0.111],["I",0.088]]},{"inp":"虚拟内存，用 IP","cand":[[" ",0.448],["v",0.173],["I",0.156]]},{"inp":"虚拟内存，用 IP ","cand":[["地",0.147],["的",0.116],["和",0.067]]},{"inp":"虚拟内存，用 IP 地","cand":[["址",0.988],["方",0.003],["地",0.001]]}],"count":[[4,100,5350,103],[24,500,136750,523],[1000,1000,1499500,1999],[1000,4000,11998000,4999]],"same":true,"curve":[[16,7.636,7.137],[128,7.426,6.7],[256,8.075,7.11],[384,12.359,6.66],[512,14.957,7.263],[640,19.51,7.048],[768,24.025,6.584],[896,28.926,6.537],[1023,32.425,6.676]],"total":[24,500,5.515,3.521]}},"llm_memory":{"llm_memory":{"models":[{"name":"GPT-2 small","n":124000000.0,"L":12,"H":12,"kvh":12,"d":64,"kv":36864},{"name":"Llama-2-7B","n":6740000000.0,"L":32,"H":32,"kvh":32,"d":128,"kv":524288},{"name":"Llama-2-13B","n":13000000000.0,"L":40,"H":40,"kvh":40,"d":128,"kv":819200},{"name":"Falcon-7B","n":7220000000.0,"L":32,"H":71,"kvh":1,"d":64,"kv":8192},{"name":"Llama-3-8B","n":8030000000.0,"L":32,"H":32,"kvh":8,"d":128,"kv":131072},{"name":"Llama-3-70B","n":70600000000.0,"L":80,"H":64,"kvh":8,"d":128,"kv":327680}],"check":[301989888,301989888],"cap":[["24 GB","Llama-2-7B","BF16",13.48,15488],["24 GB","Llama-2-7B","INT4",3.48,34570],["24 GB","Llama-3-8B","BF16",16.06,42267],["24 GB","Llama-3-8B","INT4",4.14,133206],["80 GB","Llama-2-7B","BF16",13.48,111618],["80 GB","Llama-2-7B","INT4",3.48,130700],["80 GB","Llama-3-8B","BF16",16.06,426788],["80 GB","Llama-3-8B","INT4",4.14,517727],["80 GB","Llama-3-70B","INT4",36.4,108633]],"low":[["24 GB",1008,1,16.6,16.47],["24 GB",1008,4,18.21,18.06],["24 GB",1008,8,20.35,20.19],["80 GB",2039,1,16.6,8.14],["80 GB",2039,8,20.35,9.98],["80 GB",2039,32,33.24,16.3],["80 GB",2039,96,67.6,33.15]]}},"paged_kv":{"paged_kv":{"frag":[["连续预留 2048 格",2048.0,0.2002,32.0],["理想：事先知道长度",410.0,1.0,159.8],["分页，每块 16 格",417.5,0.9674,157.0]],"lens":[231,470,106,61,132,501,189,730,193,322,198,218,217,72,143,397,745,566,74,201,548,780,145,822,191,225,888,184,91,384,423,895,112,114,110,128,78,840,403,648,215,501,279,54,224,161,810,652,91,408,591,1038,599,519,588,118,603,190,422,104,416,745,216,776,494,161,243,279,674,1251,152,147,536,777,1306,843,263,79,561,139,178,857,812,82,397,412,294,134,408,81,371,681,652,578,60,97,496,269,108,117,977,623,414,413,49,343,61,57,284,299,113,514,91,1000,602,49,200,209,243,301,402,209,92,483,43,111,133,92,242,55,138,471,152,590,661,174,241,219,569,552,989,704,958,181,212,87,693,190,255,57,264,49,138,533,790,44,558,443,170,240,137,161,60,409,289,199,171,409,65,180,862,418,879,353,70,607,260,151,761,62,262,152,966,301,432,344,162,448,439,472,774,808,213,546,113,84,318,358,251,212],"tables":[{"prompt":"进程和线程的区别","len":48,"table":[36,29,20]},{"prompt":"页表把虚拟地址翻译成物理地址，","len":55,"table":[58,7,12,30]},{"prompt":"TCP 的三次握手","len":49,"table":[24,39,53]}],"same":3,"share":{"tables":[[53,39,24,30,12,7],[53,39,24,58,20,29]],"alone":12,"shared":9,"same":2}}},"prefill_decode":{"prefill_decode":{"N":124439808,"w_bytes":247306752,"kv_tok":36864,"bw":151.9,"peak":9.34,"prefill":[[1,6.736,0.037],[16,8.209,0.342],[64,7.575,1.467],[128,7.58,2.962],[256,8.106,5.68],[512,15.96,6.067],[1024,31.906,6.673]],"step":{"kernels":150,"busy":2.564,"eager":7.144,"graph":2.693,"lb":1.752},"decode":[[1,2.7,0.503,370,19],[2,3.005,0.58,666,38],[4,3.428,1.17,1167,75],[8,5.265,1.834,1519,151],[16,9.008,3.904,1776,302],[32,9.794,1.003,3267,604],[64,16.515,1.255,3875,1208]],"ctx":[[128,4.907,151],[256,6.602,302],[512,9.841,604],[768,12.912,906],[1024,16.178,1208]]}}};
+V.ready(function () {
+  const top0 = row => { row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0"; return row; };
+  const HALO = { style: "paint-order:stroke;stroke:var(--surface);stroke-width:5px" };
+  const TRACK = "fill:var(--surface-3)";
+  const fmt = n => Math.round(n).toLocaleString("en-US");
+  const shown = c => c === " " ? "␣" : c;
+  const r2 = v => (v + 1e-9).toFixed(2), r1 = v => (v + 1e-9).toFixed(1);   // 和 Python 的四舍五入对齐
+  const K = D.kv_cache.kv_cache, PD = D.prefill_decode.prefill_decode, M = D.llm_memory.llm_memory,
+    BT = D.batching_llm.batching_llm, PG = D.paged_kv.paged_kv;
+
+  V.chapterMap("#map", { w: 860, h: 230,
+    groups: [{ x: 8, y: 10, w: 470, h: 210, label: "时间：一步一步变快" }, { x: 490, y: 10, w: 362, h: 210, label: "显存与调度" }],
+    nodes: [
+      { s: 1, x: 90, y: 72, t: "自回归生成", w: 130 },
+      { s: 2, x: 250, y: 72, t: "KV 缓存", w: 120, cls: "accent" },
+      { s: 3, x: 390, y: 168, t: "预填充与解码", w: 140 },
+      { s: 4, x: 590, y: 72, t: "显存账本", w: 130 },
+      { s: 5, x: 590, y: 168, t: "批处理", w: 130 },
+      { s: 6, x: 770, y: 120, t: "分页注意力", w: 130, cls: "accent" }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 2, b: 4 }, { a: 3, b: 5 }, { a: 4, b: 6 }, { a: 5, b: 6 }]
+  });
+
+  /* ---------- 1. 一次一个词元 ---------- */
+  (function () {
+    const host = V.$("#viz-ar"), S = K.steps, P0 = 4;
+    const fin = S[S.length - 1].inp + S[S.length - 1].cand[0][0];
+    let acc = 0;
+    const steps = S.map((st, k) => {
+      const c = st.cand[0];
+      acc += st.inp.length;
+      return { text: `第 ${k + 1} 步：送进模型 ${st.inp.length} 个字，模型对每个位置都算一遍，只用最后一个位置的预测。概率最大的是“${shown(c[0])}”（${c[1].toFixed(3)}），把它接到末尾。到这一步一共算了 ${acc} 个位置。` };
+    });
+    steps.push({ text: `8 步生成了“${[...fin.slice(P0)].map(shown).join("")}”（␣ 是空格）。一共算了 ${acc} 个位置，其中真正新的只有 8 个。` });
+    const svg = V.svg(host, 900, 230), g = V.g(svg);
+    V.stepper(host, { steps, render(st, k) { draw(k); } });
+    const X0 = 30, BW = 38, Y1 = 34;
+    function draw(k) {
+      V.clear(g);
+      const last = k >= S.length, inp = last ? fin : S[k].inp, n = inp.length;
+      V.text(g, X0, Y1 - 14, "提示", "xs mute", "start");
+      if (n > P0) V.text(g, X0 + P0 * BW, Y1 - 14, "已生成", "xs mute", "start");
+      [...inp].forEach((c, i) => V.box(g, X0 + i * BW, Y1, 34, 34,
+        { cls: i < P0 ? "info" : (last && i === n - 1) ? "hl" : "yellow", label: shown(c) }));
+      if (last) {
+        V.text(g, X0, 110, `生成 8 个字，模型跑了 8 次，送进去 4 + 5 + … + 11 = ${acc} 个位置。`, "sm", "start");
+        V.text(g, X0, 140, "每次都把前面的字重新算一遍，这就是下一节 KV 缓存要省掉的。", "sm mute", "start");
+        return;
+      }
+      V.box(g, X0 + n * BW, Y1, 34, 34, { cls: "ghost", label: "?" });
+      const mw = Math.max(n * BW - 4, 230);
+      for (let i = 0; i < n; i++) V.line(g, X0 + i * BW + 17, Y1 + 36, X0 + i * BW + 17, 106, "thin");
+      V.box(g, X0, 108, mw, 40, { cls: "violet", label: `模型（${n} 个位置都算一遍）` });
+      for (let i = 0; i < n; i++) {
+        V.line(g, X0 + i * BW + 17, 150, X0 + i * BW + 17, 166, "thin");
+        V.circle(g, X0 + i * BW + 17, 172, 5, i === n - 1 ? "hl" : "dim");
+      }
+      V.text(g, X0, 196, "每个位置都给出一个预测，只用最后一个（橙色）", "xs mute", "start");
+      // 右边：最后一个位置的前 3 名
+      const RX = 590;
+      V.text(g, RX, 22, "最后一个位置预测的下一个字（前 3 名）", "xs b", "start");
+      S[k].cand.forEach(([c, p], j) => {
+        const y = 40 + j * 40;
+        V.text(g, RX + 12, y + 13, shown(c), "sm b");
+        V.s("rect", { x: RX + 30, y, width: 230, height: 26, rx: 3, style: TRACK }, g);
+        V.s("rect", { x: RX + 30, y, width: Math.max(2, 230 * p), height: 26, rx: 3, cls: j === 0 ? "v-fill-2" : "v-fill-1" }, g).style.opacity = j === 0 ? 0.9 : 0.45;
+        V.text(g, RX + 36 + 230 * p, y + 13, p.toFixed(3), "xs mono b", "start", HALO);
+      });
+      V.arrow(g, X0 + (n - 1) * BW + 24, 172, RX - 6, 70, { cls: "hl", curve: -30 });
+      V.text(g, RX + 30, 168, `取“${shown(S[k].cand[0][0])}”，接到末尾的“?”处`, "xs mute", "start");
+    }
+  })();
+
+  /* ---------- 2. 每一步要算哪些位置 ---------- */
+  (function () {
+    const host = V.$("#viz-count"), P = 4, N = 12, C = P + N - 1;
+    let mode = "no";
+    const row = top0(V.controls(host));
+    V.seg(row, [["no", "不用缓存"], ["yes", "用缓存"]], mode, v => { mode = v; draw(); });
+    const svg = V.svg(host, 900, 330), g = V.g(svg);
+    const out = V.stepText(host);
+    const X0 = 90, Y0 = 34, cw = 24, ch = 17, gx = 3, gy = 4;
+    const TOT = { no: (P + P + N - 1) * N / 2, yes: P + N - 1 };
+    function draw() {
+      V.clear(g);
+      V.text(g, X0 - 10, Y0 - 13, "位置", "xs mute", "end");
+      for (let c = 0; c < C; c++) V.text(g, X0 + c * (cw + gx) + cw / 2, Y0 - 13, c + 1, "xs mute mono");
+      for (let i = 0; i < N; i++) {
+        const y = Y0 + i * (ch + gy), len = P + i;
+        V.text(g, X0 - 10, y + ch / 2, `第 ${i + 1} 步`, "xs mute", "end");
+        for (let c = 0; c < len; c++) {
+          const x = X0 + c * (cw + gx), isNew = i === 0 || c === len - 1;
+          if (!isNew && mode === "yes") V.s("rect", { x: x + 0.5, y: y + 0.5, width: cw - 1, height: ch - 1, rx: 3, cls: "v-box info" }, g);
+          else V.s("rect", { x, y, width: cw, height: ch, rx: 3, cls: isNew ? "v-fill-2" : "v-fill-8" }, g).style.opacity = isNew ? 0.9 : 0.4;
+        }
+      }
+      // 图例
+      const ly = Y0 + N * (ch + gy) + 14;
+      [["v-fill-2", "新位置（要算）", 0.9], [mode === "no" ? "v-fill-8" : "", mode === "no" ? "重复算的位置" : "从缓存读（不用算）", 0.4]].forEach(([c, t, o], j) => {
+        const x = X0 + j * 170;
+        if (c) V.s("rect", { x, y: ly - 6, width: 14, height: 12, rx: 2, cls: c }, g).style.opacity = o;
+        else V.s("rect", { x: x + 0.5, y: ly - 5.5, width: 13, height: 11, rx: 2, cls: "v-box info" }, g);
+        V.text(g, x + 20, ly, t, "xs", "start");
+      });
+      // 右边：一共算多少个
+      const RX = 580, W = 260;
+      V.text(g, RX, 50, "一共要算的位置", "sm b", "start");
+      [["no", "不用缓存"], ["yes", "用缓存"]].forEach(([m, t], j) => {
+        const y = 74 + j * 54, w = W * TOT[m] / TOT.no;
+        V.text(g, RX, y - 6, t, "xs" + (m === mode ? " b" : " mute"), "start");
+        V.s("rect", { x: RX, y, width: W, height: 24, rx: 3, style: TRACK }, g);
+        V.s("rect", { x: RX, y, width: Math.max(3, w), height: 24, rx: 3, cls: m === "no" ? "v-fill-8" : "v-fill-2" }, g).style.opacity = m === mode ? 0.85 : 0.3;
+        V.text(g, RX + Math.max(3, w) + 6, y + 12, TOT[m], "sm mono b", "start", HALO);
+      });
+      out.innerHTML = mode === "no"
+        ? `不用缓存：第 i 步要把前面的位置全部重算一遍（红色）。12 步一共算 ${TOT.no} 个位置，随生成长度平方增长。`
+        : `用缓存：第 1 步把 4 个字的提示一起算完（预填充），之后每步只算 1 个新位置，前面位置的 k、v 从缓存读（蓝框）。12 步一共只算 ${TOT.yes} 个位置。`;
+    }
+    draw();
+  })();
+
+  /* ---------- 3. 缓存怎样工作 ---------- */
+  (function () {
+    const host = V.$("#viz-kv"), toks = [...K.steps[7].inp.slice(0, 8)], P = 4;
+    const steps = [{ text: "第 1 步（预填充）：提示的 4 个字一起算出 q、k、v，k 和 v 全部写进缓存。第 i 个字的 q 只和前 i 个 k 做注意力（因果掩码），最后一个字的输出给出下一个字。" }];
+    for (let p = P; p < 8; p++) steps.push({ text: `第 ${p - P + 2} 步（解码）：只为新字“${shown(toks[p])}”算 q、k、v，把它的 k、v 写进缓存第 ${p + 1} 格；它的 q 和缓存里全部 ${p + 1} 个 k 算注意力权重，再按权重把 ${p + 1} 个 v 加起来。前 ${p} 格直接从缓存读，不用重算。` });
+    const svg = V.svg(host, 900, 250), g = V.g(svg);
+    V.stepper(host, { steps, render(st, k) { draw(k); } });
+    const X0 = 170, DX = 82, CW = 56;
+    function draw(k) {
+      V.clear(g);
+      const cur = k === 0 ? [0, 1, 2, 3] : [P + k - 1], hi = cur[cur.length - 1];
+      [["词元", 34], ["q（只算新的）", 96], ["k 缓存", 164], ["v 缓存", 212]].forEach(([t, y]) => V.text(g, X0 - 24, y, t, "sm b", "end"));
+      toks.forEach((c, j) => {
+        const x = X0 + j * DX;
+        if (j > hi) {
+          V.box(g, x, 18, CW, 32, { cls: "ghost", label: shown(c), labelCls: "mute" });
+          V.box(g, x, 148, CW, 32, { cls: "ghost" });
+          V.box(g, x, 196, CW, 32, { cls: "ghost" });
+          return;
+        }
+        const isNew = cur.includes(j);
+        V.box(g, x, 18, CW, 32, { cls: j < P ? "info" : "yellow", label: shown(c) });
+        V.box(g, x, 148, CW, 32, { cls: isNew ? "hl" : "info", label: "k" + (j + 1), labelCls: "sm b" });
+        V.box(g, x, 196, CW, 32, { cls: isNew ? "hl" : "info", label: "v" + (j + 1), labelCls: "sm b" });
+      });
+      cur.forEach(i => {
+        const x = X0 + i * DX;
+        V.box(g, x, 80, CW, 32, { cls: "hl", label: "q" + (i + 1), labelCls: "sm b" });
+        for (let j = 0; j <= i; j++) V.line(g, x + CW / 2, 112, X0 + j * DX + CW / 2, 147, k === 0 ? "thin" : "hl");
+      });
+      const sx = X0 + 8 * DX + 6;
+      V.text(g, sx, 150, k === 0 ? "4 格新算" : `${hi} 格从缓存读`, "xs mute", "start");
+      V.text(g, sx, 168, k === 0 ? "" : "1 格新算", "xs mute", "start");
+    }
+  })();
+
+  /* ---------- 4. 缓存的用时 ---------- */
+  (function () {
+    const host = V.$("#viz-kvtime"), cv = K.curve;
+    V.chart(host, { w: 820, h: 300, margin: { r: 90 },
+      x: { min: 0, max: 1024, ticks: [0, 256, 512, 768, 1024], label: "序列里已有的词元数 n", name: "n", tipFmt: v => v },
+      y: { min: 0, max: 35, ticks: [0, 10, 20, 30], label: "生成下一个词元 ms", tipFmt: v => r2(v) + " ms" },
+      series: [{ name: "不用缓存", slot: 2, pts: cv.map(r => [r[0], r[1]]), marks: cv.map(r => [r[0], r[1]]) },
+               { name: "用缓存", slot: 1, pts: cv.map(r => [r[0], r[2]]), marks: cv.map(r => [r[0], r[2]]) }] });
+    V.stepText(host).innerHTML = `已有 ${cv[8][0]} 个词元时：不用缓存 ${r1(cv[8][1])} ms，用缓存 ${r1(cv[8][2])} ms。从 ${K.total[0]} 个词元生成 ${K.total[1]} 个，一共 ${r2(K.total[2])} s 对 ${r2(K.total[3])} s：用缓存后每步都是 7 ms 左右，不再随长度变长，但也没有更快。`;
+  })();
+
+  /* ---------- 5. 预填充 ---------- */
+  (function () {
+    const host = V.$("#viz-prefill"), pre = PD.prefill;
+    let mode = "ms";
+    const row = top0(V.controls(host));
+    V.seg(row, [["ms", "总用时"], ["us", "每个词元的用时"], ["tf", "达到的算力"]], mode, v => { mode = v; draw(); });
+    const box = host.appendChild(V.h("div", {}));
+    const out = V.stepText(host);
+    const fv = v => v >= 100 ? fmt(v) : v >= 10 ? r1(v) : r2(v);
+    function draw() {
+      box.innerHTML = "";
+      const cfg = { ms: { max: 36, ticks: [0, 10, 20, 30], label: "用时 ms", f: r => r[1], u: " ms" },
+                    us: { min: 10, max: 10000, log: true, label: "每个词元 μs（对数）", f: r => r[1] / r[0] * 1000, u: " μs" },
+                    tf: { max: 10, ticks: [0, 2, 4, 6, 8, 10], label: "TFLOP/s", f: r => r[2], u: " TFLOP/s" } }[mode];
+      const C = V.chart(box, { w: 820, h: 290, margin: { r: 50, t: 24 }, legend: false, endLabels: false,
+        x: { min: 1, max: 1024, log: true, ticks: [1, 4, 16, 64, 256, 1024], label: "提示长度 P（对数刻度）", name: "P", tipFmt: v => v },
+        y: { min: cfg.min || 0, max: cfg.max, log: cfg.log, ticks: cfg.ticks, label: cfg.label, tipFmt: v => fv(v) + cfg.u },
+        series: [{ name: mode === "tf" ? "算力" : "用时", slot: 1, pts: pre.map(r => [r[0], cfg.f(r)]), marks: pre.map(r => [r[0], cfg.f(r)]) }] });
+      if (mode === "tf") {
+        const y = C.fy(PD.peak);
+        V.s("line", { x1: C.fx(1), x2: C.fx(1024), y1: y, y2: y, cls: "v-line dash" }, C.gData);
+        V.text(C.gData, C.fx(1) + 6, y - 10, `峰值 ${PD.peak} TFLOP/s（阶段 05 实测）`, "xs mute", "start", HALO);
+      }
+      pre.forEach(r => V.text(C.gData, C.fx(r[0]) + (r[0] === 1 ? 8 : 0), C.fy(cfg.f(r)) - 13, fv(cfg.f(r)), "xs mono b", r[0] === 1 ? "start" : "middle", HALO));
+      const a = pre[0], b = pre[4], c = pre[6];
+      out.innerHTML = {
+        ms: `P = 1 到 ${b[0]}，用时都在 ${r1(a[1])} ~ ${Math.max(...pre.slice(0, 5).map(r => r[1])).toFixed(1)} ms；再往后和 P 成正比，P = ${c[0]} 时 ${r1(c[1])} ms。`,
+        us: `平均到每个词元：P = 1 时 ${fmt(a[1] * 1000)} μs，P ≥ ${b[0]} 以后稳定在 ${(c[1] / c[0] * 1000).toFixed(0)} μs 左右。`,
+        tf: `P = ${c[0]} 时达到 ${r2(c[2])} TFLOP/s，是峰值的 ${(c[2] / PD.peak * 100).toFixed(0)}%；P = 1 时只有 ${r2(a[2])} TFLOP/s。`
+      }[mode];
+    }
+    draw();
+  })();
+
+  /* ---------- 6. 解码一步花在哪里 ---------- */
+  (function () {
+    const host = V.$("#viz-step"), st = PD.step;
+    let mode = "eager";
+    const row = top0(V.controls(host));
+    V.seg(row, [["eager", "逐个发射"], ["graph", "CUDA Graph"]], mode, v => { mode = v; draw(); });
+    const svg = V.svg(host, 900, 196), g = V.g(svg);
+    const out = V.stepText(host);
+    const X0 = 140, PX = 96, fx = t => X0 + t * PX;
+    function draw() {
+      V.clear(g);
+      for (let t = 0; t <= 7; t++) {
+        V.s("line", { x1: fx(t), x2: fx(t), y1: 30, y2: 146, cls: "v-grid" }, g);
+        V.text(g, fx(t), 160, t + " ms", "xs mute mono");
+      }
+      V.text(g, X0 - 12, 58, "CPU（Python）", "sm b", "end");
+      V.text(g, X0 - 12, 116, "GPU", "sm b", "end");
+      const n = st.kernels, kd = st.busy / n;
+      let end;
+      if (mode === "eager") {
+        const li = st.eager / n;
+        for (let i = 0; i < n; i++) {
+          V.s("rect", { x: fx(i * li), y: 44, width: Math.max(1, li * PX - 1.2), height: 28, cls: "v-fill-4" }, g).style.opacity = 0.8;
+          V.s("rect", { x: fx((i + 1) * li - kd), y: 102, width: Math.max(1.2, kd * PX), height: 28, cls: "v-fill-1" }, g);
+        }
+        end = st.eager;
+        V.text(g, fx(0), 36, `发射 ${n} 个核函数`, "xs mute", "start");
+      } else {
+        V.s("rect", { x: fx(0), y: 44, width: 6, height: 28, cls: "v-fill-4" }, g);
+        V.text(g, fx(0) + 12, 58, "重放：一个命令", "xs mute", "start");
+        const kg = (st.graph - 0.02) / n;
+        for (let i = 0; i < n; i++) V.s("rect", { x: fx(0.02 + i * kg), y: 102, width: Math.max(0.6, kg * PX - 0.5), height: 28, cls: "v-fill-1" }, g);
+        end = st.graph;
+      }
+      V.s("line", { x1: fx(end), x2: fx(end), y1: 30, y2: 146, cls: "v-line" }, g);
+      V.text(g, fx(end) + 6, 40, `一步 ${r2(end)} ms`, "sm b", "start", HALO);
+      V.s("line", { x1: fx(st.lb), x2: fx(st.lb), y1: 92, y2: 146, cls: "v-line dash" }, g);
+      V.text(g, fx(st.lb) + 4, 182, `下限 ${r2(st.lb)} ms`, "xs mute", "start");
+      V.s("line", { x1: fx(st.lb), x2: fx(st.lb), y1: 146, y2: 172, cls: "v-line dash" }, g);
+      out.innerHTML = mode === "eager"
+        ? `逐个发射：CPU 花 ${r2(st.eager)} ms 依次发出 ${n} 个核函数。GPU 每个只算一小会儿，合计 ${r2(st.busy)} ms，其余时间在等下一个核函数。`
+        : `CUDA Graph：CPU 只发一次重放命令，GPU 把录好的 ${n} 个核函数一个接一个地跑，一步 ${r2(st.graph)} ms，快了 ${(st.eager / st.graph).toFixed(1)} 倍。下限 ${r2(st.lb)} ms 是把权重和缓存从显存读一遍的时间。`;
+    }
+    draw();
+  })();
+
+  /* ---------- 7. 拼批 ---------- */
+  (function () {
+    const host = V.$("#viz-batch"), dec = PD.decode, ctx = PD.ctx;
+    let mode = "time";
+    const row = top0(V.controls(host));
+    V.seg(row, [["time", "每步用时"], ["tps", "每秒词元数"], ["ctx", "上下文变长（B = 32）"]], mode, v => { mode = v; draw(); });
+    const svg = V.svg(host, 900, 296), g = V.g(svg);
+    const out = V.stepText(host);
+    const X0 = 90, WD = 770, Y0 = 236, HT = 200;
+    function axis(max, ticks, f, unit) {
+      ticks.forEach(v => {
+        const y = Y0 - v / max * HT;
+        V.s("line", { x1: X0, x2: X0 + WD, y1: y, y2: y, cls: "v-grid" }, g);
+        V.text(g, X0 - 8, y, f(v), "xs mono mute", "end");
+      });
+      V.text(g, 18, Y0 - HT / 2, unit, "sm mute", "middle", { transform: `rotate(-90 18 ${Y0 - HT / 2})` });
+    }
+    function draw() {
+      V.clear(g);
+      if (mode === "ctx") {
+        const max = 20, gw = WD / ctx.length;
+        axis(max, [0, 5, 10, 15, 20], v => v, "每步 ms");
+        ctx.forEach(r => {
+          const i = ctx.indexOf(r), x = X0 + i * gw + gw / 2 - 32, h = r[1] / max * HT;
+          V.s("rect", { x, y: Y0 - h, width: 64, height: h, rx: 3, cls: "v-fill-1" }, g).style.opacity = 0.85;
+          V.text(g, x + 32, Y0 - h - 11, r2(r[1]), "xs mono b", "middle", HALO);
+          V.text(g, x + 32, Y0 + 16, "上下文 " + r[0], "sm b");
+          V.text(g, x + 32, Y0 + 34, "缓存 " + fmt(r[2]) + " MB", "xs mute");
+        });
+        out.innerHTML = `B = 32，上下文从 ${ctx[0][0]} 到 ${ctx[4][0]}：要读的缓存从 ${ctx[0][2]} MB 涨到 ${fmt(ctx[4][2])} MB，每步从 ${r2(ctx[0][1])} ms 涨到 ${r2(ctx[4][1])} ms，和缓存的大小成正比。权重始终是 247 MB。`;
+        return;
+      }
+      const gw = WD / dec.length;
+      if (mode === "time") {
+        const max = 18;
+        axis(max, [0, 3, 6, 9, 12, 15, 18], v => v, "每步 ms");
+        dec.forEach((r, i) => {
+          const x = X0 + i * gw + gw / 2 - 30, hh = r[2] / max * HT, ht = r[1] / max * HT;
+          V.s("rect", { x, y: Y0 - hh, width: 60, height: hh, cls: "v-fill-2" }, g).style.opacity = 0.9;
+          V.s("rect", { x, y: Y0 - ht, width: 60, height: ht - hh - 2, rx: 2, cls: "v-fill-1" }, g).style.opacity = 0.85;
+          V.text(g, x + 30, Y0 - ht - 11, r2(r[1]), "xs mono b", "middle", HALO);
+          V.text(g, x + 30, Y0 + 16, "B = " + r[0], "sm b");
+        });
+        [["v-fill-2", "输出层（50257 × 768 的矩阵乘法）"], ["v-fill-1", "其余部分"]].forEach(([c, t], j) => {
+          const x = X0 + 200 + j * 280;
+          V.s("rect", { x, y: 270, width: 12, height: 12, rx: 2, cls: c }, g);
+          V.text(g, x + 18, 276, t, "xs", "start");
+        });
+        out.innerHTML = `B = 1 每步 ${r2(dec[0][1])} ms，B = 64 每步 ${r2(dec[6][1])} ms，只慢了 ${(dec[6][1] / dec[0][1]).toFixed(1)} 倍。B = 8、16 的橙色特别高：cuBLAS 给这两个形状的输出层选了慢的核函数，单独测要 ${r2(dec[3][2])} ms 和 ${r2(dec[4][2])} ms。`;
+      } else {
+        const max = 4000;
+        axis(max, [0, 1000, 2000, 3000, 4000], v => fmt(v), "每秒词元数");
+        dec.forEach((r, i) => {
+          const x = X0 + i * gw + gw / 2 - 30, h = r[3] / max * HT;
+          V.s("rect", { x, y: Y0 - h, width: 60, height: h, rx: 3, cls: "v-fill-6" }, g).style.opacity = 0.85;
+          V.text(g, x + 30, Y0 - h - 11, fmt(r[3]), "xs mono b", "middle", HALO);
+          V.text(g, x + 30, Y0 + 16, "B = " + r[0], "sm b");
+        });
+        out.innerHTML = `B = 1 每秒 ${dec[0][3]} 个词元，B = 64 每秒 ${fmt(dec[6][3])} 个，多了 ${(dec[6][3] / dec[0][3]).toFixed(1)} 倍：权重读一遍，给 64 个序列各算一个词元。`;
+      }
+    }
+    draw();
+  })();
+
+  /* ---------- 8. 显存账本 ---------- */
+  (function () {
+    const host = V.$("#viz-mem"), MS = M.models.filter(m => m.name !== "GPT-2 small");
+    let mi = MS.findIndex(m => m.name === "Llama-3-8B"), cap = 24, wf = "BF16", ctxL = 4096;
+    const BPW = { BF16: 2, INT8: 1, INT4: 0.5 + 2 / 128 }, BWS = { 24: 1008, 80: 2039 };
+    const row = top0(V.controls(host));
+    V.select(row, "模型", MS.map((m, i) => [String(i), m.name]), String(mi), v => { mi = +v; draw(); });
+    V.seg(row, [[24, "24 GB 的卡"], [80, "80 GB 的卡"]], cap, v => { cap = v; draw(); });
+    const row2 = V.controls(host);
+    V.seg(row2, [["BF16", "BF16"], ["INT8", "INT8"], ["INT4", "INT4"]], wf, v => { wf = v; draw(); });
+    V.seg(row2, [[1024, "每个请求 1K"], [4096, "4K"], [16384, "16K"], [32768, "32K"]], ctxL, v => { ctxL = v; draw(); });
+    const svg = V.svg(host, 900, 172), g = V.g(svg);
+    const out = V.stepText(host);
+    const X0 = 40, WD = 820, GB = 1e9;
+    function draw() {
+      V.clear(g);
+      const m = MS[mi], w = m.n * BPW[wf], per = ctxL * m.kv, budget = cap * 0.9 * GB;
+      const fx = v => X0 + Math.min(v, cap * GB) / (cap * GB) * WD;
+      const fits = w < budget, nreq = fits ? Math.floor((budget - w) / per) : 0, kv = nreq * per;
+      V.s("rect", { x: X0, y: 34, width: WD, height: 46, rx: 4, style: TRACK }, g);
+      V.s("rect", { x: fx(budget), y: 34, width: fx(cap * GB) - fx(budget), height: 46, cls: "v-fill-8" }, g).style.opacity = 0.18;
+      V.text(g, (fx(budget) + fx(cap * GB)) / 2, 57, "留 10%", "xs mute");
+      V.s("rect", { x: X0, y: 34, width: fx(w) - X0, height: 46, rx: 4, cls: fits ? "v-fill-1" : "v-fill-8" }, g).style.opacity = 0.85;
+      if (kv > 0) V.s("rect", { x: fx(w) + 2, y: 34, width: Math.max(1, fx(w + kv) - fx(w) - 2), height: 46, cls: "v-fill-2" }, g).style.opacity = 0.85;
+      V.text(g, X0, 22, `${m.name}，${wf} 权重 ${(w / GB).toFixed(1)} GB` + (fits ? "" : `：超过这张卡能用的 ${(budget / GB).toFixed(1)} GB，放不下`), "sm b" + (fits ? "" : " bad"), "start");
+      if (kv > 0) V.text(g, Math.min(fx(w) + 8, X0 + WD - 260), 96, `KV 缓存 ${(kv / GB).toFixed(1)} GB：${nreq} 个请求 × ${(per / GB).toFixed(2)} GB`, "xs b", "start");
+      [0, 0.25, 0.5, 0.75, 1].forEach(t => V.text(g, X0 + t * WD, 110 + (kv > 0 ? 6 : 0), Math.round(cap * t) + " GB", "xs mute mono", t === 0 ? "start" : t === 1 ? "end" : "middle"));
+      // 每个请求一个小方块
+      const show = Math.min(nreq, 100);
+      for (let i = 0; i < show; i++) V.s("rect", { x: X0 + (i % 50) * 16, y: 132 + Math.floor(i / 50) * 16, width: 12, height: 12, rx: 2, cls: "v-fill-2" }, g).style.opacity = 0.8;
+      if (nreq > show) V.text(g, X0 + 50 * 16 + 4, 150, `+${fmt(nreq - show)}`, "xs b", "start");
+      if (!nreq) V.text(g, X0, 140, fits ? "剩下的显存连一个请求的缓存都放不下" : "", "xs bad", "start");
+      const bw = BWS[cap], t1 = (w + per) / (bw * GB) * 1000, tN = (w + kv) / (bw * GB) * 1000;
+      out.innerHTML = fits
+        ? `每个词元的 KV 缓存 ${fmt(m.kv / 1024)} KB（${m.L} 层 × ${m.kvh} 组 KV × ${m.d} 维 × 2 × 2 字节），一个 ${ctxL / 1024}K 的请求 ${(per / GB).toFixed(2)} GB，能同时放 <b>${fmt(nreq)}</b> 个。按 ${fmt(bw)} GB/s 的带宽，解码一步至少：B = 1 时 ${r1(t1)} ms（每秒 ${fmt(1000 / t1)} 个词元）` + (nreq > 1 ? `；B = ${fmt(nreq)} 时 ${r1(tN)} ms（整批每秒 ${fmt(nreq / tN * 1000)} 个）。` : "。")
+        : `权重放不下。换更大的卡、更少的位数，或者用阶段 05 第 3 章的张量并行把模型分到几张卡上。`;
+    }
+    draw();
+  })();
+
+  /* ---------- 9. 调度时间线 ---------- */
+  (function () {
+    const host = V.$("#viz-sched"), R = BT.runs;
+    let mode = "静态批处理";
+    const row = top0(V.controls(host));
+    V.seg(row, [["静态批处理", "静态批处理"], ["连续批处理", "连续批处理"]], mode, v => { mode = v; draw(); });
+    const svg = V.svg(host, 900, 340), g = V.g(svg);
+    const out = V.stepText(host);
+    const X0 = 70, WD = 800, Y0 = 16, RH = 15, GAP = 2.5, SMAX = R["静态批处理"].steps;
+    const fx = s => X0 + s / SMAX * WD;
+    function draw() {
+      V.clear(g);
+      const r = R[mode], yb = Y0 + 16 * (RH + GAP);
+      for (let b = 0; b < 16; b++) {
+        const y = Y0 + b * (RH + GAP);
+        V.s("rect", { x: X0, y, width: fx(r.steps) - X0, height: RH, style: TRACK }, g);
+        V.text(g, X0 - 8, y + RH / 2, "槽位 " + (b + 1), "xs mute", "end");
+      }
+      r.spans.forEach(([b, id, s0, s1]) => {
+        const rc = V.s("rect", { x: fx(s0) + 0.6, y: Y0 + b * (RH + GAP), width: Math.max(1, fx(s1) - fx(s0) - 1.2), height: RH, rx: 2, cls: "v-fill-" + (1 + id % 6) }, g);
+        rc.style.opacity = 0.85;
+        V.s("title", { text: `请求 ${id}：生成 ${BT.n[id]} 个字，第 ${s0} ~ ${s1} 步` }, rc);
+      });
+      [0, 50, 100, 150, 200, 250, 300].forEach(s => {
+        V.s("line", { x1: fx(s), x2: fx(s), y1: yb, y2: yb + 4, cls: "v-axis" }, g);
+        V.text(g, fx(s), yb + 14, s, "xs mute mono");
+      });
+      V.text(g, X0, yb + 32, "解码步数 →", "xs mute", "start");
+      V.s("line", { x1: fx(r.steps), x2: fx(r.steps), y1: Y0 - 4, y2: yb, cls: "v-line" }, g);
+      V.text(g, fx(r.steps) + (mode === "静态批处理" ? -6 : 6), yb + 32, `第 ${r.steps} 步全部完成`, "xs b", mode === "静态批处理" ? "end" : "start");
+      out.innerHTML = `${mode}：${r.steps} 步，槽位利用率 ${(r.util * 100).toFixed(0)}%，用时 ${r2(r.wall)} s（其中预填充 ${r2(r.pre)} s），平均首字延迟 ${r2(r.ttft)} s。` +
+        (mode === "静态批处理" ? "每批 16 个请求都要等这批里最长的那个，灰色是生成完了还占着、空等的槽位；4 批的分界线很清楚。"
+                              : "哪个槽位空了，下一步就放新请求进来；到最后排队的请求放完了，剩下几个长请求独自跑完。");
+    }
+    draw();
+  })();
+
+  /* ---------- 10. 连续预留和分页 ---------- */
+  (function () {
+    const host = V.$("#viz-frag"), L = PG.lens.slice(0, 8), MAX = 2048, BS = 16, F = PG.frag;
+    let mode = "cont";
+    const row = top0(V.controls(host));
+    V.seg(row, [["cont", "连续预留 2048 格"], ["paged", "分页，每块 16 格"]], mode, v => { mode = v; draw(); });
+    const svg = V.svg(host, 900, 236), g = V.g(svg);
+    const out = V.stepText(host);
+    const X0 = 120, WD = 740, fx = t => X0 + t / MAX * WD;
+    function draw() {
+      V.clear(g);
+      let occ = 0, used = 0;
+      L.forEach((len, i) => {
+        const y = 12 + i * 26, alloc = mode === "cont" ? MAX : Math.ceil(len / BS) * BS;
+        occ += alloc; used += len;
+        V.text(g, X0 - 10, y + 9, `请求 ${i + 1}：${len} 个`, "xs mute", "end");
+        V.s("rect", { x: X0, y, width: fx(alloc) - X0, height: 18, cls: "v-fill-8" }, g).style.opacity = 0.22;
+        V.s("rect", { x: X0, y, width: fx(len) - X0, height: 18, cls: "v-fill-1" }, g).style.opacity = 0.85;
+        if (mode === "paged") for (let b = BS; b < alloc; b += BS) V.s("line", { x1: fx(b), x2: fx(b), y1: y, y2: y + 18, stroke: "var(--surface)", "stroke-width": 0.8 }, g);
+      });
+      [0, 512, 1024, 1536, 2048].forEach(t => V.text(g, fx(t), 228, t, "xs mute mono"));
+      const f = mode === "cont" ? F[0] : F[2];
+      out.innerHTML = `这 8 个请求一共占 ${fmt(occ)} 格，用到 ${fmt(used)} 格（${(used / occ * 100).toFixed(1)}%）。` +
+        `1000 个请求平均：每个占 ${fmt(f[1])} 格，用到 ${(f[2] * 100).toFixed(1)}%，65,536 格能同时放 <b>${f[3]}</b> 个请求` +
+        (mode === "cont" ? "。生成多长事先不知道，只能按最长的预留。" : `（事先知道每个请求多长的理想情况是 ${F[1][3]} 个）。`);
+    }
+    draw();
+  })();
+
+  /* ---------- 11. 块表 ---------- */
+  (function () {
+    const host = V.$("#viz-paged"), T = PG.tables, SH = PG.share, BS = 16;
+    let sel = 0, p = 20;
+    const row = top0(V.controls(host));
+    V.seg(row, [[0, "请求 1"], [1, "请求 2"], [2, "请求 3"], [3, "共享前缀的两个请求"]], sel, v => { sel = v; draw(); });
+    const row2 = V.controls(host);
+    const sl = V.slider(row2, "位置 p", 0, 53, p, 1, v => { p = v; draw(); }, v => "p = " + v);
+    const svg = V.svg(host, 900, 300), g = V.g(svg);
+    const out = V.stepText(host);
+    const PX = 480, CW = 46, CH = 28, GX = 4, GY = 5;
+    const cell = b => [PX + (b % 8) * (CW + GX), 34 + Math.floor(b / 8) * (CH + GY)];
+    function pool(color, lab = b => b) {
+      V.text(g, PX, 18, "物理块池（64 块，每块 16 格）", "xs b", "start");
+      for (let b = 0; b < 64; b++) {
+        const [x, y] = cell(b), c = color(b);
+        if (c) V.s("rect", { x, y, width: CW, height: CH, rx: 3, cls: c[0] }, g).style.opacity = c[1];
+        else V.s("rect", { x: x + 0.5, y: y + 0.5, width: CW - 1, height: CH - 1, rx: 3, cls: "v-box ghost" }, g);
+        V.text(g, x + CW / 2, y + CH / 2, lab(b), "xs mono" + (c && c[1] > 0.5 ? " b" : " mute"));
+      }
+    }
+    function draw() {
+      V.clear(g);
+      if (sel === 3) {
+        sl.disabled = true;
+        const [ta, tb] = SH.tables, shared = ta.filter(b => tb.includes(b));
+        [[ta, "“问：什么是死锁？”", 30], [tb, "“问：什么是缓存？”", 230]].forEach(([t, name, x]) => {
+          V.text(g, x, 18, name + " 的块表", "xs b", "start");
+          t.forEach((b, i) => V.box(g, x, 34 + i * 40, 150, 30, { cls: shared.includes(b) ? "violet" : x < 100 ? "info" : "hl", label: `逻辑块 ${i} → 物理块 ${b}`, labelCls: "sm" }));
+        });
+        pool(b => shared.includes(b) ? ["v-fill-7", 0.85] : ta.includes(b) ? ["v-fill-1", 0.85] : tb.includes(b) ? ["v-fill-2", 0.85] : null,
+             b => shared.includes(b) ? b + " ×3" : b);
+        out.innerHTML = `两个请求的块表前 3 项都指向物理块 ${shared.join("、")}（紫色）：开头的 48 个字只存一份，引用计数 3（前缀自己 1 次，两个请求各 1 次）。后面各自的内容放在各自的块里。不共享要 ${SH.alone} 块，共享只用 ${SH.shared} 块。`;
+        return;
+      }
+      sl.disabled = false;
+      const t = T[sel], stored = t.len - 1, q = Math.min(p, stored - 1), lb = Math.floor(q / BS), off = q % BS, phys = t.table[lb];
+      V.text(g, 30, 18, `“${t.prompt}”：${stored} 个词元的 k、v`, "xs b", "start");
+      t.table.forEach((b, i) => {
+        const y = 40 + i * 52;
+        V.text(g, 76, y + 9, "逻辑块 " + i, "xs mute", "end");
+        for (let j = 0; j < BS; j++) {
+          const pos = i * BS + j, x = 86 + j * 13;
+          const cls = pos === q ? "v-fill-2" : pos < stored ? "v-fill-1" : null;
+          if (cls) V.s("rect", { x, y, width: 11, height: 18, rx: 2, cls }, g).style.opacity = pos === q ? 0.95 : i === lb ? 0.75 : 0.35;
+          else V.s("rect", { x: x + 0.5, y: y + 0.5, width: 10, height: 17, rx: 2, cls: "v-box ghost" }, g);
+        }
+        V.box(g, 318, y - 5, 110, 28, { cls: i === lb ? "hl" : "info", label: `${i} → ${b}`, labelCls: "sm b mono" });
+        if (i === lb) V.arrow(g, 296, y + 9, 316, y + 9, { cls: "hl" });
+      });
+      V.text(g, 373, 18, "块表", "xs b");
+      pool(b => b === phys ? ["v-fill-2", 0.95] : t.table.includes(b) ? ["v-fill-1", 0.8] : T.some(o => o.table.includes(b)) ? ["v-fill-8", 0.2] : null);
+      const [cx, cy] = cell(phys);
+      V.arrow(g, 430, 40 + lb * 52 + 9, cx - 2, cy + CH / 2, { cls: "hl", curve: 20 });
+      out.innerHTML = `位置 p = ${q}：逻辑块号 = ${q} // 16 = <b>${lb}</b>，块内偏移 = ${q} % 16 = <b>${off}</b> → 查块表第 ${lb} 项，得到物理块 <b>${phys}</b> → 读写物理块 ${phys} 的第 ${off} 格。蓝色是这个请求的块，浅红是另外两个请求的块，空框是空闲块。` + (p > q ? `（这个请求只存了 ${stored} 个位置，p 最大是 ${stored - 1}。）` : "");
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

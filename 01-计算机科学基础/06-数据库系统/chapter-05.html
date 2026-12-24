@@ -1,0 +1,567 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 5 章 事务与并发控制 · 数据库系统 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="06" data-chapter="5">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">数据库系统 · 第 5 章</p>
+  <h1>事务与并发控制</h1>
+  <p class="lead">银行转账要先扣一个账户、再加另一个账户；如果中间断电，或者另一个人恰好在这一刻查询余额，会看到什么？数据库用<b>事务</b>把多条操作打包成一个不可分割的整体，再用<b>并发控制</b>让成百上千个同时运行的事务互不干扰。这一章先看并发会出哪些错，再看两大类解决方案：<b>加锁</b>（两阶段锁）和<b>多版本</b>（MVCC），最后理解各个隔离级别到底保证了什么。</p>
+  <p class="question"><b>核心问题</b>很多人同时读写，怎样让每个人都像独占数据库一样？</p>
+  <div class="chips"><span class="chip">约 160 分钟</span><span class="chip">7 节</span><span class="chip">交互：转账崩溃 · 五种并发异常 · 冲突图 · 两阶段锁 · 死锁处理 · 多版本可见性 · 隔离级别对照</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>事务与 ACID</h2>
+<div class="key"><b>事务</b>是一组要么全部生效、要么全部不生效的操作，用 <code>BEGIN</code> 开始，以 <code>COMMIT</code>（提交）或 <code>ROLLBACK</code>（回滚）结束。数据库对事务做出四项承诺，合称 <b>ACID</b>：原子性（Atomicity）、一致性（Consistency）、隔离性（Isolation）、持久性（Durability）。</div>
+<div class="viz" id="viz-acid">
+  <p class="viz-title">转账做到一半时崩溃</p>
+  <p class="viz-hint">从 A 转 30 元给 B。选择是否使用事务、在哪一步崩溃，看重启后两个账户的余额。</p>
+</div>
+<table>
+  <tr><th>性质</th><th>承诺</th><th>由什么机制保证</th></tr>
+  <tr><td><b>原子性</b></td><td>事务中的操作要么全做，要么全不做；失败时撤销已做的部分</td><td>撤销日志（第 6 章）</td></tr>
+  <tr><td><b>一致性</b></td><td>事务把数据库从一个满足所有约束的状态带到另一个满足约束的状态</td><td>约束检查 + 应用程序逻辑正确</td></tr>
+  <tr><td><b>隔离性</b></td><td>并发执行的事务互不干扰，效果如同按某种顺序依次执行</td><td>并发控制：锁或多版本（本章）</td></tr>
+  <tr><td><b>持久性</b></td><td>提交成功后，即使随即断电，修改也不会丢失</td><td>预写日志 + 刷盘（第 6 章）</td></tr>
+</table>
+<p>注意一致性和其他三项不同：数据库只能检查你声明过的约束（第 1 章的 CHECK、外键等），“转账前后总金额不变”这样的业务规则需要应用程序把正确的操作放进同一个事务。<code>transaction_rollback.py</code> 演示了原子性：一笔违反 CHECK 约束的转账失败后，已经执行的扣款被一起撤销，余额保持原样。</p>
+</section>
+
+<section class="sec">
+<h2>并发带来的异常</h2>
+<div class="key">如果让事务随意交错执行，会出现几类典型的错误。按照严重程度大致排列：<b>脏读</b>（读到别人未提交的数据）、<b>不可重复读</b>（同一行读两次结果不同）、<b>幻读</b>（同一条件查两次，多出或少了行）、<b>丢失更新</b>（两个读-改-写互相覆盖）、<b>写偏斜</b>（各自修改不同的行，合起来却违反约束）。</div>
+<div class="viz" id="viz-anom">
+  <p class="viz-title">五种并发异常的时间线</p>
+  <p class="viz-hint">选择一种异常，单步执行。时间从上往下流动；右侧是数据库中当前的值。</p>
+</div>
+<p>这些异常有一个共同点：每个事务单独执行时都是正确的，错误只来自<b>交错</b>。最简单的消除方法是让事务一个接一个地串行执行——SQLite 基本就是这么做的（<code>writer_conflict.py</code> 中，第二个写事务在第一个结束前无法开始）。但串行执行浪费了多核和等待 I/O 的时间。并发控制要解决的问题是：<b>允许交错，但只允许“结果等价于某个串行顺序”的交错。</b></p>
+</section>
+
+<section class="sec">
+<h2>可串行化</h2>
+<div class="key">一个并发调度如果和某个串行调度的效果相同，就称为<b>可串行化</b>的。实践中用更容易检查的<b>冲突可串行化</b>：两个操作<b>冲突</b>，当且仅当它们属于不同事务、访问同一数据项、且至少一个是写。把每对冲突画成一条从先执行者指向后执行者的边，得到<b>冲突图</b>（优先图）；调度是冲突可串行化的，当且仅当冲突图<b>没有环</b>。</div>
+<div class="viz" id="viz-ser">
+  <p class="viz-title">调度与冲突图</p>
+  <p class="viz-hint">R(A) 表示读 A，W(A) 表示写 A。点击一个操作，把它和前一个操作交换位置，观察冲突图的变化。</p>
+</div>
+<p>为什么无环就行？冲突的两个操作的先后顺序决定了结果（谁先写、谁读到谁写的值），而不冲突的相邻操作可以随意交换而不改变结果。如果冲突图无环，按它的拓扑顺序就能通过一系列这样的交换把调度变成串行调度。反过来，一旦有环（T1 必须在 T2 之前，T2 又必须在 T1 之前），就不存在等价的串行顺序。</p>
+<p>数据库不会事后画图检查——事务已经执行完了。它需要一套<b>协议</b>，保证执行过程中产生的调度一定可串行化。下面两节介绍最经典的协议：两阶段锁。</p>
+</section>
+
+<section class="sec">
+<h2>两阶段锁</h2>
+<div class="key">事务访问数据前先加锁：读加<b>共享锁</b>（S），写加<b>排他锁</b>（X）；S 与 S 兼容，其他组合都冲突，冲突时后来者等待。<b>两阶段锁（2PL）</b>规定每个事务分两个阶段：<b>增长阶段</b>只加锁不放锁，<b>收缩阶段</b>只放锁不加锁。遵守 2PL 的调度一定是冲突可串行化的。实际系统用<b>严格 2PL</b>：所有排他锁一直持有到事务提交或回滚。</div>
+<div class="viz" id="viz-2pl">
+  <p class="viz-title">锁表与锁的数量变化</p>
+  <p class="viz-hint">T1 从 A 转 30 元到 B，T2 读取 A + B 的总和。比较基本 2PL 和严格 2PL。</p>
+</div>
+<p>基本 2PL 已经保证可串行化，但它允许在提交前释放锁，别的事务可能读到最终被回滚的值，于是不得不<b>级联回滚</b>。严格 2PL 把排他锁留到最后，任何事务都读不到未提交的数据，回滚只影响自己。代价是持有锁的时间更长，并发度更低。</p>
+<p>锁的粒度也是一种权衡：锁整张表开销小但冲突多，锁单行冲突少但锁的数量巨大。数据库使用<b>多粒度锁</b>：在表上先加<b>意向锁</b>（IS、IX），表明“我要在下面某些行上加 S / X 锁”，这样想锁整张表的事务只需检查表级的意向锁，不必逐行检查。</p>
+</section>
+
+<section class="sec">
+<h2>死锁的处理</h2>
+<div class="key">两个事务各持有对方需要的锁并互相等待，就形成了<b>死锁</b>。用<b>等待图</b>表示：事务是节点，Ti 等待 Tj 持有的锁就画边 Ti → Tj，图中出现环即死锁。处理方法分两类：<b>检测</b>（定期在等待图中找环，选一个事务回滚）；<b>预防</b>（按事务的开始时间规定谁可以等，从根本上不让环形成）。</div>
+<div class="viz" id="viz-dl">
+  <p class="viz-title">同一串加锁请求，三种处理策略</p>
+  <p class="viz-hint">T1、T2、T3 依次开始（时间戳 1、2、3，越小越老），各自先锁住一个资源，再去申请下一个。单步执行。</p>
+</div>
+<p>检测法只在真正出现死锁时才回滚事务，但需要维护等待图并定期找环；预防法不需要找环，代价是可能回滚其实不会死锁的事务。两种预防策略都让被回滚的事务保留原来的时间戳重新开始——它会逐渐变成最老的事务，从而不会被无限次回滚（饿死）。实际系统中最常见的是检测法（PostgreSQL、MySQL InnoDB），再辅以<b>锁等待超时</b>兜底。对应用来说，死锁是正常现象：捕获错误、重试事务即可；让所有事务按相同的顺序访问资源可以大大减少死锁。</p>
+</section>
+
+<section class="sec">
+<h2>MVCC 与快照隔离</h2>
+<div class="key">在锁协议下，读要等写、写要等读。<b>多版本并发控制（MVCC）</b>换一个思路：写操作不覆盖旧值，而是创建一个<b>新版本</b>；每个版本记录创建它的事务（xmin）和删除它的事务（xmax）。读操作根据自己的<b>快照</b>（开始时哪些事务已经提交）挑选可见的版本。于是<b>读不阻塞写，写也不阻塞读</b>。</div>
+<div class="viz" id="viz-mvcc">
+  <p class="viz-title">版本链与快照可见性</p>
+  <p class="viz-hint">一行数据 A 的所有版本从左到右排列。绿色标签表示该版本对这个事务可见。切换快照的获取时机，比较两种隔离级别。</p>
+</div>
+<p>每个事务在开始时取一个快照、整个事务都从这个快照读，就得到<b>快照隔离</b>（SI）：不会有脏读、不可重复读，在快照中也看不到别人新插入的行。两个事务同时修改同一行时，采用<b>先提交者胜</b>：后提交的那个报错回滚。<code>snapshot_read.py</code> 演示了 SQLite WAL 模式下的快照：读事务开始后，即使另一个连接已经把值从 1 改成 2，它读到的仍然是 1，直到它结束。</p>
+<p>旧版本不能永远保留：当一个版本对所有活跃事务都不可见时，就可以回收。PostgreSQL 由 <b>VACUUM</b> 清理堆表里的旧版本，MySQL InnoDB 则把旧版本放在 undo 日志里，由后台线程清理。长时间运行的事务会阻止旧版本被回收，导致表膨胀——这是生产环境中常见的问题。</p>
+</section>
+
+<section class="sec">
+<h2>隔离级别</h2>
+<div class="key">完全的可串行化代价较高，所以 SQL 标准定义了四个<b>隔离级别</b>，允许应用用一部分正确性换取性能：<b>读未提交</b>、<b>读已提交</b>、<b>可重复读</b>、<b>可串行化</b>。级别越高，允许出现的异常越少。快照隔离不在标准之中，但被广泛实现，它的强度介于可重复读和可串行化之间（准确地说，与可重复读互有强弱）。</div>
+<div class="viz" id="viz-iso">
+  <p class="viz-title">各隔离级别允许的异常</p>
+  <p class="viz-hint">选择一个数据库，查看它的默认级别和各级别的实际实现。</p>
+</div>
+<p>写偏斜是快照隔离唯一的典型漏洞。PostgreSQL 9.1 起实现了<b>可串行化快照隔离（SSI）</b>：在快照隔离的基础上跟踪事务之间的读写依赖，一旦发现可能导致不可串行化的“危险结构”，就回滚其中一个事务。它几乎不阻塞，代价是偶尔的误报回滚。实践建议：清楚自己用的是哪个级别；需要“读-改-写”时用 <code>UPDATE … SET x = x + 1</code> 这样的原子更新或 <code>SELECT … FOR UPDATE</code>；涉及跨行约束的关键逻辑使用可串行化级别，并在应用中准备好重试。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>事务</b>BEGIN … COMMIT / ROLLBACK，把多条操作打包成一个整体。</div>
+  <div><b>ACID</b>原子性、一致性、隔离性、持久性；本章关注隔离性。</div>
+  <div><b>并发异常</b>脏读、不可重复读、幻读、丢失更新、写偏斜。</div>
+  <div><b>可串行化</b>结果等价于某个串行顺序；冲突图无环即冲突可串行化。</div>
+  <div><b>两阶段锁</b>先只加锁、后只放锁；严格 2PL 把 X 锁持有到提交，避免级联回滚。</div>
+  <div><b>死锁</b>等待图有环；检测后回滚牺牲者，或用 wait-die / wound-wait 预防。</div>
+  <div><b>MVCC</b>写创建新版本，读按快照挑可见版本；读写互不阻塞，旧版本要回收。</div>
+  <div><b>隔离级别</b>读未提交 → 读已提交 → 可重复读 → 可串行化；快照隔离会有写偏斜。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>判断下面的调度是否冲突可串行化，如果是，给出等价的串行顺序：R1(A) R2(B) W2(A) R3(A) W1(B) W3(B)。（下标是事务编号）<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>找冲突对：R1(A) 在 W2(A) 之前 → T1 → T2；W2(A) 在 R3(A) 之前 → T2 → T3；R2(B) 在 W1(B) 之前 → T2 → T1；R2(B) 在 W3(B) 之前 → T2 → T3；W1(B) 在 W3(B) 之前 → T1 → T3。边 T1 → T2 和 T2 → T1 构成环，所以<b>不是</b>冲突可串行化的。</div></details></li>
+  <li><p>某个事务的加锁序列是：加 S(A)，加 X(B)，释放 S(A)，加 S(C)，释放 X(B)，释放 S(C)。它遵守两阶段锁吗？为什么？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>不遵守。释放 S(A) 之后又加了 S(C)：收缩阶段开始后又加锁，违反了“先只加、后只放”。改正方法：把加 S(C) 移到释放 S(A) 之前。</div></details></li>
+  <li><p>库存表中商品剩余 1 件。两个用户同时下单，应用代码都是：先 <code>SELECT stock</code>，如果大于 0 就 <code>UPDATE … SET stock = stock - 1</code> 并创建订单。在读已提交级别下会发生什么？给出两种修复方法。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>两个事务都读到 stock = 1，都判断可以下单，都执行减一：最终 stock = −1，卖出两件——这是丢失更新 / 检查后执行的竞态。修复：① 把检查和修改合并成一条原子语句 <code>UPDATE items SET stock = stock - 1 WHERE id = ? AND stock &gt; 0</code>，根据影响的行数判断是否成功；② 先 <code>SELECT … FOR UPDATE</code> 锁住这一行，第二个事务会等待，等第一个提交后读到 stock = 0；③ 再加上 CHECK (stock &gt;= 0) 约束作为最后一道防线。</div></details></li>
+  <li><p>在 wait-die 策略下，老事务 T1 申请被年轻事务 T5 持有的锁，结果如何？反过来呢？在 wound-wait 下这两种情况又如何？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>wait-die：老的等年轻的，所以 T1 等待；年轻的申请老的持有的锁时“死亡”，所以 T5 回滚。wound-wait：老的“伤害”年轻的，T1 申请时 T5 被回滚、锁给 T1；年轻的申请老的持有的锁时等待，所以 T5 等待。两种策略中，等待边永远只从老指向年轻（wait-die）或只从年轻指向老（wound-wait），所以不可能形成环。</div></details></li>
+  <li><p>值班系统要求“至少一名医生值班”。在 PostgreSQL 的可重复读（快照隔离）级别下，两名医生同时请假都成功了。解释原因，并给出三种修复方式。<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>这是写偏斜：两个事务从各自的快照读到“当前有 2 人值班”，各自修改<b>不同的行</b>（自己的值班状态），没有写-写冲突，先提交者胜的规则不会触发，于是都提交成功。修复：① 使用 SERIALIZABLE 级别，PostgreSQL 的 SSI 会检测到读写依赖构成的危险结构并回滚其中一个；② 在检查时用 <code>SELECT … FOR UPDATE</code> 锁住所有值班医生的行，把冲突“物化”为写-写冲突；③ 把约束物化成一行数据，例如在班次表中维护值班人数并对它做原子更新，或用触发器 + 锁来保证。应用都要准备好在回滚后重试。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/transaction_rollback.py">transaction_rollback.py</a> <span class="muted">— 违反约束的转账整体回滚，成功的转账整体提交</span></li>
+  <li><a href="代码示例/snapshot_read.py">snapshot_read.py</a> <span class="muted">— SQLite WAL 模式下，读事务看到的是开始时的快照</span></li>
+  <li><a href="代码示例/writer_conflict.py">writer_conflict.py</a> <span class="muted">— SQLite 同一时间只允许一个写事务，第二个写者被拒绝</span></li>
+  <li><b>延伸</b> <span class="muted">— Berenson 等, <i>A Critique of ANSI SQL Isolation Levels</i>（1995）；Kleppmann, <i>Designing Data-Intensive Applications</i> 第 7 章；PostgreSQL 文档 “Transaction Isolation”；CMU 15-445 第 15–18 讲。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 206,
+    groups: [{ x: 8, y: 10, w: 636, h: 88, label: "问题与标准" }, { x: 8, y: 108, w: 414, h: 88, label: "悲观：加锁" }, { x: 430, y: 108, w: 422, h: 88, label: "乐观：多版本" }],
+    nodes: [
+      { s: 1, x: 110, y: 62, t: "事务与 ACID", w: 170 },
+      { s: 2, x: 320, y: 62, t: "并发带来的异常", w: 170, cls: "accent" },
+      { s: 3, x: 535, y: 62, t: "可串行化", w: 170, cls: "accent" },
+      { s: 4, x: 320, y: 160, t: "两阶段锁", w: 170, cls: "accent" },
+      { s: 5, x: 110, y: 160, t: "死锁的处理", w: 170 },
+      { s: 6, x: 535, y: 160, t: "MVCC 与快照隔离", w: 170, cls: "accent" },
+      { s: 7, x: 745, y: 160, t: "隔离级别", w: 170 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 4, b: 5 }, { a: 3, b: 6 }, { a: 6, b: 7 }]
+  });
+
+  /* 5.1 转账崩溃 */
+  (function () {
+    const host = V.$("#viz-acid");
+    const row = V.controls(host);
+    let tx = "no", crash = 1;
+    V.seg(row, [["no", "不用事务（每条语句自动提交）"], ["yes", "用事务"]], tx, v => { tx = v; draw(); });
+    V.seg(row, [[0, "不崩溃"], [1, "扣款后崩溃"], [2, "入账后、提交前崩溃"]], crash, v => { crash = +v; draw(); });
+    const svg = V.svg(host, 790, 236);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function draw() {
+      V.clear(svg);
+      const ops = tx === "yes" ? ["BEGIN", "A 扣款 30", "B 入账 30", "COMMIT"] : ["A 扣款 30（自动提交）", "B 入账 30（自动提交）"];
+      const W = tx === "yes" ? 150 : 230, gap = 40, x0 = (790 - (ops.length * W + (ops.length - 1) * gap)) / 2;
+      // 第 k 个操作之后崩溃：事务模式下 crash=1 → 扣款后（索引 1 之后），crash=2 → 入账后（索引 2 之后）
+      const cut = crash === 0 ? ops.length : tx === "yes" ? crash + 1 : crash;
+      V.text(svg, 395, 16, "执行顺序", "xs b mute");
+      ops.forEach((o, k) => {
+        const x = x0 + k * (W + gap);
+        V.box(svg, x, 28, W, 40, { label: o, cls: k < cut ? "ok" : "ghost", labelCls: "sm b" + (k < cut ? "" : " mute") });
+        if (k < ops.length - 1) V.arrow(svg, x + W + 4, 48, x + W + gap - 4, 48, { cls: k < cut - 1 ? "ok" : "" });
+      });
+      if (crash && cut < ops.length + 1) {
+        const cx = x0 + cut * (W + gap) - gap / 2;
+        V.line(svg, cx, 20, cx, 80, "bad");
+        V.text(svg, cx, 96, "⚡ 断电", "sm b bad");
+      }
+      // 重启后的状态
+      let A = 100, B = 20;
+      const committed = tx === "yes" ? cut >= 4 : true;
+      if (tx === "yes") { if (committed) { A = 70; B = 50; } }
+      else { if (cut >= 1) A = 70; if (cut >= 2) B = 50; }
+      const ok = A + B === 120;
+      V.text(svg, 395, 128, crash ? "重启后磁盘上的余额" : "执行结束后的余额", "xs b mute");
+      [["账户 A", A], ["账户 B", B], ["总额", A + B]].forEach(([n, v], k) => {
+        V.box(svg, 175 + k * 160, 140, 140, 56, { label: v + " 元", sub: n, cls: k === 2 ? (ok ? "ok" : "bad") : "info", labelCls: "lg b", subCls: "xs" });
+      });
+      V.text(svg, 395, 222, ok ? "✓ 总额仍是 120 元" : "✗ 30 元凭空消失了", "sm b " + (ok ? "ok" : "bad"));
+      const msg = {
+        "no0": "没有崩溃时，两条语句都成功执行，结果正确。问题在于中途出错的情况。",
+        "no1": "扣款已经自动提交并写入磁盘，入账还没执行就断电了：A 少了 30，B 没有收到。数据库本身没有出错，每条语句都“成功”了——错在两条语句本该是一个整体。",
+        "no2": "两条语句都已自动提交，结果正确。（在不使用事务时，结果是否正确取决于崩溃落在哪里。）",
+        "yes0": "提交成功后，两笔修改一起生效，即使随后断电也不会丢失（持久性）。",
+        "yes1": "事务没有提交就断电。重启后数据库发现这个事务没有提交记录，撤销它已做的扣款（原子性），余额回到转账之前。转账没有成功，但钱也没有丢——应用可以重试。",
+        "yes2": "即使两条 UPDATE 都执行了，只要还没有提交，崩溃后都会被撤销。提交这一刻是全有或全无的分界线。"
+      }[tx + crash];
+      out.innerHTML = msg;
+    }
+    draw();
+  })();
+
+  /* 5.2 并发异常 */
+  (function () {
+    const host = V.$("#viz-anom");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 300);
+    const D = {
+      dirty: { lanes: ["T1", "T2"], fix: "读已提交", init: [["A", "100"]], steps: [
+        [1, "写 A = 70", [["A", "70", "T1 未提交"]], "T1 把 A 从 100 改成 70，还没有提交。"],
+        [2, "读 A → 70", null, "T2 读到了 T1 尚未提交的值 70。", true],
+        [1, "回滚", [["A", "100"]], "T1 因为某种原因回滚了，A 恢复为 100。"],
+        [2, "按 A = 70 计算并提交", null, "T2 基于一个从未真正存在过的值做出了决定——这就是<b>脏读</b>。", true]] },
+      nonrep: { lanes: ["T1", "T2"], fix: "可重复读", init: [["A", "100"]], steps: [
+        [1, "读 A → 100", null, "T1 读到 A = 100。"],
+        [2, "写 A = 70", [["A", "70", "T2 未提交"]], "T2 修改了 A。"],
+        [2, "提交", [["A", "70"]], "T2 提交。在读已提交级别下，这之后的读都会看到 70。"],
+        [1, "再读 A → 70", null, "同一个事务里两次读同一行，结果不一样——这就是<b>不可重复读</b>。如果 T1 正在根据 A 做一系列计算（例如生成报表），前后数字就对不上了。", true]] },
+      phantom: { lanes: ["T1", "T2"], fix: "可串行化", init: [["Lin", "95"], ["Mei", "92"]], steps: [
+        [1, "统计 score > 90 → 2 人", null, "T1 统计成绩高于 90 的学生，得到 2 人。"],
+        [2, "插入 Bo，score = 97", [["Lin", "95"], ["Mei", "92"], ["Bo", "97", "T2 未提交"]], "T2 插入一名新学生。"],
+        [2, "提交", [["Lin", "95"], ["Mei", "92"], ["Bo", "97"]], "T2 提交。"],
+        [1, "再统计 → 3 人", null, "没有哪一行被修改，而是多出了一行“幻影”——这就是<b>幻读</b>。给已有的行加锁挡不住它：新插入的行在 T1 加锁时根本不存在。需要锁住“条件”本身（谓词锁、索引上的间隙锁），或者从快照读。", true]] },
+      lost: { lanes: ["T1（存 10 元）", "T2（存 20 元）"], fix: "可重复读（PostgreSQL 会让 T2 报错）或使用原子更新", init: [["A", "100"]], steps: [
+        [1, "读 A → 100", null, "T1 读取余额 100，准备存入 10 元。"],
+        [2, "读 A → 100", null, "T2 也读到 100，准备存入 20 元。"],
+        [1, "写 A = 100 + 10 = 110", [["A", "110", "T1 未提交"]], "T1 写入 110。"],
+        [1, "提交", [["A", "110"]], "T1 提交。"],
+        [2, "写 A = 100 + 20 = 120", [["A", "120", "T2 未提交"]], "T2 基于自己读到的旧值 100 写入 120。"],
+        [2, "提交", [["A", "120"]], "两次存款共 30 元，余额却只多了 20：T1 的更新被覆盖了——这就是<b>丢失更新</b>。修复：用 <code>UPDATE … SET a = a + 20</code> 让数据库原子地读改写；或 <code>SELECT … FOR UPDATE</code> 先加锁再读。", true]] },
+      skew: { lanes: ["T1（Alice 请假）", "T2（Bob 请假）"], fix: "可串行化", init: [["Alice", "值班"], ["Bob", "值班"]], steps: [
+        [1, "查询值班人数 → 2", null, "规则：至少一名医生值班。Alice 想请假，先查询当前值班人数：2 人，可以请假。"],
+        [2, "查询值班人数 → 2", null, "Bob 同时也想请假，查询结果同样是 2 人。"],
+        [1, "Alice 改为休息", [["Alice", "休息", "T1 未提交"], ["Bob", "值班"]], "T1 修改 Alice 的状态。"],
+        [2, "Bob 改为休息", [["Alice", "休息", "T1 未提交"], ["Bob", "休息", "T2 未提交"]], "T2 修改 Bob 的状态——和 T1 改的不是同一行，没有写-写冲突。"],
+        [1, "提交", [["Alice", "休息"], ["Bob", "休息", "T2 未提交"]], "T1 提交。"],
+        [2, "提交", [["Alice", "休息"], ["Bob", "休息"]], "T2 也提交成功：现在没有人值班，违反了规则。两个事务各自都正确，修改的也是不同的行——这就是<b>写偏斜</b>。快照隔离挡不住它，只有可串行化能避免。", true]] }
+    };
+    let k = "dirty";
+    function steps() {
+      const d = D[k]; let db = d.init;
+      return d.steps.map(s => { if (s[2]) db = s[2]; return { t: s[0], op: s[1], db, text: s[3] + (s === d.steps[d.steps.length - 1] ? ` 能避免它的最低隔离级别：<b>${d.fix}</b>。` : ""), bad: !!s[4] }; });
+    }
+    const st = V.stepper(host, { steps: steps(), render(S, i) {
+      const d = D[k], all = steps(), n = all.length;
+      svg.setAttribute("viewBox", `0 0 790 ${60 + n * 38}`);
+      V.clear(svg);
+      const LX = [175, 435];
+      d.lanes.forEach((l, j) => V.text(svg, LX[j], 18, l, "sm b"));
+      V.text(svg, 680, 18, "数据库中的值", "sm b");
+      V.text(svg, 34, 40, "时间", "xs mute", "end"); V.arrow(svg, 44, 34, 44, 30 + n * 38);
+      all.forEach((s, q) => {
+        const y = 34 + q * 38, x = LX[s.t - 1];
+        const cls = q > i ? "ghost" : q === i ? (s.bad ? "bad" : "hl") : s.bad ? "bad" : "fill";
+        V.box(svg, x - 115, y, 230, 30, { label: s.op, cls, labelCls: "sm" + (q > i ? " mute" : "") });
+      });
+      S.db.forEach(([name, v, f], j) => {
+        const y = 34 + j * 40;
+        V.box(svg, 600, y, 160, 34, { label: name + " = " + v, sub: f || "", cls: f ? "yellow" : "info", labelCls: "sm b", subCls: "xs" });
+      });
+    } });
+    V.seg(row, [["dirty", "脏读"], ["nonrep", "不可重复读"], ["phantom", "幻读"], ["lost", "丢失更新"], ["skew", "写偏斜"]], k, v => { k = v; st.setSteps(steps(), 0); });
+  })();
+
+  /* 5.3 冲突图 */
+  (function () {
+    const host = V.$("#viz-ser");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 250);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const P = {
+      s1: ["1RA", "1WA", "2RA", "2WA", "1RB", "1WB", "2RB", "2WB"],
+      s2: ["1RA", "2RA", "1WA", "2WA"],
+      s3: ["2WA", "1RA", "3RC", "1WB", "3RB", "2RC"],
+      s4: ["1RA", "2WA", "2RB", "3WB", "3RC", "1WC"]
+    };
+    let key = "s1", S = P[key].slice(), msg = "";
+    const op = s => ({ t: +s[0], a: s[1], x: s[2] });
+    function analyse() {
+      const ops = S.map(op), edges = [];
+      for (let i = 0; i < ops.length; i++) for (let j = i + 1; j < ops.length; j++) {
+        const p = ops[i], q = ops[j];
+        if (p.t !== q.t && p.x === q.x && (p.a === "W" || q.a === "W")) edges.push({ i, j, from: p.t, to: q.t, x: p.x });
+      }
+      const T = [...new Set(ops.map(o => o.t))].sort();
+      const adj = {}; T.forEach(t => adj[t] = new Set()); edges.forEach(e => adj[e.from].add(e.to));
+      // 找环：对每条边 u→v 判断 v 能否到达 u
+      const reach = (a, b) => { const seen = new Set([a]), st = [a]; while (st.length) { const u = st.pop(); if (u === b) return true; adj[u].forEach(v => { if (!seen.has(v)) { seen.add(v); st.push(v); } }); } return false; };
+      edges.forEach(e => e.cyc = reach(e.to, e.from));
+      const cyc = edges.some(e => e.cyc);
+      let order = null;
+      if (!cyc) { const indeg = {}; T.forEach(t => indeg[t] = 0); T.forEach(u => adj[u].forEach(v => indeg[v]++)); order = []; const q = T.filter(t => !indeg[t]); while (q.length) { q.sort(); const u = q.shift(); order.push(u); adj[u].forEach(v => { if (--indeg[v] === 0) q.push(v); }); } }
+      return { ops, edges, T, cyc, order };
+    }
+    function draw() {
+      V.clear(svg);
+      const R = analyse(), n = R.ops.length, colW = 56, X0 = 70;
+      const rowY = t => 50 + (t - 1) * 64;
+      R.T.forEach(t => { V.text(svg, 30, rowY(t), "T" + t, "sm b"); V.s("line", { x1: 52, y1: rowY(t), x2: X0 + n * colW, y2: rowY(t), cls: "v-grid" }, svg); });
+      V.text(svg, X0 + n * colW / 2, 226, "时间 →", "xs mute");
+      const cx = k => X0 + k * colW + colW / 2;
+      R.edges.forEach(e => {
+        const p = R.ops[e.i], q = R.ops[e.j];
+        V.arrow(svg, cx(e.i) + 12, rowY(p.t) + (q.t > p.t ? 14 : -14), cx(e.j) - 12, rowY(q.t) + (q.t > p.t ? -14 : 14), { cls: e.cyc ? "bad" : "acc" });
+      });
+      R.ops.forEach((o, k) => {
+        const g = V.s("g", { cls: "v-click" }, svg);
+        V.box(g, cx(k) - 23, rowY(o.t) - 14, 46, 28, { label: o.a + "(" + o.x + ")", cls: o.a === "W" ? "yellow" : "info", labelCls: "sm mono b" });
+        g.addEventListener("click", () => {
+          if (k === 0) { msg = "这已经是第一个操作了。"; }
+          else if (S[k - 1][0] === S[k][0]) { msg = "同一个事务内的操作顺序由程序决定，不能交换。"; }
+          else {
+            const a = op(S[k - 1]), b = op(S[k]), conf = a.x === b.x && (a.a === "W" || b.a === "W");
+            [S[k - 1], S[k]] = [S[k], S[k - 1]];
+            msg = conf ? `交换了一对<b>冲突</b>的操作，对应的边反向了。` : `这两个操作不冲突，交换后冲突图不变——调度的效果也不变。`;
+          }
+          draw();
+        });
+      });
+      // 冲突图
+      const G = { 1: [650, 50], 2: [740, 190], 3: [560, 190] };
+      V.text(svg, 650, 14, "冲突图", "xs b mute");
+      const pairs = {};
+      R.edges.forEach(e => { const kk = e.from + ">" + e.to; (pairs[kk] = pairs[kk] || { from: e.from, to: e.to, xs: new Set(), cyc: e.cyc }).xs.add(e.x); });
+      Object.values(pairs).forEach(p => {
+        const [x1, y1] = G[p.from], [x2, y2] = G[p.to];
+        const back = pairs[p.to + ">" + p.from];
+        const d = Math.hypot(x2 - x1, y2 - y1), ux = (x2 - x1) / d, uy = (y2 - y1) / d, off = back ? 7 : 0;
+        const ax = x1 + ux * 26 - uy * off, ay = y1 + uy * 26 + ux * off, bx = x2 - ux * 26 - uy * off, by = y2 - uy * 26 + ux * off;
+        V.arrow(svg, ax, ay, bx, by, { cls: p.cyc ? "bad" : "acc" });
+        V.text(svg, (ax + bx) / 2 - uy * (off + 10), (ay + by) / 2 + ux * (off + 10) + 4, [...p.xs].join(","), "xs mono b " + (p.cyc ? "bad" : "acc"));
+      });
+      R.T.forEach(t => V.box(svg, G[t][0] - 26, G[t][1] - 20, 52, 40, { label: "T" + t, cls: R.cyc && R.edges.some(e => e.cyc && (e.from === t || e.to === t)) ? "bad" : "info", labelCls: "b", rx: 20 }));
+      const list = R.edges.map(e => `T${e.from} 的 ${R.ops[e.i].a}(${e.x}) 先于 T${e.to} 的 ${R.ops[e.j].a}(${e.x})`).join("；");
+      out.innerHTML = (msg ? msg + "<br>" : "") + "冲突：" + (list || "无") + "。<br>" + (R.cyc ? "<b>冲突图有环（红色）</b>：不存在等价的串行顺序，这个调度不可串行化。" : `<b>冲突图无环</b>：调度等价于串行执行 ${R.order.map(t => "T" + t).join(" → ")}。`);
+      msg = "";
+    }
+    V.seg(row, [["s1", "交错但可串行"], ["s2", "丢失更新"], ["s3", "三个事务"], ["s4", "三个事务成环"]], key, v => { key = v; S = P[key].slice(); draw(); });
+    V.button(row, "重置", () => { S = P[key].slice(); draw(); });
+    draw();
+  })();
+
+  /* 5.4 两阶段锁 */
+  (function () {
+    const host = V.$("#viz-2pl");
+    const tr = V.tableRow(host);
+    V.table(tr, ["", "已有 S 锁", "已有 X 锁"], [["申请 S 锁", "✓ 兼容", "✗ 等待"], ["申请 X 锁", "✗ 等待", "✗ 等待"]], { caption: "锁的兼容矩阵", cellCls: (i, j, v) => j === 0 ? "b" : v[0] === "✓" ? "ok" : "bad" });
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 250);
+    const M = {
+      strict: [
+        { op: "T1：申请 X(A)，获得；写 A = 70", L: { A: [["T1", "X"]] }, W: {}, v: { A: "70*", B: "20" }, n: 1, text: "T1 先锁住 A 再修改。星号表示尚未提交的值。" },
+        { op: "T2：申请 S(A)，与 X 锁冲突，等待", L: { A: [["T1", "X"]] }, W: { A: [["T2", "S"]] }, v: { A: "70*", B: "20" }, n: 1, text: "T2 想读 A，但 T1 持有 X 锁，只能排队等待。" },
+        { op: "T1：申请 X(B)，获得；写 B = 50", L: { A: [["T1", "X"]], B: [["T1", "X"]] }, W: { A: [["T2", "S"]] }, v: { A: "70*", B: "50*" }, n: 2, text: "T1 拿到了需要的全部锁——这一刻叫<b>锁点</b>。" },
+        { op: "T1：提交，一次性释放全部锁", L: { A: [["T2", "S"]] }, W: {}, v: { A: "70", B: "50" }, n: 0, text: "严格 2PL：X 锁一直持有到提交。释放后，等待中的 T2 获得 S(A)。" },
+        { op: "T2：读 A = 70；申请 S(B)，获得；读 B = 50", L: { A: [["T2", "S"]], B: [["T2", "S"]] }, W: {}, v: { A: "70", B: "50" }, n: 0, text: "T2 读到的总和是 70 + 50 = 120，正确。它要么看到转账前的状态，要么看到转账后的状态，绝不会看到一半。" },
+        { op: "T2：提交，释放锁", L: {}, W: {}, v: { A: "70", B: "50" }, n: 0, text: "结果等价于串行执行 T1 → T2。" }
+      ],
+      basic: [
+        { op: "T1：申请 X(A)，获得；写 A = 70", L: { A: [["T1", "X"]] }, W: {}, v: { A: "70*", B: "20" }, n: 1, text: "T1 锁住 A 并修改。" },
+        { op: "T1：申请 X(B)，获得", L: { A: [["T1", "X"]], B: [["T1", "X"]] }, W: {}, v: { A: "70*", B: "20" }, n: 2, text: "T1 拿到全部锁，到达<b>锁点</b>。此后它只能放锁，不能再加锁。" },
+        { op: "T1：不再需要 A，提前释放 X(A)", L: { B: [["T1", "X"]] }, W: {}, v: { A: "70*", B: "20" }, n: 1, text: "基本 2PL 允许在锁点之后、提交之前释放锁，让别的事务早点开始。这仍然符合两阶段规则。" },
+        { op: "T2：申请 S(A)，获得；读 A = 70", L: { A: [["T2", "S"]], B: [["T1", "X"]] }, W: {}, v: { A: "70*", B: "20" }, n: 1, text: "T2 读到了 70——一个还<b>没有提交</b>的值。", bad: true },
+        { op: "T1：写 B 时出错，回滚", L: { A: [["T2", "S"]] }, W: {}, v: { A: "100", B: "20" }, n: 0, text: "T1 回滚，A 恢复为 100。", bad: true },
+        { op: "T2：读过的 A = 70 不复存在，也必须回滚", L: {}, W: {}, v: { A: "100", B: "20" }, n: 0, text: "T2 依赖于 T1 未提交的数据，只能跟着回滚——这叫<b>级联回滚</b>。依赖链可能很长，代价很大。严格 2PL 把 X 锁留到提交，从根本上避免了它。", bad: true }
+      ]
+    };
+    let mode = "strict";
+    const st = V.stepper(host, { steps: M[mode], render(S, i) {
+      V.clear(svg);
+      const all = M[mode];
+      V.text(svg, 20, 18, S.op, "sm b" + (S.bad ? " bad" : ""), "start");
+      V.text(svg, 50, 50, "资源", "xs b mute"); V.text(svg, 150, 50, "持有", "xs b mute"); V.text(svg, 285, 50, "等待", "xs b mute");
+      ["A", "B"].forEach((r, k) => {
+        const y = 62 + k * 46;
+        V.box(svg, 25, y, 50, 34, { label: r, cls: "fill", labelCls: "b" });
+        (S.L[r] || []).forEach((h, q) => V.box(svg, 105 + q * 70, y + 2, 62, 30, { label: h[0] + " · " + h[1], cls: h[1] === "X" ? "violet" : "info", labelCls: "sm b" }));
+        (S.W[r] || []).forEach((h, q) => V.box(svg, 250 + q * 70, y + 2, 62, 30, { label: h[0] + " · " + h[1], cls: "yellow", labelCls: "sm b" }));
+      });
+      V.text(svg, 25, 178, "数据（* 表示未提交）", "xs b mute", "start");
+      ["A", "B"].forEach((r, k) => V.box(svg, 25 + k * 160, 190, 145, 34, { label: r + " = " + S.v[r], cls: S.v[r].includes("*") ? "yellow" : "info", labelCls: "sm b mono" }));
+      // T1 持有锁数的变化
+      const X0 = 440, X1 = 770, Y0 = 200, Yt = 70, n = all.length;
+      const fx = k => X0 + (k + 1) / n * (X1 - X0), fy = c => Y0 - c / 2 * (Y0 - Yt);
+      const cnt = all.map(s => s.n), lp = cnt.indexOf(Math.max(...cnt));
+      V.s("rect", { x: X0, y: Yt - 10, width: fx(lp) - X0, height: Y0 - Yt + 10, style: "fill:var(--ok-soft)" }, svg);
+      V.s("rect", { x: fx(lp), y: Yt - 10, width: X1 - fx(lp), height: Y0 - Yt + 10, style: "fill:var(--info-soft)" }, svg);
+      V.text(svg, (X0 + fx(lp)) / 2, Yt + 4, "增长阶段", "xs b ok"); V.text(svg, (fx(lp) + X1) / 2, Yt + 4, "收缩阶段", "xs b acc");
+      V.line(svg, X0, Y0, X1, Y0); V.line(svg, X0, Y0, X0, Yt - 10);
+      [0, 1, 2].forEach(c => V.text(svg, X0 - 8, fy(c), c, "xs mono mute", "end"));
+      V.text(svg, X0 - 30, (Y0 + Yt) / 2, "T1 持有的锁", "xs mute", "middle").setAttribute("transform", `rotate(-90 ${X0 - 30} ${(Y0 + Yt) / 2})`);
+      let d = `M${X0},${fy(0)}`;
+      cnt.forEach((c, k) => { if (k > i) return; d += ` H${fx(k) - (X1 - X0) / n / 2} V${fy(c)}`; });
+      d += ` H${fx(i)}`;
+      V.path(svg, d, "acc");
+      cnt.forEach((c, k) => V.text(svg, fx(k) - (X1 - X0) / n / 2, Y0 + 14, k + 1, "xs mono " + (k === i ? "b" : "mute")));
+      V.text(svg, (X0 + X1) / 2, Y0 + 32, "步骤", "xs mute");
+    } });
+    V.seg(row, [["strict", "严格 2PL（正常提交）"], ["basic", "基本 2PL（T1 中途回滚）"]], mode, v => { mode = v; st.setSteps(M[mode], 0); });
+  })();
+
+  /* 5.5 死锁 */
+  (function () {
+    const host = V.$("#viz-dl");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 270);
+    const REQ = [["T1", "A"], ["T2", "B"], ["T3", "C"], ["T1", "B"], ["T2", "C"], ["T3", "A"]];
+    const base = [
+      { H: { A: "T1" }, E: [], st: ["获得"], text: "T1 锁住 A。" },
+      { H: { A: "T1", B: "T2" }, E: [], st: ["获得", "获得"], text: "T2 锁住 B。" },
+      { H: { A: "T1", B: "T2", C: "T3" }, E: [], st: ["获得", "获得", "获得"], text: "T3 锁住 C。每个事务都持有一个资源，接下来各自申请下一个。" }
+    ];
+    const S = {
+      detect: base.concat([
+        { H: { A: "T1", B: "T2", C: "T3" }, E: [["T1", "T2", "B"]], st: ["获得", "获得", "获得", "等待"], text: "T1 申请 B，被 T2 持有，T1 等待：等待图中加一条边 T1 → T2。" },
+        { H: { A: "T1", B: "T2", C: "T3" }, E: [["T1", "T2", "B"], ["T2", "T3", "C"]], st: ["获得", "获得", "获得", "等待", "等待"], text: "T2 申请 C，被 T3 持有，T2 等待：T2 → T3。" },
+        { H: { A: "T1", B: "T2", C: "T3" }, E: [["T1", "T2", "B"], ["T2", "T3", "C"], ["T3", "T1", "A"]], cyc: true, st: ["获得", "获得", "获得", "等待", "等待", "等待"], text: "T3 申请 A，被 T1 持有：T3 → T1。<b>等待图出现环</b>，三个事务将永远等下去。" },
+        { H: { A: "T1", B: "T2", C: "T2" }, E: [["T1", "T2", "B"]], dead: ["T3"], st: ["获得", "获得", "获得", "等待", "获得", "回滚"], text: "检测器发现了环，选一个<b>牺牲者</b>回滚（通常选做的工作最少或最年轻的），这里选 T3。T3 释放 C，T2 获得 C。环被打破。" },
+        { H: { A: "T1", B: "T1", C: null }, E: [], dead: ["T3"], done: ["T2"], st: ["获得", "获得", "获得", "获得", "获得", "回滚"], text: "T2 完成并提交，释放 B 和 C；T1 获得 B，继续执行。T3 稍后重试。" }
+      ]),
+      wd: base.concat([
+        { H: { A: "T1", B: "T2", C: "T3" }, E: [["T1", "T2", "B"]], st: ["获得", "获得", "获得", "等待"], text: "wait-die：老事务可以等年轻事务。T1（ts=1）比持有者 T2（ts=2）老，所以<b>等待</b>。" },
+        { H: { A: "T1", B: "T2", C: "T3" }, E: [["T1", "T2", "B"], ["T2", "T3", "C"]], st: ["获得", "获得", "获得", "等待", "等待"], text: "T2（ts=2）比持有者 T3（ts=3）老，<b>等待</b>。注意等待边总是从老指向年轻。" },
+        { H: { A: "T1", B: "T2", C: "T2" }, E: [["T1", "T2", "B"]], dead: ["T3"], st: ["获得", "获得", "获得", "等待", "获得", "死亡"], text: "T3（ts=3）比持有者 T1（ts=1）年轻：年轻者申请老者的锁，<b>直接回滚（die）</b>，释放 C，T2 获得 C。环永远不会形成。" },
+        { H: { A: "T1", B: "T1", C: null }, E: [], dead: ["T3"], done: ["T2"], st: ["获得", "获得", "获得", "获得", "获得", "死亡"], text: "T2 提交后 T1 获得 B。T3 以原来的时间戳 3 重新开始，等更年轻的事务出现后，它就成了相对较老的一方。" }
+      ]),
+      ww: base.concat([
+        { H: { A: "T1", B: "T1", C: "T3" }, E: [], dead: ["T2"], st: ["获得", "回滚", "获得", "获得"], text: "wound-wait：老事务申请年轻事务的锁时，<b>“伤害”</b>对方——让持有者回滚。T1（ts=1）申请 T2（ts=2）持有的 B，T2 被回滚，B 交给 T1。" },
+        { H: { A: "T1", B: "T1", C: "T3" }, E: [], dead: ["T2"], st: ["获得", "回滚", "获得", "获得", "作废"], text: "T2 已经回滚，它对 C 的申请不会再发出。" },
+        { H: { A: "T1", B: "T1", C: "T3" }, E: [["T3", "T1", "A"]], dead: ["T2"], st: ["获得", "回滚", "获得", "获得", "作废", "等待"], text: "T3（ts=3）申请老事务 T1 持有的 A：年轻者<b>等待</b>老者。等待边总是从年轻指向老，不会成环。" },
+        { H: { A: "T3", B: null, C: "T3" }, E: [], dead: ["T2"], done: ["T1"], st: ["获得", "回滚", "获得", "获得", "作废", "获得"], text: "T1 提交，释放 A、B；T3 获得 A。T2 稍后以原时间戳 2 重启。代价：T2 被回滚时其实还没有发生死锁——预防法会“误杀”。" }
+      ])
+    };
+    let mode = "detect";
+    const st = V.stepper(host, { steps: S[mode], render(T, i) {
+      V.clear(svg);
+      V.text(svg, 130, 16, "加锁请求（按时间顺序）", "xs b mute");
+      REQ.forEach(([t, r], k) => {
+        const y = 28 + k * 34, s = T.st[k];
+        const cls = s === undefined ? "ghost" : s === "获得" ? "ok" : s === "等待" ? "yellow" : "bad";
+        V.box(svg, 20, y, 150, 28, { label: `${t} 申请 X(${r})`, cls, labelCls: "sm" + (s === undefined ? " mute" : "") });
+        if (s) V.text(svg, 182, y + 14, s, "sm b " + (s === "获得" ? "ok" : s === "等待" ? "" : "bad"), "start");
+      });
+      V.text(svg, 330, 16, "资源持有者", "xs b mute");
+      ["A", "B", "C"].forEach((r, k) => V.box(svg, 290, 28 + k * 42, 80, 32, { label: r + " ← " + (T.H[r] || "空"), cls: T.H[r] ? "fill" : "ghost", labelCls: "sm b" }));
+      const G = { T1: [560, 60], T2: [690, 210], T3: [430, 210] };
+      V.text(svg, 560, 16, "等待图", "xs b mute");
+      T.E.forEach(([a, b, r]) => {
+        const [x1, y1] = G[a], [x2, y2] = G[b], d = Math.hypot(x2 - x1, y2 - y1), ux = (x2 - x1) / d, uy = (y2 - y1) / d;
+        V.arrow(svg, x1 + ux * 30, y1 + uy * 30, x2 - ux * 30, y2 - uy * 30, { cls: T.cyc ? "bad" : "acc", label: "等 " + r, lx: -uy * 18, ly: ux * 18, labelCls: "xs b" });
+      });
+      Object.entries(G).forEach(([t, [x, y]]) => {
+        const dead = (T.dead || []).includes(t), done = (T.done || []).includes(t);
+        V.box(svg, x - 30, y - 24, 60, 48, { label: t, sub: "ts=" + t[1], cls: dead ? "bad" : done ? "ok" : T.cyc ? "hl" : "info", labelCls: "sm b", subCls: "xs mono", rx: 22 });
+        if (dead || done) V.text(svg, x, y + 42, dead ? "已回滚" : "已提交", "xs b " + (dead ? "bad" : "ok"));
+      });
+    } });
+    V.seg(row, [["detect", "检测 + 回滚牺牲者"], ["wd", "预防：wait-die"], ["ww", "预防：wound-wait"]], mode, v => { mode = v; st.setSteps(S[mode], 0); });
+  })();
+
+  /* 5.6 MVCC */
+  (function () {
+    const host = V.$("#viz-mvcc");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 250);
+    let lvl = "rr";
+    function build() {
+      const RR = lvl === "rr";
+      // 每一步：事务的开始/提交/回滚时刻，版本列表
+      const start = { 10: 1, 11: 2, 12: 6 }, commit = { 5: -1, 11: 4 }, ended = {};
+      const v1 = { val: 100, xmin: 5, xmax: null }, steps = [];
+      const snap = (vs) => vs.map(v => Object.assign({}, v));
+      let V0 = [v1];
+      const push = (text, active, reader) => steps.push({ vs: snap(V0), active: active.slice(), reader, text, commit: Object.assign({}, commit) });
+      push("初始：A = 100，由事务 5 写入并已提交。", [], null);
+      push("T10 开始。" + (RR ? "可重复读：<b>现在</b>就取快照——此刻已提交的事务只有 5。" : "读已提交：每条语句执行时才取快照。"), [10], null);
+      V0[0].xmax = 11; V0.push({ val: 70, xmin: 11, xmax: null });
+      push("T11 开始，执行 UPDATE A = 70。它<b>不覆盖</b>旧版本，而是把旧版本的 xmax 标为 11，再追加一个 xmin = 11 的新版本。", [10, 11], null);
+      push("T10 读 A。新版本由 T11 创建，T11 还没提交，不可见；旧版本由 5 创建、由未提交的 11 删除，可见。T10 读到 <b>100</b>——读没有被写阻塞。", [10, 11], 10);
+      push("T11 提交。", [10], null);
+      push(RR ? "T10 再读 A：它的快照是开始时取的，那时 T11 尚未提交，所以仍读到 <b>100</b>——可重复读。" : "T10 再读 A：这条语句重新取快照，T11 已经提交，于是读到 <b>70</b>——不可重复读。", [10], 10);
+      push("T12 开始并读 A：它的快照里 T11 已提交，读到 <b>70</b>。同一时刻，不同事务看到的是不同的版本。", [10, 12], 12);
+      if (RR) {
+        push("T10 执行 UPDATE A = A − 10。最新版本是 T11 在 T10 的快照之后提交的——如果允许更新，就会覆盖一个 T10 看不到的修改（丢失更新）。数据库报错 “could not serialize access due to concurrent update”，T10 回滚，应用需要重试。这就是<b>先提交者胜</b>。", [12], null);
+        ended[10] = 7;
+      } else {
+        V0[1].xmax = 10; V0.push({ val: 60, xmin: 10, xmax: null });
+        commit[10] = 7;
+        push("T10 执行 UPDATE A = A − 10。读已提交级别下，UPDATE 等到 T11 提交后读取最新的已提交版本 70，写入新版本 60 并提交。", [12], null);
+      }
+      commit[12] = 8;
+      V0 = V0.filter(v => v.xmax === null || !(commit[v.xmax] != null));
+      push("T12 结束后，没有任何活跃事务能看到被已提交事务删除的旧版本。<b>VACUUM</b> 把它们回收，只留下最新版本。", [], null);
+      return steps.map((s, k) => Object.assign(s, { k, start, RR }));
+    }
+    function visible(v, t, step, S) {
+      const snapAt = S.RR ? S.start[t] : step;
+      const isC = x => x === t || (S.commit[x] != null && S.commit[x] <= snapAt && S.commit[x] < step + (S.RR ? 0 : 1));
+      return isC(v.xmin) && (v.xmax === null || !isC(v.xmax));
+    }
+    const st = V.stepper(host, { steps: build(), render(S, i) {
+      V.clear(svg);
+      V.text(svg, 20, 18, "A 的版本链（旧 → 新）", "xs b mute", "start");
+      S.vs.forEach((v, k) => {
+        const x = 30 + k * 220, y = 34;
+        const uncommitted = S.commit[v.xmin] == null;
+        V.box(svg, x, y, 170, 84, { cls: uncommitted ? "yellow" : "info" });
+        V.text(svg, x + 85, y + 22, "A = " + v.val, "lg b");
+        V.text(svg, x + 85, y + 48, "xmin = " + v.xmin + (uncommitted ? "（未提交）" : ""), "xs");
+        V.text(svg, x + 85, y + 66, "xmax = " + (v.xmax === null ? "—" : v.xmax + (S.commit[v.xmax] == null ? "（未提交）" : "")), "xs");
+        if (k < S.vs.length - 1) V.arrow(svg, x + 174, y + 42, x + 216, y + 42, { label: "更新为", ly: -8, labelCls: "xs mute" });
+        S.active.forEach((t, q) => {
+          const vis = visible(v, t, i, S);
+          V.box(svg, x + 8 + q * 80, y + 96, 72, 26, { label: "T" + t + (vis ? " ✓" : " ✗"), cls: vis ? "ok" : "ghost", labelCls: "xs b" + (vis ? "" : " mute") });
+        });
+      });
+      V.text(svg, 20, 182, "事务", "xs b mute", "start");
+      [5, 10, 11, 12].forEach((t, q) => {
+        const started = t === 5 || (S.start[t] != null && S.start[t] <= i);
+        if (!started) return;
+        const c = S.commit[t] != null && S.commit[t] <= i, act = S.active.includes(t);
+        const state = c ? "已提交" : act ? "进行中" : "已回滚";
+        V.box(svg, 20 + q * 190, 194, 170, 40, { label: "T" + t + " · " + state, sub: t === 5 ? "" : S.RR ? "快照：开始时" : "快照：每条语句", cls: S.reader === t ? "hl" : c ? "fill" : act ? "info" : "bad", labelCls: "sm b", subCls: "xs" });
+      });
+    } });
+    V.seg(row, [["rr", "可重复读 / 快照隔离"], ["rc", "读已提交"]], lvl, v => { lvl = v; st.setSteps(build(), 0); });
+  })();
+
+  /* 5.7 隔离级别 */
+  (function () {
+    const host = V.$("#viz-iso");
+    const row = V.controls(host);
+    const box = V.h("div", {}); host.appendChild(box);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const A = ["脏读", "不可重复读", "幻读", "丢失更新", "写偏斜"];
+    const L = [["读未提交", [0, 0, 0, 0, 0]], ["读已提交", [1, 0, 0, 0, 0]], ["可重复读（锁实现）", [1, 1, 0, 1, 1]], ["快照隔离", [1, 1, 1, 1, 0]], ["可串行化", [1, 1, 1, 1, 1]]];
+    const DB = {
+      pg: [1, "PostgreSQL 默认<b>读已提交</b>。它的“可重复读”实际是快照隔离（连幻读也看不到）；“可串行化”是 SSI，在快照隔离上额外检测写偏斜。“读未提交”按读已提交处理——MVCC 下根本读不到未提交的版本。"],
+      my: [2, "MySQL InnoDB 默认<b>可重复读</b>：普通 SELECT 读快照，加锁读（FOR UPDATE）和 UPDATE 读最新版本并用<b>间隙锁</b>防止幻读。注意它的可重复读不会像 PostgreSQL 那样报错，普通 SELECT 后再 UPDATE 的“读-改-写”仍可能丢失更新，需要 FOR UPDATE。"],
+      ora: [1, "Oracle 默认<b>读已提交</b>；它所谓的 SERIALIZABLE 实际是快照隔离，存在写偏斜。"],
+      lite: [4, "SQLite 默认<b>可串行化</b>：同一时间只允许一个写事务（见 writer_conflict.py），读事务在 WAL 模式下读快照（见 snapshot_read.py）。简单可靠，代价是写并发为 1。"]
+    };
+    let db = "pg";
+    function draw() {
+      V.clear(box);
+      V.table(V.tableRow(box), ["隔离级别"].concat(A), L.map(([n, r], i) => [n + (i === DB[db][0] ? "（默认）" : "")].concat(r.map(x => x ? "✓ 避免" : "✗ 可能"))), {
+        rowCls: i => i === DB[db][0] ? "hl" : "", cellCls: (i, j, v) => j === 0 ? "b" : v[0] === "✓" ? "ok" : "bad",
+        caption: "✓ 该级别保证不会出现；✗ 可能出现（参照 Berenson 等 1995）" });
+      out.innerHTML = DB[db][1];
+    }
+    V.seg(row, [["pg", "PostgreSQL"], ["my", "MySQL InnoDB"], ["ora", "Oracle"], ["lite", "SQLite"]], db, v => { db = v; draw(); });
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

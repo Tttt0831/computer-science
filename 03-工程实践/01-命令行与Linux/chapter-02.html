@@ -1,0 +1,440 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 2 章 进程、环境与远程 · 命令行与 Linux · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="01" data-chapter="2">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">命令行与 Linux · 第 2 章</p>
+  <h1>进程、环境与远程</h1>
+  <p class="lead">上一章讲到 shell 怎样把一行命令变成一个进程。训练程序一跑就是几个小时，这期间你要能看到它在干什么、占了多少资源，要能让它体面地停下来而不丢进度，还要在关掉笔记本以后它照样在服务器上跑。本章围绕一个假装在训练的小程序 fake_train.py：看进程之间的关系，给它发信号，用环境变量控制它看得见哪块 GPU，再看 SSH 和 tmux 怎样让你远程照看它。</p>
+  <p class="question"><b>核心问题</b>程序跑起来以后，怎样观察它、让它停下，并把它放到远程机器上跑？</p>
+  <div class="chips"><span class="chip">约 75 分钟</span><span class="chip">6 节</span><span class="chip">交互：进程树与信号 · 停在哪一步 · 环境变量的继承 · 断线以后 · 密钥登录与端口转发 · 显存</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>进程：运行中的程序</h2>
+<div class="key"><b>程序</b>是磁盘上的一个文件，<b>进程</b>是它运行起来的样子：有一个编号（pid），有自己的一块内存、自己的当前目录和环境变量，还记着是谁创建了它（父进程的编号 ppid）。进程结束时，把一个退出码交给父进程。</div>
+<p>proc_demo.py 用 Python 启动一个子进程，让子进程报告自己的编号，改一个变量，再用退出码 3 结束：</p>
+<pre data-lang="out" data-title="proc_demo.py 的输出（第 1 部分）">1) 进程
+父进程 pid=420
+子进程 pid=29080 ppid=420 x=42
+父进程看到子进程的退出码：3
+父进程里的 x 仍然是 1：子进程改的是自己那一份内存</pre>
+<p>子进程把 x 改成了 42，父进程里的 x 还是 1：两个进程各有一份内存，互相看不见（这正是操作系统用虚拟内存做到的隔离）。父子之间能传递的东西很少：启动时，父进程交给子进程参数、环境变量、当前目录和打开的文件；结束时，子进程交回一个退出码。这条窄窄的通道，就是上一章 shell 的全部工作方式。</p>
+<p>在 Linux 上看进程常用这几个命令：<code>ps aux</code> 列出所有进程，<code>pgrep -af train.py</code> 按名字找，<code>top</code> 或者更好用的 <code>htop</code> 实时显示每个进程占的 CPU 和内存。PyTorch 的 DataLoader 设了 <code>num_workers=4</code> 时，你会看到一个主进程下面挂着 4 个子进程，它们也是这样一棵树。</p>
+</section>
+
+<section class="sec">
+<h2>信号：怎样让程序停下</h2>
+<div class="key"><b>信号</b>是操作系统发给进程的一个简短通知。最常用的四个：<b>SIGINT</b>（按 Ctrl-C）、<b>SIGTERM</b>（<code>kill pid</code> 默认发的，“请你结束”）、<b>SIGKILL</b>（<code>kill -9</code>，立刻杀死，进程没有任何机会做收尾）、<b>SIGHUP</b>（终端关掉了）。除了 SIGKILL，进程都可以自己决定收到信号以后做什么。</div>
+<p>训练程序最需要的是<b>优雅停止</b>：收到 SIGINT 或 SIGTERM 时不马上退出，而是做完当前这一步、存好检查点再走。fake_train.py 每 25 步存一次检查点，信号处理函数只记下“该停了”，主循环在一步结束的地方检查这个标记：</p>
+<pre data-lang="py" data-title="fake_train.py：信号处理">def on_signal(signum, frame):
+    global stop
+    stop = signal.Signals(signum).name          # 只记下来，在循环里安全的地方处理
+
+for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+    if hasattr(signal, name):
+        signal.signal(getattr(signal, name), on_signal)</pre>
+<p>proc_demo.py 把它启动两次，都在大约 2.4 秒后停下：一次发“请你结束”，一次直接杀掉。</p>
+<pre data-lang="out" data-title="proc_demo.py 的输出（第 2 部分）">2) 信号：优雅停止与强行结束
+[优雅停止] 第 40 步之后发送 CTRL_BREAK_EVENT（Windows 上的 SIGTERM）
+    程序的最后一行输出：收到 SIGBREAK：做完第 47 步，存好检查点，退出
+    38 ms 后结束，退出码 0；检查点在第 47 步
+[强行结束] 第 40 步之后发送 TerminateProcess（Windows 上的 SIGKILL）
+    程序的最后一行输出：第 40 步
+    2 ms 后结束，退出码 1；检查点在第 25 步
+重新运行时，优雅停止的那次从第 47 步接着跑，强行结束的那次从第 25 步。</pre>
+<p>优雅停止多花了几十毫秒，但进度一步不丢；强行结束的那次，检查点停在第 25 步，之后跑的那些步全部白做。Windows 没有 SIGTERM 和 SIGKILL 的完整实现，这里用对应的 CTRL_BREAK_EVENT 和 TerminateProcess，效果相同。</p>
+<div class="viz" id="viz-stop">
+  <p class="viz-title">停在哪一步，丢了多少</p>
+  <p class="viz-hint">拖动滑块，选在第几步发出停止信号。上面是优雅停止，下面是强行结束；深色是检查点保住的进度，红色是丢掉的。默认位置是上面实测的那一次。</p>
+</div>
+<div class="viz" id="viz-tree">
+  <p class="viz-title">进程树与信号</p>
+  <p class="viz-hint">在终端里前台运行 python train.py，DataLoader 开了 4 个工作进程。点一个操作，看哪些进程收到了什么信号、结果怎样。每次操作前先点“重新开始”。</p>
+</div>
+<div class="warn"><code>kill -9</code> 是最后的手段。它杀的只是一个进程：主进程死了，它的 DataLoader 工作进程可能还活着，被系统的 1 号进程收养，继续占着内存甚至显存。“nvidia-smi 显示显存被占满了，却找不到在跑的程序”，常常就是这样来的。先发 SIGTERM，等几秒还不退出再用 -9，并且用 <code>pkill -f train.py</code> 把同名的进程一起结束。</div>
+</section>
+
+<section class="sec">
+<h2>环境变量与工作目录</h2>
+<div class="key"><b>环境变量</b>是每个进程随身带着的一组“名字=值”的字符串。创建子进程时，子进程得到父进程环境的<b>一份拷贝</b>：子进程看得见父进程设的值，但子进程改了，父进程看不见。在 shell 里，只有 <code>export</code> 过的变量才会传给子进程。</div>
+<p>很多程序通过环境变量接收配置，因为它不需要改代码、也不需要改命令行参数。训练时最常碰到的几个：<code>CUDA_VISIBLE_DEVICES</code>（看得见哪几块 GPU）、<code>OMP_NUM_THREADS</code>（CPU 线程数）、<code>PYTHONPATH</code>（额外的 import 路径）、<code>HF_HOME</code>（模型下载缓存放在哪）。</p>
+<pre data-lang="out" data-title="proc_demo.py 的输出（第 3 部分）">3) 环境变量与工作目录
+子进程看到 LR = 0.1
+子进程把 LR 改成 999 之后，父进程的 LR = None
+不设置                     → cuda 可用、GPU 数量：True 1
+CUDA_VISIBLE_DEVICES="0"   → cuda 可用、GPU 数量：True 1
+CUDA_VISIBLE_DEVICES=""    → cuda 可用、GPU 数量：True 0
+相对路径 fake_train.py：在代码目录里运行 True，在别的目录里运行 False
+用脚本自己的位置拼出路径：在别的目录里运行也是 True</pre>
+<p>CUDA_VISIBLE_DEVICES 设成空字符串，PyTorch 一块 GPU 也看不见。注意这时 <code>is_available()</code> 在本机仍然返回 True，判断能不能用 GPU 要看 <code>device_count()</code>。在多卡服务器上，<code>CUDA_VISIBLE_DEVICES=2,3 python train.py</code> 让程序只用第 2、3 块卡，而且在程序里它们的编号变成了 cuda:0 和 cuda:1。</p>
+<div class="viz" id="viz-env">
+  <p class="viz-title">环境变量怎样传给子进程</p>
+  <p class="viz-hint">逐步播放一段 shell 操作。左边是 shell 自己的变量，带“导出”标记的才会进入子进程的环境；右边是子进程 python 看到的环境。</p>
+</div>
+<p>最后两行是另一个常见的坑：<b>相对路径是相对于当前目录，而不是相对于脚本所在的目录</b>。同一个脚本，在它自己的目录里运行能找到文件，换个目录运行就找不到了。要读和脚本放在一起的文件，用 <code>Path(__file__).resolve().parent / "文件名"</code> 拼出路径。</p>
+</section>
+
+<section class="sec">
+<h2>关掉终端，程序还在跑</h2>
+<div class="key">从终端启动的进程属于这个终端的<b>会话</b>。终端窗口关掉、SSH 连接断开时，系统给会话里的进程发 <b>SIGHUP</b>，默认的处理是退出。要让训练在断线后继续跑，要么让它不理会 SIGHUP（<code>nohup</code>），要么让它根本不属于这个终端（<code>tmux</code>、<code>screen</code>，或者交给作业调度器）。</div>
+<div class="viz" id="viz-tmux">
+  <p class="viz-title">网络断了以后</p>
+  <p class="viz-hint">选一种启动方式，再点“断开连接”，看服务器上哪些进程还活着。“重新连接”看怎样回到原来的现场。</p>
+</div>
+<p>三种方式的对比：</p>
+<table>
+  <thead><tr><th>方式</th><th>命令</th><th>断线以后</th><th>适合</th></tr></thead>
+  <tbody>
+    <tr><td>直接运行</td><td><code>python train.py</code></td><td>收到 SIGHUP，退出</td><td>几分钟的小实验</td></tr>
+    <tr><td>nohup</td><td><code>nohup python train.py &gt; run.log 2&gt;&amp;1 &amp;</code></td><td>继续跑；输出只在日志里</td><td>跑完就不用再交互的任务</td></tr>
+    <tr><td>tmux</td><td><code>tmux new -s train</code>，在里面运行</td><td>继续跑；<code>tmux attach -t train</code> 回到原来的屏幕</td><td>要时不时回来看一眼、敲几行命令</td></tr>
+  </tbody>
+</table>
+<p>tmux 只要记住三个操作：<code>tmux new -s 名字</code> 新建一个会话，<kbd>Ctrl-b</kbd> 然后按 <kbd>d</kbd> 离开（会话留在服务器上继续跑），<code>tmux attach -t 名字</code> 回去。<code>tmux ls</code> 列出所有会话。更长、更正式的训练任务，交给集群的作业调度器（课程 05），它还会负责排队和失败重试。</p>
+<div class="note" data-label="本机的情况">Windows 和 Git Bash 里没有 tmux 和 SIGHUP，这一节没有在本机实测，行为以 Linux 服务器为准。在 Windows 上要让程序在后台持续运行，一般做成计划任务或者服务。</div>
+</section>
+
+<section class="sec">
+<h2>SSH：在远程机器上工作</h2>
+<div class="key"><b>SSH</b> 在不安全的网络上建立一条加密的通道，用来在远程机器上开一个 shell、传文件、转发端口。登录推荐用<b>密钥对</b>：私钥留在自己电脑上，绝不外传；公钥放到服务器的 <code>~/.ssh/authorized_keys</code> 里。登录时服务器出一道只有私钥能答的题，答对就放行，私钥本身从不经过网络。</div>
+<p>ssh_keys.sh 在临时目录里生成一对密钥，再让 ssh 解析一个配置文件（不连接任何服务器）：</p>
+<pre data-lang="out" data-title="ssh_keys.sh 的输出">1) 生成一对密钥
+$ ssh -V 2&gt;&amp;1
+OpenSSH_10.3p1, OpenSSL 3.5.7 9 Jun 2026
+$ ssh-keygen -q -t ed25519 -N "" -C "student@laptop" -f id_ed25519
+$ stat -c '%A %5s %n' id_ed25519*
+-rw-r--r--   411 id_ed25519
+-rw-r--r--    96 id_ed25519.pub
+$ tr ' ' '\n' &lt; id_ed25519.pub
+ssh-ed25519
+AAAAC3NzaC1lZDI1NTE5AAAAIAIgI1GeWQpVJVMc2A9ohN55UCgF2HJEWlmkgacVF0Zb
+student@laptop
+$ ssh-keygen -lf id_ed25519.pub
+256 SHA256:F38UoAH6ppFl5353rTmjKvQUDqWXqon+RsKVHn7TIOc student@laptop (ED25519)
+$ head -1 id_ed25519
+-----BEGIN OPENSSH PRIVATE KEY-----
+
+2) 配置文件：给服务器起一个短名字
+$ cat config
+Host gpu
+    HostName 10.0.0.42
+    User student
+    Port 2222
+    IdentityFile ~/.ssh/id_ed25519
+    LocalForward 8888 localhost:8888
+$ ssh -T -F config -G gpu | grep -wE 'hostname|user|port|identityfile|localforward'
+user student
+hostname 10.0.0.42
+port 2222
+localforward 8888 [localhost]:8888
+identityfile ~/.ssh/id_ed25519</pre>
+<p>公钥只有一行：算法名、一串 Base64 编码的公钥、一个备注。把这一行追加到服务器上的 authorized_keys 就行，<code>ssh-copy-id</code> 命令会替你做。私钥在 Linux 上必须是 600 权限，否则 ssh 会拒绝使用；这里显示的 -rw-r--r-- 是上一章说的 NTFS 的情况，Windows 版的 OpenSSH 检查的是另一套权限。</p>
+<p>配置文件把一长串参数收成一个短名字：有了上面的配置，<code>ssh gpu</code> 就等于 <code>ssh -p 2222 -i ~/.ssh/id_ed25519 -L 8888:localhost:8888 student@10.0.0.42</code>。<code>ssh -G</code> 打印出 ssh 最终采用的设置，配置不生效时用它排查。</p>
+<div class="viz" id="viz-ssh">
+  <p class="viz-title">密钥登录与端口转发</p>
+  <p class="viz-hint">逐步播放：先看公钥怎样放到服务器上、登录时怎样验证，再看端口转发怎样让你在自己的浏览器里打开服务器上的 Jupyter。</p>
+</div>
+<p>端口转发的意义在于：服务器上的 Jupyter、TensorBoard 只监听服务器自己的 localhost，外面访问不到，这是安全的。<code>-L 8888:localhost:8888</code> 让你电脑上的 8888 端口经过 SSH 的加密通道，接到服务器上的 localhost:8888。传文件用 <code>scp 文件 gpu:路径</code>，大量文件或者要反复同步时用 <code>rsync -av 目录/ gpu:路径/</code>，它只传有变化的部分。</p>
+</section>
+
+<section class="sec">
+<h2>看资源：CPU、内存与 GPU</h2>
+<div class="key">训练时要盯住四样资源：<b>CPU</b>（<code>htop</code>，数据加载是否吃满了核）、<b>内存</b>（<code>free -h</code>，会不会被系统杀掉）、<b>GPU</b>（<code>nvidia-smi</code>：显存、利用率、温度、功耗）、<b>磁盘</b>（<code>df -h</code> 看剩余空间，<code>du -sh 目录</code> 看谁占的）。</div>
+<pre data-lang="out" data-title="proc_demo.py 的输出（第 4 部分）">4) 看资源：GPU 显存
+CPU 逻辑核数： 16
+开始：nvidia-smi 显示已用 0 MiB / 4096 MiB，利用率 0%
+分配 1 GiB 张量后：nvidia-smi 1090 MiB；PyTorch 分配了 1024 MiB
+del 之后：nvidia-smi 1090 MiB；PyTorch 分配 0 MiB，缓存着 1024 MiB
+empty_cache 之后：nvidia-smi 66 MiB（剩下的是 CUDA 上下文）
+连续做矩阵乘法时：nvidia-smi 236 MiB，利用率 100%</pre>
+<div class="viz" id="viz-gpu">
+  <p class="viz-title">nvidia-smi 看到的显存和 PyTorch 看到的不一样</p>
+  <p class="viz-hint">同一个进程里先后五个时刻。灰色柱是 nvidia-smi 显示的“已用”，蓝色柱是 PyTorch 的张量实际占用。鼠标停在柱子上看数值。</p>
+</div>
+<p>有三点和直觉不一样。第一，nvidia-smi 比 PyTorch 多出一截：那是 CUDA 上下文（本机 66 MiB，Linux 服务器上常见 300 到 500 MiB）。第二，<code>del x</code> 以后显存没有还给系统，PyTorch 的缓存分配器留着它，下次分配直接复用；<code>torch.cuda.empty_cache()</code> 才真正交还，但平时不需要调用。第三，GPU 利用率 100% 的意思是“采样的这段时间里一直有核函数在跑”，不代表算力被用满了，小矩阵也能让它显示 100%。怎样判断 GPU 有没有被用好，见 PyTorch 课程的<a href="../../02-PyTorch入门到进阶/05-性能与分布式/chapter-02.html">性能分析与优化</a>。</p>
+<div class="tip">训练开始后，在另一个终端里运行 <code>watch -n 1 nvidia-smi</code>，每秒刷新一次。显存稳定、利用率持续很高，说明 GPU 一直在干活；利用率忽高忽低，多半是数据加载跟不上。别忘了看磁盘：上一章的日志里有一行“No space left on device”，检查点写到一半磁盘满了，是长时间训练最常见的失败原因之一。</div>
+</section>
+
+<section class="end" id="summary">
+<h2>本章小结</h2>
+<div class="summary-grid">
+  <div><b>进程</b>运行中的程序，有 pid、自己的内存、环境变量和当前目录。父进程给参数和环境，子进程交回退出码。</div>
+  <div><b>信号</b>SIGINT、SIGTERM 可以捕获，用来优雅停止：设标记、在安全的地方存检查点再退出。SIGKILL 无法捕获，只在最后用。</div>
+  <div><b>环境变量</b>子进程得到一份拷贝，改了传不回来；export 过的才传。CUDA_VISIBLE_DEVICES 决定看得见哪几块 GPU。</div>
+  <div><b>断线不断训练</b>断线时会话收到 SIGHUP。nohup 让程序忽略它；tmux 让程序脱离终端，之后还能 attach 回来。</div>
+  <div><b>SSH</b>私钥留在本地、公钥放到服务器。配置文件给服务器起短名字；-L 端口转发访问服务器上的 Jupyter。</div>
+  <div><b>资源</b>htop、free、nvidia-smi、df。nvidia-smi 的显存包括 CUDA 上下文和缓存；利用率 100% 不等于算力用满。</div>
+</div>
+</section>
+
+<section class="end" id="exercises">
+<h2>练习</h2>
+<ol class="exercises">
+  <li>在终端里前台运行 python train.py（DataLoader 有 4 个工作进程），按下 Ctrl-C。4 个工作进程会收到 SIGINT 吗？ <span class="lvl e">基础</span>
+    <details><summary>查看解答</summary><p>会。Ctrl-C 由终端发给<b>前台进程组</b>里的所有进程，工作进程是主进程创建的，默认在同一个进程组里。所以 Ctrl-C 后常会看到好几个进程各打印一段 KeyboardInterrupt 的报错。用 kill 发 SIGTERM 时只发给指定的那一个进程。</p></details></li>
+  <li>服务器有 8 块 GPU，你只想让 train.py 用第 4 块（编号 3）。怎样写命令？程序里应该用哪个设备名？ <span class="lvl e">基础</span>
+    <details><summary>查看解答</summary><p><code>CUDA_VISIBLE_DEVICES=3 python train.py</code>。这样写只对这一条命令生效，不会影响 shell 里之后的命令。程序里它是唯一看得见的 GPU，所以用 cuda:0。</p></details></li>
+  <li>fake_train.py 的信号处理函数为什么只设一个标记，而不直接在里面保存检查点然后退出？ <span class="lvl m">进阶</span>
+    <details><summary>查看解答</summary><p>信号可能在任何时刻到达：可能正在更新参数的半路，也可能正在写上一个检查点的半路。在处理函数里直接保存，存下的可能是一半新、一半旧的参数，或者打断了正在进行的写入。只设标记、等一步完整结束再保存，存下的状态一定是某一步结束时的完整状态。</p></details></li>
+  <li>服务器上的 TensorBoard 运行在 6006 端口，只监听 localhost。你在笔记本上要用浏览器看它，SSH 命令怎样写？浏览器里打开什么地址？ <span class="lvl m">进阶</span>
+    <details><summary>查看解答</summary><p><code>ssh -L 6006:localhost:6006 gpu</code>（或者在配置文件里加一行 LocalForward 6006 localhost:6006），连接保持着的时候，在笔记本的浏览器里打开 http://localhost:6006。如果笔记本上 6006 被占用了，可以换一个本地端口，比如 -L 16006:localhost:6006，再打开 localhost:16006。</p></details></li>
+  <li>nvidia-smi 显示 GPU 0 有 3.5 GB 显存被占用、利用率 0%，你确认自己的训练已经结束了。可能是怎么回事？怎样找出来、怎样处理？ <span class="lvl h">挑战</span>
+    <details><summary>查看解答</summary><p>最常见的是残留的进程：训练主进程被 kill -9 或者崩溃了，DataLoader 的工作进程、或者另一个忘了关的 Jupyter 内核还活着，占着 CUDA 上下文和缓存的显存。Linux 上用 <code>nvidia-smi --query-compute-apps=pid,used_memory --format=csv</code> 看是哪些进程（在 Windows 上这一列显示 N/A），或者 <code>ps aux | grep python</code>、<code>fuser -v /dev/nvidia*</code>。确认是自己的残留进程后，先 kill（SIGTERM），不退出再 kill -9。</p></details></li>
+</ol>
+</section>
+
+<section class="end" id="more">
+<h2>配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/proc_demo.py">proc_demo.py</a> <span class="muted">— 本章的主要实验：进程、信号、环境变量与工作目录、显存</span></li>
+  <li><a href="代码示例/fake_train.py">fake_train.py</a> <span class="muted">— 假装在训练的程序：每 25 步存检查点，收到信号时优雅停止，再次运行时接着跑</span></li>
+  <li><a href="代码示例/ssh_keys.sh">ssh_keys.sh</a> <span class="muted">— 生成一对 SSH 密钥、解析配置文件，不连接任何服务器</span></li>
+  <li><a href="https://missing.csail.mit.edu/2020/command-line/" target="_blank" rel="noopener">Missing Semester：Command-line Environment</a> <span class="muted">— 作业控制、信号、tmux、SSH 与配置文件</span></li>
+  <li><a href="https://github.com/tmux/tmux/wiki/Getting-Started" target="_blank" rel="noopener">tmux Getting Started</a> <span class="muted">— tmux 的官方入门</span></li>
+  <li><a href="https://man7.org/linux/man-pages/man7/signal.7.html" target="_blank" rel="noopener">signal(7)</a> <span class="muted">— Linux 信号的完整列表和默认行为</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+const D = {"proc":{"优雅停止":{"saved":47,"seen":40,"rc":0,"last":"收到 SIGBREAK：做完第 47 步，存好检查点，退出"},"强行结束":{"saved":25,"seen":40,"rc":1,"last":"第 40 步"},"gpu":{"start":0,"alloc":1090,"del":1090,"empty":66,"busy":236,"util":100,"total":4096,"torch_alloc":1024,"reserved":1024}}};
+const P = D.proc;
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 200,
+    groups: [{ x: 8, y: 10, w: 540, h: 180, label: "一个进程" }, { x: 560, y: 10, w: 292, h: 180, label: "远程" }],
+    nodes: [
+      { s: 1, x: 95, y: 70, t: "进程", w: 110 },
+      { s: 2, x: 260, y: 70, t: "信号", w: 110, cls: "accent" },
+      { s: 3, x: 95, y: 145, t: "环境变量", w: 120 },
+      { s: 4, x: 440, y: 70, t: "断线不断训练", w: 150 },
+      { s: 5, x: 680, y: 70, t: "SSH", w: 110 },
+      { s: 6, x: 440, y: 145, t: "看资源", w: 120 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 1, b: 3 }, { a: 2, b: 4 }, { a: 4, b: 5 }, { a: 3, b: 6 }]
+  });
+
+  /* ---------- 停在哪一步 ---------- */
+  (function () {
+    const host = V.$("#viz-stop");
+    const EVERY = 25, MAX = 100;
+    let s = P["优雅停止"].saved;
+    const row = V.controls(host);
+    V.slider(row, "在第几步发出信号", 1, MAX, s, 1, v => { s = +v; draw(); }, v => "第 " + v + " 步");
+    const svg = V.svg(host, 860, 190);
+    const out = V.stepText(host);
+    const X0 = 140, W = 690, x = k => X0 + k / MAX * W;
+    function bar(y, saved, ran, label) {
+      V.text(svg, X0 - 12, y + 14, label, "sm b", "end");
+      V.rect(svg, X0, y, W, 28, "ghost", 4);
+      V.rect(svg, X0, y, x(saved) - X0, 28, "info", 4);
+      if (ran > saved) V.rect(svg, x(saved), y, x(ran) - x(saved), 28, "bad", 0);
+    }
+    function draw() {
+      V.clear(svg);
+      for (let k = EVERY; k <= MAX; k += EVERY) {
+        V.line(svg, x(k), 22, x(k), 152, "thin dash");
+        V.text(svg, x(k), 14, "检查点 " + k, "xs mute");
+      }
+      const kept = Math.floor(s / EVERY) * EVERY;
+      bar(40, s, s, "优雅停止");
+      bar(100, kept, s, "强行结束");
+      V.line(svg, x(s), 30, x(s), 140, "hl");
+      V.text(svg, x(s), 170, "信号 · 第 " + s + " 步", "sm b");
+      out.innerHTML = `优雅停止：做完第 ${s} 步，存检查点，<b>一步不丢</b>。强行结束：检查点停在第 ${kept} 步，` +
+        (s - kept ? `<b>丢掉 ${s - kept} 步</b>，下次从第 ${kept} 步重新算。` : "恰好刚存过，这次没有损失。") +
+        ` 检查点每 ${EVERY} 步一次，强行结束平均丢 ${(EVERY - 1) / 2} 步；间隔越长，丢得越多，但存得越频繁也越花时间（课程 05 会算最优的间隔）。`;
+    }
+    draw();
+  })();
+
+  /* ---------- 进程树与信号 ---------- */
+  (function () {
+    const host = V.$("#viz-tree");
+    const N = [
+      { id: "term", x: 90, y: 120, w: 120, h: 50, label: "终端窗口", sub: "会话的源头", cls: "ghost" },
+      { id: "bash", x: 270, y: 120, w: 110, h: 50, label: "bash", sub: "pid 1200" },
+      { id: "main", x: 450, y: 120, w: 150, h: 54, label: "python train.py", sub: "pid 1300 · 主进程" },
+      { id: "w0", x: 700, y: 36, w: 150, h: 38, label: "worker 0", sub: "pid 1301" },
+      { id: "w1", x: 700, y: 92, w: 150, h: 38, label: "worker 1", sub: "pid 1302" },
+      { id: "w2", x: 700, y: 148, w: 150, h: 38, label: "worker 2", sub: "pid 1303" },
+      { id: "w3", x: 700, y: 204, w: 150, h: 38, label: "worker 3", sub: "pid 1304" }
+    ];
+    const E = [{ a: "term", b: "bash" }, { a: "bash", b: "main" }, { a: "main", b: "w0" }, { a: "main", b: "w1" }, { a: "main", b: "w2" }, { a: "main", b: "w3" }];
+    const row = V.controls(host);
+    const Dg = V.diagram(host, { w: 880, h: 250, nodes: N, edges: E,
+      groups: [{ x: 360, y: 10, w: 515, h: 236, label: "前台进程组" }] });
+    const out = V.stepText(host);
+    const W = ["w0", "w1", "w2", "w3"];
+    const ACT = {
+      reset: { st: {}, text: "主进程和 4 个工作进程都在运行。点上面的一个操作。" },
+      ctrlc: { st: { main: "ok", w0: "dim", w1: "dim", w2: "dim", w3: "dim" },
+        text: "<b>Ctrl-C</b>：终端把 SIGINT 发给<b>前台进程组里的每一个进程</b>。主进程的处理函数记下标记，做完这一步存好检查点退出（绿色）；工作进程收到 SIGINT 直接结束（灰色）。bash 不在前台进程组里，不受影响，回到提示符。" },
+      term: { st: { main: "ok", w0: "dim", w1: "dim", w2: "dim", w3: "dim" },
+        text: "<b>kill 1300</b>：SIGTERM 只发给主进程。主进程优雅停止，退出前 DataLoader 会通知并回收它的工作进程，所以工作进程也正常结束了。" },
+      kill9: { st: { main: "bad", w0: "yellow", w1: "yellow", w2: "yellow", w3: "yellow" },
+        text: "<b>kill -9 1300</b>：主进程被立刻杀死（红色），没有存检查点，也没来得及回收工作进程。工作进程成了<b>孤儿</b>（黄色），被系统的 1 号进程收养，可能继续占着内存和显存，要另外清理。" },
+      hup: { st: { bash: "dim", main: "dim", w0: "dim", w1: "dim", w2: "dim", w3: "dim", term: "bad" },
+        text: "<b>关掉终端窗口</b>（或者 SSH 断线）：会话里的进程都收到 SIGHUP，默认的处理是退出。训练在毫无准备的情况下中断，没有处理 SIGHUP 的程序不会存检查点。下面第 4 节讲怎样避免。" }
+    };
+    function act(k) {
+      const a = ACT[k];
+      N.forEach(n => Dg.set(n.id, a.st[n.id] || null));
+      out.innerHTML = a.text;
+    }
+    V.button(row, "重新开始", () => act("reset"));
+    V.button(row, "按 Ctrl-C", () => act("ctrlc"), "primary");
+    V.button(row, "kill 1300", () => act("term"));
+    V.button(row, "kill -9 1300", () => act("kill9"));
+    V.button(row, "关掉终端", () => act("hup"));
+    act("reset");
+  })();
+
+  /* ---------- 环境变量的继承 ---------- */
+  (function () {
+    const host = V.$("#viz-env");
+    const [L, R] = V.grid2(host, V.h("div"), V.h("div"));
+    const steps = [
+      { cmd: "（shell 刚启动）", sh: [["PATH", "/usr/bin:…", 1], ["HOME", "/home/student", 1]], child: null,
+        text: "shell 启动时从它的父进程继承了 PATH、HOME 等环境变量，它们都是“导出”的。" },
+      { cmd: "LR=0.1", sh: [["PATH", "/usr/bin:…", 1], ["HOME", "/home/student", 1], ["LR", "0.1", 0]], child: null,
+        text: "<code>LR=0.1</code> 只在 shell 里建了一个普通变量，没有导出。" },
+      { cmd: "python train.py", sh: [["PATH", "/usr/bin:…", 1], ["HOME", "/home/student", 1], ["LR", "0.1", 0]], child: [["PATH", "/usr/bin:…"], ["HOME", "/home/student"]],
+        text: "启动 python：它只拿到导出的变量，<b>看不到 LR</b>，<code>os.environ.get('LR')</code> 是 None。很多“明明设了却不起作用”就是这样。" },
+      { cmd: "export LR", sh: [["PATH", "/usr/bin:…", 1], ["HOME", "/home/student", 1], ["LR", "0.1", 1]], child: null,
+        text: "<code>export LR</code>（或者一开始就写 <code>export LR=0.1</code>）给它打上导出标记。" },
+      { cmd: "python train.py", sh: [["PATH", "/usr/bin:…", 1], ["HOME", "/home/student", 1], ["LR", "0.1", 1]], child: [["PATH", "/usr/bin:…"], ["HOME", "/home/student"], ["LR", "0.1"]],
+        text: "这次子进程的环境里有 LR=0.1。它得到的是一份<b>拷贝</b>。" },
+      { cmd: "（python 里执行 os.environ['LR'] = '999'）", sh: [["PATH", "/usr/bin:…", 1], ["HOME", "/home/student", 1], ["LR", "0.1", 1]], child: [["PATH", "/usr/bin:…"], ["HOME", "/home/student"], ["LR", "999", "hl"]],
+        text: "子进程改的是自己的拷贝。它结束以后，shell 里的 LR 仍然是 0.1，和 proc_demo.py 第 3 部分的结果一样。" },
+      { cmd: "CUDA_VISIBLE_DEVICES=3 python train.py", sh: [["PATH", "/usr/bin:…", 1], ["HOME", "/home/student", 1], ["LR", "0.1", 1]], child: [["PATH", "/usr/bin:…"], ["HOME", "/home/student"], ["LR", "0.1"], ["CUDA_VISIBLE_DEVICES", "3", "hl"]],
+        text: "写在命令前面的 <code>名字=值</code> 只加进这一个子进程的环境，shell 自己没有这个变量。临时改一个设置，这是最干净的写法。" }
+    ];
+    V.stepper(host, { steps, auto: 2600, render(st) {
+      V.clear(L); V.clear(R);
+      L.appendChild(V.h("p", { class: "viz-sub", style: "margin:0 0 6px;font-weight:600" }, "shell 的变量　" + (st.cmd[0] === "（" ? st.cmd : "$ " + st.cmd)));
+      V.kv(L, st.sh.map(([k, v, e]) => [k + (e ? "" : "（未导出）"), v, e ? "" : "bad"]));
+      R.appendChild(V.h("p", { class: "viz-sub", style: "margin:0 0 6px;font-weight:600" }, "子进程 python 的环境"));
+      if (st.child) V.kv(R, st.child.map(([k, v, c]) => [k, v, c || ""]));
+      else R.appendChild(V.h("p", { class: "muted", style: "margin:8px 0" }, "（此时没有子进程）"));
+    } });
+  })();
+
+  /* ---------- 断线以后 ---------- */
+  (function () {
+    const host = V.$("#viz-tmux");
+    let mode = "direct", phase = 0;
+    const row = V.controls(host);
+    V.seg(row, [["direct", "直接运行"], ["nohup", "nohup … &"], ["tmux", "在 tmux 里运行"]], mode, v => { mode = v; phase = 0; draw(); });
+    V.button(row, "断开连接", () => { phase = 1; draw(); }, "primary");
+    V.button(row, "重新连接", () => { phase = 2; draw(); });
+    const svg = V.svg(host, 860, 250);
+    const out = V.stepText(host);
+    function draw() {
+      V.clear(svg);
+      V.box(svg, 10, 95, 120, 56, { cls: "ghost", label: "笔记本", sub: "终端 + ssh" });
+      V.rect(svg, 200, 12, 650, 228, "region", 12);
+      V.text(svg, 214, 28, "服务器", "sm b mute", "start");
+      const alive = phase === 0 || mode !== "direct";
+      const link = phase !== 1;
+      V.arrow(svg, 132, 123, 222, 123, { cls: link ? "acc" : "bad dash", both: true, label: link ? "SSH 连接" : "✗ 断开" });
+      const sshCls = phase === 1 ? "dim" : "";
+      V.box(svg, 225, 95, 100, 56, { cls: sshCls, label: "sshd", sub: phase === 2 ? "新的会话" : "会话" });
+      V.box(svg, 360, 95, 90, 56, { cls: sshCls, label: "bash" });
+      V.arrow(svg, 327, 123, 357, 123, { cls: "thin" });
+      if (mode === "tmux") {
+        V.box(svg, 485, 95, 120, 56, { cls: phase === 1 ? "dim" : "", label: "tmux 客户端", sub: phase === 1 ? "随会话退出" : "attach" });
+        V.arrow(svg, 452, 123, 482, 123, { cls: "thin" });
+        V.box(svg, 485, 175, 120, 50, { cls: "info", label: "tmux 服务器", sub: "不属于任何终端" });
+        if (phase !== 1) V.arrow(svg, 545, 153, 545, 172, { cls: "thin dash", both: true });
+        V.box(svg, 640, 175, 90, 50, { label: "bash" });
+        V.arrow(svg, 607, 200, 637, 200, { cls: "thin" });
+        V.box(svg, 755, 165, 85, 70, { cls: "ok", label: "python", sub: "train.py" });
+        V.arrow(svg, 732, 200, 752, 200, { cls: "thin" });
+      } else {
+        const cls = alive ? "ok" : "bad";
+        V.box(svg, 500, 95, 150, 56, { cls, label: "python train.py", sub: mode === "nohup" ? "忽略 SIGHUP · 输出 → run.log" : alive ? "前台运行" : "收到 SIGHUP，退出" });
+        V.arrow(svg, 452, 123, 497, 123, { cls: "thin" });
+        if (mode === "nohup" && phase >= 1) V.text(svg, 575, 180, "父进程没了，被 1 号进程收养", "xs mute");
+      }
+      const T = {
+        direct: ["python 是 SSH 会话里的前台进程。", "<b>断开</b>：sshd 结束会话，给里面的进程发 SIGHUP，<b>python 退出</b>，训练中断。", "重新连接得到的是一个全新的会话，原来的训练已经没有了。"],
+        nohup: ["<code>nohup python train.py &gt; run.log 2&gt;&amp;1 &amp;</code>：在后台运行，忽略 SIGHUP，输出写进 run.log。", "<b>断开</b>：bash 退出了，python 不理会 SIGHUP，<b>继续训练</b>。", "重新连接后用 <code>tail -f run.log</code> 看输出，但不能再和它交互（比如按 Ctrl-C），只能用 kill 发信号。"],
+        tmux: ["先 <code>tmux new -s train</code>，在 tmux 里运行 python。python 属于 tmux 服务器，不属于 SSH 会话。", "<b>断开</b>：只有 tmux 客户端随会话退出，tmux 服务器和 python <b>照常运行</b>。", "<b>重新连接</b>后 <code>tmux attach -t train</code>，回到原来的屏幕，输出、滚动记录都在，还能继续敲命令。"]
+      };
+      out.innerHTML = T[mode][phase];
+    }
+    draw();
+  })();
+
+  /* ---------- 密钥登录与端口转发 ---------- */
+  (function () {
+    const host = V.$("#viz-ssh");
+    const svg = V.svg(host, 860, 230);
+    const steps = [
+      { k: 0, text: "<b>生成密钥对</b>（ssh-keygen）。私钥 id_ed25519 留在笔记本上，权限 600，可以再加一个口令保护；公钥 id_ed25519.pub 可以公开。" },
+      { k: 1, text: "<b>放公钥</b>：把公钥那一行追加到服务器上 student 用户的 ~/.ssh/authorized_keys（ssh-copy-id 一条命令完成）。这一步需要先用密码登录一次，或者请管理员代劳。" },
+      { k: 2, text: "<b>登录</b>：服务器在 authorized_keys 里找到这把公钥，出一道题：一段随机数据，请用对应的私钥签名。" },
+      { k: 3, text: "<b>签名</b>：笔记本用私钥签名后发回。服务器用公钥验证签名，对得上就放行。私钥自始至终没有离开笔记本，被人截获的只是一次性的签名。" },
+      { k: 4, text: "<b>端口转发</b>（ssh -L 8888:localhost:8888 gpu）：浏览器访问笔记本的 localhost:8888，数据经过加密的 SSH 连接，到服务器上再交给它自己的 localhost:8888，也就是 Jupyter。" }
+    ];
+    V.stepper(host, { steps, auto: 2600, render(st) {
+      V.clear(svg);
+      V.rect(svg, 10, 10, 300, 210, "region", 12); V.text(svg, 24, 26, "笔记本", "sm b mute", "start");
+      V.rect(svg, 550, 10, 300, 210, "region", 12); V.text(svg, 564, 26, "服务器 gpu（10.0.0.42）", "sm b mute", "start");
+      V.box(svg, 30, 45, 120, 50, { cls: st.k === 0 || st.k === 3 ? "hl" : "yellow", label: "私钥", sub: "id_ed25519 · 600" });
+      V.box(svg, 170, 45, 120, 50, { cls: st.k <= 1 ? "hl" : "ghost", label: "公钥", sub: "id_ed25519.pub" });
+      V.box(svg, 600, 45, 210, 50, { cls: st.k === 1 || st.k === 2 ? "hl" : st.k > 1 ? "" : "ghost", label: "~/.ssh/authorized_keys", sub: st.k >= 1 ? "里面有你的公钥" : "还没有你的公钥" });
+      if (st.k === 1) V.arrow(svg, 292, 70, 597, 70, { cls: "hl", label: "ssh-copy-id：只传公钥" });
+      if (st.k === 2) V.arrow(svg, 597, 82, 152, 82, { cls: "acc", label: "随机数据：请签名" });
+      if (st.k === 3) V.arrow(svg, 152, 82, 597, 82, { cls: "ok", label: "签名（用私钥算出，私钥不出门）" });
+      if (st.k === 4) {
+        V.box(svg, 30, 135, 120, 56, { cls: "info", label: "浏览器", sub: "localhost:8888" });
+        V.box(svg, 690, 135, 140, 56, { cls: "info", label: "Jupyter", sub: "只听 localhost:8888" });
+        V.rect(svg, 170, 147, 500, 32, "accent", 16);
+        V.text(svg, 420, 163, "SSH 加密通道（-L 8888:localhost:8888）", "sm b");
+        V.arrow(svg, 152, 163, 168, 163, { cls: "hl" }); V.arrow(svg, 672, 163, 687, 163, { cls: "hl" });
+      } else V.text(svg, 430, 165, st.k >= 2 ? "SSH 连接（端口 2222）" : "", "sm mute");
+    } });
+  })();
+
+  /* ---------- 显存 ---------- */
+  (function () {
+    const host = V.$("#viz-gpu");
+    const G = P.gpu;
+    const ROWS = [["开始", G.start, 0], ["分配 1 GiB", G.alloc, G.torch_alloc], ["del x", G.del, 0, `PyTorch 缓存着 ${G.reserved}`], ["empty_cache()", G.empty, 0, "只剩 CUDA 上下文"], ["做矩阵乘法", G.busy, null, `利用率 ${G.util}%`]];
+    const svg = V.svg(host, 860, 262);
+    const X0 = 70, Y0 = 210, H = 170, MAXV = 1200, y = v => Y0 - v / MAXV * H;
+    [0, 400, 800, 1200].forEach(v => { V.line(svg, X0, y(v), 830, y(v), "thin"); V.text(svg, X0 - 8, y(v), v + "", "xs mute", "end"); });
+    V.text(svg, X0 - 8, 16, "MiB", "xs mute", "end");
+    ROWS.forEach(([lab, smi, tor, note], i) => {
+      const cx = X0 + 75 + i * 150;
+      const r1 = V.rect(svg, cx - 46, y(smi), 44, Math.max(Y0 - y(smi), 1), "dim", 3);
+      V.s("title", { text: `nvidia-smi：${smi} MiB` }, r1);
+      V.text(svg, cx - 24, y(smi) - 9, smi + "", "xs b");
+      if (tor != null) {
+        const r2 = V.rect(svg, cx + 2, y(tor), 44, Math.max(Y0 - y(tor), 1), "info", 3);
+        V.s("title", { text: `PyTorch 张量：${tor} MiB` }, r2);
+        V.text(svg, cx + 24, y(tor) - 9, tor + "", "xs b");
+      }
+      V.text(svg, cx, Y0 + 18, lab, "sm");
+      if (note) V.text(svg, cx, Y0 + 34, note, "xs mute");
+    });
+  })();
+});
+</script>
+</body>
+</html>

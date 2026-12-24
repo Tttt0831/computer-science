@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 章 nn.Module：把模型组织起来 · 模块、损失与数据 · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="02" data-chapter="1">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">模块、损失与数据 · 第 1 章</p>
+  <h1>nn.Module：把模型组织起来</h1>
+  <p class="lead">阶段 01 的模型只有 w 和 b 两个参数，手写 <code>w * x + b</code> 就够了。真实的网络有几十层、上亿个参数，要能方便地组合、初始化、保存、搬到 GPU。PyTorch 用 <code>nn.Module</code> 解决这件事：它既是一段计算，也是一个自动登记参数的容器。</p>
+  <p class="question"><b>核心问题</b>模型变大以后，成千上万个参数怎样管理、组合和保存？</p>
+  <div class="chips"><span class="chip">约 80 分钟</span><span class="chip">7 节</span><span class="chip">交互：线性层的计算 · 模块树 · 形状流 · 激活函数 · 初始化与信号尺度 · Dropout</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>从手写参数到 nn.Linear</h2>
+<div class="key">阶段 01 的 <code>w * x + b</code> 是输入 1 维、输出 1 维的特例。一般情况下输入有 <span class="math">d<sub>in</sub></span> 个特征、输出 <span class="math">d<sub>out</sub></span> 个数，每个输出都是所有输入的加权和再加偏置：<span class="math">y = x Wᵀ + b</span>。<code>nn.Linear(d_in, d_out)</code> 就是这个运算，它自己创建并持有 W（形状 <code>(d_out, d_in)</code>）和 b（形状 <code>(d_out,)</code>）。</div>
+<div class="viz" id="viz-linear">
+  <p class="viz-title">nn.Linear(3, 2) 在算什么</p>
+  <p class="viz-hint">逐步播放：每个输出是一行权重与输入的点积，再加上偏置。</p>
+</div>
+<pre data-lang="out" data-title="linear_module.py 的输出（节选）">
+weight 形状: (2, 3) | bias 形状: (2,)
+输出形状: (4, 2) | 与手写公式一致? True
+参数需要梯度? True
+</pre>
+<p>注意 weight 的形状是 <code>(输出, 输入)</code>，和直觉相反；公式里因此要转置。一批 4 个样本形状 <code>(4, 3)</code>，输出 <code>(4, 2)</code>：批这一维原样保留，Linear 只作用在最后一维上。所以输入是 <code>(B, T, 3)</code> 也可以，输出 <code>(B, T, 2)</code>。参数创建时就已经设了 <code>requires_grad=True</code>。</p>
+</section>
+
+<section class="sec">
+<h2>nn.Module：参数的容器</h2>
+<div class="key">自己写模型时，继承 <code>nn.Module</code>，在 <code>__init__</code> 里把子模块赋值给 <code>self</code> 的属性，在 <code>forward</code> 里写计算。赋值的那一刻，Module 会自动<b>登记</b>子模块和参数；之后 <code>parameters()</code>、<code>.to("cuda")</code>、<code>state_dict()</code>、<code>train()</code> 都会递归地作用到整棵树上。</div>
+<pre data-lang="py" data-title="linear_module.py（节选）">
+class MLP(nn.Module):
+    def __init__(self, d_in, d_hidden, d_out):
+        super().__init__()                    # 必须先调用，否则无法登记
+        self.fc1 = nn.Linear(d_in, d_hidden)
+        self.act = nn.ReLU()
+        self.fc2 = nn.Linear(d_hidden, d_out)
+
+    def forward(self, x):                     # 调用 model(x) 时执行
+        return self.fc2(self.act(self.fc1(x)))
+
+model = MLP(2, 16, 1)
+</pre>
+<div class="viz" id="viz-tree">
+  <p class="viz-title">MLP(2, 16, 1) 的模块树</p>
+  <p class="viz-hint">named_parameters() 按这棵树遍历，参数名就是从根到叶子的路径。</p>
+</div>
+<pre data-lang="out" data-title="linear_module.py 的输出（节选）">
+  fc1.weight   (16, 2)      32 个
+  fc1.bias     (16,)        16 个
+  fc2.weight   (1, 16)      16 个
+  fc2.bias     (1,)          1 个
+参数总数: 65
+Bad 里登记的参数: ['v']
+</pre>
+<div class="warn">只有 <code>nn.Module</code> 和 <code>nn.Parameter</code> 会被登记。把一个普通张量赋给 <code>self.w</code>，即使设了 requires_grad，它也不在 <code>parameters()</code> 里，优化器看不见它、<code>.to()</code> 不会搬它、保存时也会漏掉（最后一行输出：<code>Bad</code> 类里只有 <code>v</code> 被登记）。同理，子模块放在普通 Python 列表里也不会被登记，要用 <code>nn.ModuleList</code>。另外，调用模型要写 <code>model(x)</code>，不要写 <code>model.forward(x)</code>：前者还会执行钩子等额外逻辑。</div>
+</section>
+
+<section class="sec">
+<h2>组合：Sequential 与自定义模块</h2>
+<div class="key">如果数据只是一层接一层往下流，用 <code>nn.Sequential(层1, 层2, …)</code> 就够了，不用写类；有分支、跳连或者需要多个输入时，再写自定义的 forward。两种写法可以混用：自定义模块里放 Sequential，Sequential 里放自定义模块。</div>
+<div class="viz" id="viz-seq">
+  <p class="viz-title">一个识别手写数字的 MLP：形状怎样一层层变化</p>
+  <p class="viz-hint">28 × 28 的图片压平成 784 维，最后输出 10 个数字的得分。点击一层查看它的参数。</p>
+</div>
+<p>参数几乎都集中在第一层：784 × 128 的权重矩阵就有十万个数。这也是为什么图像不适合直接用全连接层处理：图片再大一点，第一层的参数就会爆炸（阶段 04 的卷积就是为了解决这个问题）。</p>
+<pre data-lang="out" data-title="print(seq) 会列出结构">
+Sequential(
+  (0): Linear(in_features=2, out_features=16, bias=True)
+  (1): ReLU()
+  (2): Linear(in_features=16, out_features=1, bias=True)
+)
+Sequential 参数总数: 65
+</pre>
+</section>
+
+<section class="sec">
+<h2>激活函数：为什么需要非线性</h2>
+<div class="key">两个线性层直接叠在一起，<span class="math">(x W₁ᵀ + b₁) W₂ᵀ + b₂</span> 展开后仍然是 <span class="math">x Wᵀ + b</span> 的形式：再多层也只是一条直线（一个平面）。在层与层之间插入一个<b>非线性</b>的激活函数，网络才能拟合弯曲的关系。</div>
+<div class="viz" id="viz-fit">
+  <p class="viz-title">同样两层、32 个隐藏单元，只差一个激活函数</p>
+  <p class="viz-hint">40 个带噪声的点来自 sin(1.5x)。三个模型都用 Adam 训练 2000 步（优化器在第 2 章讲），曲线是训练后的预测。数据来自 activation_fit.py。</p>
+</div>
+<pre data-lang="out" data-title="activation_fit.py 的输出">
+无激活   训练 2000 步后的均方误差: 0.4955
+ReLU  训练 2000 步后的均方误差: 0.0059
+Tanh  训练 2000 步后的均方误差: 0.0063
+无激活的两层 == 一个线性层? True
+</pre>
+<p>ReLU 网络的预测是一条<b>折线</b>：每个隐藏单元贡献一个“拐点”，32 个单元最多 32 个拐点，足够拼出一条正弦曲线。Tanh 网络则是光滑的曲线。</p>
+<div class="viz" id="viz-act">
+  <p class="viz-title">常见激活函数和它们的导数</p>
+  <p class="viz-hint">实线是函数，虚线是导数。反向传播时梯度要乘上导数，导数接近 0 的区域梯度就传不过去。</p>
+</div>
+<table>
+  <thead><tr><th>激活函数</th><th>公式</th><th>特点</th><th>常用于</th></tr></thead>
+  <tbody>
+    <tr><td>ReLU</td><td><span class="math">max(0, x)</span></td><td>计算最简单；正半轴导数恒为 1，梯度不衰减；负半轴输出 0</td><td>CNN、MLP 的默认选择</td></tr>
+    <tr><td>GELU</td><td><span class="math">x · Φ(x)</span></td><td>ReLU 的平滑版本，负半轴有一点输出</td><td>Transformer（阶段 04）</td></tr>
+    <tr><td>Tanh</td><td><span class="math">(eˣ − e⁻ˣ)/(eˣ + e⁻ˣ)</span></td><td>输出在 (−1, 1)；两端饱和，导数趋于 0</td><td>RNN、需要有界输出时</td></tr>
+    <tr><td>Sigmoid</td><td><span class="math">1/(1 + e⁻ˣ)</span></td><td>输出在 (0, 1)；导数最大只有 0.25，层数多时梯度迅速消失</td><td>只在输出层表示概率、门控</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2>参数初始化</h2>
+<div class="key">训练开始前参数必须有初值。值太小，信号每过一层就缩小一点，传到深层时几乎为 0；值太大，信号逐层放大直到溢出。好的初始化让每层输出的尺度大致保持不变。对 ReLU 网络，<b>Kaiming 初始化</b>取权重标准差 <span class="math">√(2 / d<sub>in</sub>)</span>：乘 d<sub>in</sub> 个数求和会让方差变成 d<sub>in</sub> 倍，ReLU 又砍掉一半，两者正好抵消。</div>
+<div class="viz" id="viz-init">
+  <p class="viz-title">10 层、每层 256 个单元的 ReLU 网络：每层输出的标准差</p>
+  <p class="viz-hint">输入是 1000 个标准正态的向量，只做前向。纵轴是对数刻度，每一格差 10 倍。数据来自 init_scale.py。</p>
+</div>
+<p>标准差 0.01 时信号每层缩小约 9 倍，第 10 层只剩 2×10⁻¹⁰；标准差 1 时每层放大约 11 倍，第 10 层到了 2×10¹⁰。Kaiming 初始化让 10 层的输出始终在 0.7 左右。PyTorch 给 <code>nn.Linear</code> 的默认初始化偏小（标准差 <span class="math">1/√(3d<sub>in</sub>)</span>），在这个 10 层的纯 ReLU 网络里每层缩小约 2.4 倍。这对浅层网络没有影响，真正的深层网络则会靠归一化层（阶段 03）和残差连接（阶段 04）保持信号尺度。</p>
+<div class="note" data-label="全部初始化成 0 行不行">不行。同一层的所有单元权重相同，前向输出相同，反向梯度也相同，更新后仍然相同：它们永远是同一个单元的复制品，有 256 个单元也只等于 1 个。随机初始化就是为了<b>打破对称</b>。偏置可以初始化为 0。</div>
+<pre data-lang="py">
+nn.init.kaiming_normal_(layer.weight, nonlinearity="relu")   # 原地修改，函数名以 _ 结尾
+nn.init.zeros_(layer.bias)
+# 对整个模型：model.apply(fn) 会把 fn 递归地作用到每个子模块
+</pre>
+</section>
+
+<section class="sec">
+<h2>state_dict：保存与加载</h2>
+<div class="key"><code>model.state_dict()</code> 是一个有序字典：参数名 → 张量。它只有数据，没有代码。保存模型就是 <code>torch.save(model.state_dict(), 路径)</code>；加载时先用同样的代码建出模型，再 <code>model.load_state_dict(torch.load(路径))</code> 把数填回去。</div>
+<pre data-lang="out" data-title="save_load.py 的输出（节选）">
+  0.weight   (8, 4)
+  0.bias     (8,)
+  3.weight   (2, 8)
+  3.bias     (2,)
+文件大小: 2683 字节
+加载结果: &lt;All keys matched successfully&gt;
+两个模型输出一致? True
+结构不匹配: size mismatch for weight: copying a param with shape torch.Size([8, 4]) from checkpoint,
+    the shape in current model is torch.Size([9, 4]).
+</pre>
+<p>这个模型是 <code>Sequential(Linear, ReLU, Dropout, Linear)</code>，键名里的 0 和 3 就是层在 Sequential 里的位置；ReLU 和 Dropout 没有参数，所以不出现。也可以直接 <code>torch.save(model)</code> 保存整个对象，但它依赖于定义模型的代码文件路径，代码一改就可能加载失败，一般不推荐。</p>
+<div class="warn"><code>torch.load</code> 底层用 pickle，加载一个来路不明的文件可能执行任意代码。PyTorch 2.6 起默认 <code>weights_only=True</code>，只允许加载张量等安全的类型。从网上下载权重时，优先选 <code>.safetensors</code> 格式。</div>
+</section>
+
+<section class="sec">
+<h2>train 与 eval 模式</h2>
+<div class="key">有些层在训练和使用时的行为不同，最典型的是 <b>Dropout</b>（训练时随机丢弃一部分单元）和 <b>BatchNorm</b>（训练时用当前批的统计量）。<code>model.train()</code> 和 <code>model.eval()</code> 切换模式，会递归地设置所有子模块的 <code>training</code> 标志。</div>
+<div class="viz" id="viz-drop">
+  <p class="viz-title">Dropout(p=0.5)：同一个输入，两种模式</p>
+  <p class="viz-hint">输入是 10 个 1。train 模式下每次调用都重新随机；点“再跑一次”看看。</p>
+</div>
+<pre data-lang="out" data-title="save_load.py 的输出（节选）">
+train 模式: [2.0, 2.0, 2.0, 0.0, 2.0, 0.0, 2.0, 0.0, 0.0, 2.0]
+eval  模式: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+</pre>
+<p>train 模式下没被丢弃的元素要乘 <span class="math">1/(1 − p)</span> = 2，这样输出的期望和 eval 模式相同，模型在两种模式下看到的信号尺度一致。Dropout 为什么能防止过拟合，阶段 03 第 2 章再讲。</p>
+<div class="warn"><code>model.eval()</code> 只改变层的行为，<b>不会</b>关闭梯度追踪；<code>torch.no_grad()</code> 只关闭梯度追踪，<b>不会</b>切换层的行为。验证和推理时两个都要有：<code>model.eval()</code> 加上 <code>with torch.no_grad():</code>。验证完回到训练前，别忘了 <code>model.train()</code>。</div>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>nn.Linear</b>y = xWᵀ + b；weight 形状 (out, in)；只作用在最后一维。</div>
+  <div><b>nn.Module</b>__init__ 里登记子模块，forward 里写计算；用 model(x) 调用。</div>
+  <div><b>登记规则</b>只有 Module 和 Parameter 被登记；列表要用 ModuleList。</div>
+  <div><b>组合</b>直线型用 Sequential；有分支、跳连就写自定义 forward。</div>
+  <div><b>激活函数</b>没有非线性，多层等于一层；ReLU 是默认选择。</div>
+  <div><b>初始化</b>保持每层输出的尺度；ReLU 网络用 Kaiming；不能全为 0。</div>
+  <div><b>state_dict</b>名字 → 张量；保存参数，加载时先建同样结构。</div>
+  <div><b>train / eval</b>影响 Dropout、BatchNorm；推理时 eval() 加 no_grad()。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>计算参数量：<code>nn.Sequential(nn.Linear(100, 50), nn.ReLU(), nn.Linear(50, 50), nn.ReLU(), nn.Linear(50, 10))</code>。再用代码验证。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>100×50 + 50 = 5050；50×50 + 50 = 2550；50×10 + 10 = 510；共 8110。<code>sum(p.numel() for p in model.parameters())</code> 得到 8110。</div></details></li>
+  <li><p>下面的模块有什么问题？<code>self.layers = [nn.Linear(8, 8) for _ in range(4)]</code>。训练时会出现什么现象？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>普通列表里的层不会被登记：<code>parameters()</code> 是空的（或缺了这 4 层），优化器不会更新它们，<code>.to("cuda")</code> 也不会搬它们，于是要么损失不下降，要么报“张量不在同一设备”。改成 <code>nn.ModuleList([...])</code>。</div></details></li>
+  <li><p>证明两个没有激活函数的线性层等价于一个：<span class="math">(xW₁ᵀ + b₁)W₂ᵀ + b₂</span> 等于哪个 W 和 b？对照 <code>activation_fit.py</code> 里的验证代码。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>展开得 <span class="math">x W₁ᵀW₂ᵀ + b₁W₂ᵀ + b₂ = x (W₂W₁)ᵀ + (W₂b₁ + b₂)</span>，所以 W = W₂W₁，b = W₂b₁ + b₂。代码里正是 <code>W = m[1].weight @ m[0].weight</code>、<code>b = m[1].weight @ m[0].bias + m[1].bias</code>，<code>allclose</code> 返回 True。</div></details></li>
+  <li><p>在 <code>init_scale.py</code> 里把 ReLU 换成 Tanh，再比较 Kaiming 和 Xavier（<code>nn.init.xavier_normal_</code>，标准差 <span class="math">√(2/(d<sub>in</sub>+d<sub>out</sub>))</span>）两种初始化。哪个更合适？为什么？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>Tanh 在 0 附近近似 y = x，不会像 ReLU 那样砍掉一半方差，所以适合让每层方差乘 1 的初始化。宽度相同时 Xavier 的标准差是 <span class="math">√(1/d<sub>in</sub>)</span>，正好保持尺度；Kaiming 多了 √2 倍，信号会被放大，Tanh 逐渐饱和到 ±1 附近，导数变小。所以 Tanh 用 Xavier，ReLU 用 Kaiming。</div></details></li>
+  <li><p>你在验证集上评估模型，忘了调用 <code>model.eval()</code>，模型里有 Dropout。验证准确率会怎样？如果连续评估两次，两次的结果一样吗？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>Dropout 仍在随机丢弃单元，相当于每次用一个随机“残缺”的网络预测，准确率通常偏低，而且两次评估的结果不同（除非固定随机种子）。如果模型里还有 BatchNorm，它会用验证批的统计量，并且还会<b>更新</b>运行均值，悄悄改变模型本身。这类 bug 不会报错，只表现为指标不稳定。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/linear_module.py">linear_module.py</a> <span class="muted">— nn.Linear 与手写公式对照、自定义 MLP、named_parameters、Sequential、登记规则</span></li>
+  <li><a href="代码示例/activation_fit.py">activation_fit.py</a> <span class="muted">— 有无激活函数的拟合对比，验证两层线性等于一层</span></li>
+  <li><a href="代码示例/init_scale.py">init_scale.py</a> <span class="muted">— 四种初始化下 10 层网络各层输出的标准差</span></li>
+  <li><a href="代码示例/save_load.py">save_load.py</a> <span class="muted">— state_dict 保存加载、结构不匹配的报错、Dropout 的两种模式</span></li>
+  <li><a href="https://pytorch.org/tutorials/beginner/basics/buildmodel_tutorial.html" target="_blank" rel="noopener">PyTorch 教程：Build the Neural Network</a> · <a href="https://pytorch.org/docs/stable/nn.html" target="_blank" rel="noopener">torch.nn 文档</a></li>
+  <li><a href="https://arxiv.org/abs/1502.01852" target="_blank" rel="noopener">He et al. 2015, Delving Deep into Rectifiers</a> <span class="muted">— Kaiming 初始化的原始论文</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script src="../assets/pt.js"></script>
+<script>
+const ACTFIT = {"x": [-3.0, -2.846, -2.692, -2.538, -2.385, -2.231, -2.077, -1.923, -1.769, -1.615, -1.462, -1.308, -1.154, -1.0, -0.846, -0.692, -0.538, -0.385, -0.231, -0.077, 0.077, 0.231, 0.385, 0.538, 0.692, 0.846, 1.0, 1.154, 1.308, 1.462, 1.615, 1.769, 1.923, 2.077, 2.231, 2.385, 2.538, 2.692, 2.846, 3.0], "y": [0.865, 0.788, 0.756, 0.575, 0.507, 0.272, -0.058, -0.466, -0.436, -0.785, -0.778, -0.894, -0.975, -0.874, -0.843, -0.886, -0.858, -0.715, -0.283, -0.036, 0.175, 0.184, 0.511, 0.908, 0.84, 0.881, 1.054, 1.013, 0.907, 0.745, 0.752, 0.518, 0.374, 0.035, -0.323, -0.422, -0.67, -0.812, -1.062, -0.807], "pred": {"无激活": [0.045, 0.043, 0.041, 0.04, 0.038, 0.036, 0.034, 0.032, 0.031, 0.029, 0.027, 0.025, 0.024, 0.022, 0.02, 0.018, 0.017, 0.015, 0.013, 0.011, 0.01, 0.008, 0.006, 0.004, 0.003, 0.001, -0.001, -0.003, -0.005, -0.006, -0.008, -0.01, -0.012, -0.013, -0.015, -0.017, -0.019, -0.02, -0.022, -0.024, -0.026, -0.027, -0.029, -0.031, -0.033, -0.034, -0.036, -0.038, -0.04, -0.042, -0.043, -0.045, -0.047, -0.049, -0.05, -0.052, -0.054, -0.056, -0.057, -0.059, -0.061], "ReLU": [0.95, 0.867, 0.784, 0.7, 0.617, 0.534, 0.45, 0.307, 0.151, -0.004, -0.16, -0.314, -0.459, -0.604, -0.734, -0.793, -0.851, -0.909, -0.953, -0.933, -0.912, -0.892, -0.871, -0.85, -0.83, -0.788, -0.627, -0.467, -0.306, -0.146, 0.005, 0.151, 0.298, 0.445, 0.592, 0.739, 0.826, 0.873, 0.921, 0.969, 1.017, 1.018, 0.964, 0.91, 0.856, 0.802, 0.749, 0.663, 0.499, 0.336, 0.172, 0.009, -0.155, -0.318, -0.482, -0.645, -0.729, -0.785, -0.841, -0.898, -0.954], "Tanh": [0.836, 0.822, 0.796, 0.754, 0.691, 0.603, 0.485, 0.339, 0.168, -0.017, -0.203, -0.376, -0.525, -0.645, -0.735, -0.801, -0.847, -0.879, -0.901, -0.917, -0.926, -0.925, -0.911, -0.879, -0.823, -0.74, -0.631, -0.496, -0.342, -0.176, -0.005, 0.163, 0.322, 0.469, 0.598, 0.709, 0.801, 0.873, 0.927, 0.962, 0.979, 0.98, 0.964, 0.932, 0.882, 0.814, 0.727, 0.619, 0.49, 0.341, 0.174, -0.004, -0.183, -0.356, -0.512, -0.645, -0.751, -0.829, -0.882, -0.912, -0.924]}};
+const INIT = {"N(0, 0.01)": [0.09339, 0.01024, 0.001119, 0.0001169, 1.307e-05, 1.507e-06, 1.709e-07, 1.996e-08, 2.03e-09, 2.34e-10], "N(0, 1)": [9.339, 102.4, 1119.0, 11690.0, 130700.0, 1507000.0, 17090000.0, 199600000.0, 2030000000.0, 23400000000.0], "PyTorch 默认": [0.3349, 0.1427, 0.06031, 0.02439, 0.00904, 0.003536, 0.001488, 0.0006296, 0.0002685, 0.0001283], "Kaiming": [0.8254, 0.8004, 0.7726, 0.7136, 0.7052, 0.7184, 0.7203, 0.7434, 0.6683, 0.6809]};
+V.ready(function () {
+  const top0 = row => { row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0"; return row; };
+
+  V.chapterMap("#map", { w: 860, h: 290,
+    groups: [{ x: 8, y: 10, w: 420, h: 270, label: "搭模型" }, { x: 440, y: 10, w: 412, h: 270, label: "管模型" }],
+    nodes: [
+      { s: 1, x: 120, y: 64, t: "nn.Linear", w: 170, cls: "accent" },
+      { s: 2, x: 120, y: 152, t: "Module：参数容器", w: 190, cls: "accent" },
+      { s: 3, x: 120, y: 240, t: "组合与 Sequential", w: 190 },
+      { s: 4, x: 330, y: 240, t: "激活函数", w: 150 },
+      { s: 5, x: 560, y: 64, t: "参数初始化", w: 170 },
+      { s: 6, x: 560, y: 152, t: "state_dict", w: 170 },
+      { s: 7, x: 760, y: 152, t: "train / eval", w: 150 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 1, b: 5, dash: true }, { a: 2, b: 6 }, { a: 6, b: 7, dash: true }]
+  });
+
+  /* 1 nn.Linear */
+  (function () {
+    const host = V.$("#viz-linear");
+    const W = [[0.5, -1.0, 2.0], [1.5, 0.0, -0.5]], b = [0.1, -0.2], x = [1, 2, 3];
+    const y = W.map((r, j) => r.reduce((s, w, i) => s + w * x[i], 0) + b[j]);
+    const svg = V.svg(host, 900, 250);
+    const steps = [
+      { j: -1, text: "输入 x 有 3 个特征，输出 y 有 2 个数。W 的每一行负责一个输出，所以 W 的形状是 (2, 3)。" },
+      { j: 0, text: `y₀ = W 的第 0 行 · x + b₀ = 0.5×1 + (−1)×2 + 2×3 + 0.1 = <b>${(+y[0].toFixed(2))}</b>` },
+      { j: 1, text: `y₁ = W 的第 1 行 · x + b₁ = 1.5×1 + 0×2 + (−0.5)×3 − 0.2 = <b>${(+y[1].toFixed(2))}</b>` },
+      { j: 2, text: "一批 B 个样本一起算：(B, 3) @ Wᵀ (3, 2) + b → (B, 2)。偏置 b 广播到每个样本。总共 2×3 + 2 = 8 个参数。" }
+    ];
+    V.stepper(host, { steps, auto: 1800, render(st) {
+      V.clear(svg); const g = V.g(svg);
+      const xi = i => [70, 60 + i * 64], yo = j => [380, 92 + j * 80];
+      for (let i = 0; i < 3; i++) for (let j = 0; j < 2; j++) {
+        const on = st.j === j || st.j === 2;
+        const [x1, y1] = xi(i), [x2, y2] = yo(j);
+        V.s("line", { x1: x1 + 24, y1, x2: x2 - 24, y2, cls: "v-line" + (st.j === j ? " hl" : on ? "" : " dim") }, g);
+        if (st.j === j) V.text(g, x1 + 24 + (x2 - x1 - 48) * 0.3, y1 + (y2 - y1) * 0.3 - 8, "w=" + W[j][i], "xs b hl", "middle", { style: "paint-order:stroke;stroke:var(--surface);stroke-width:4px" });
+      }
+      for (let i = 0; i < 3; i++) { const [cx, cy] = xi(i); V.circle(g, cx, cy, 22, "info"); V.text(g, cx, cy, "x" + "₀₁₂"[i] + "=" + x[i], "xs b"); }
+      for (let j = 0; j < 2; j++) { const [cx, cy] = yo(j); V.circle(g, cx, cy, 24, st.j === j ? "hl" : st.j > j || st.j === 2 ? "ok" : ""); V.text(g, cx, cy - 6, "y" + "₀₁"[j], "sm b"); V.text(g, cx, cy + 9, st.j >= j || st.j === 2 ? (+y[j].toFixed(2)) : "?", "xs mono"); V.text(g, cx + 34, cy, "+ b" + "₀₁"[j] + " = " + b[j], "xs mute", "start"); }
+      V.text(g, 70, 18, "输入 (3)", "xs mute"); V.text(g, 380, 40, "输出 (2)", "xs mute");
+      V.text(g, 680, 30, "weight (2, 3)", "sm b mono");
+      PT.grid(g, 600, 44, W, { cell: 46, gap: 5, cls: (r) => st.j === r ? "hl" : st.j === 2 ? "violet" : "", label: (r, c, v) => v });
+      V.text(g, 680, 160, "bias (2,)", "sm b mono");
+      PT.grid(g, 630, 174, [b], { cell: 46, gap: 5, cls: (r, c) => st.j === c ? "hl" : st.j === 2 ? "violet" : "" });
+    } });
+  })();
+
+  /* 2 模块树 */
+  V.diagram("#viz-tree", { w: 860, h: 260,
+    nodes: [
+      { id: "m", x: 430, y: 40, w: 220, h: 52, label: "model: MLP", sub: "65 个参数", cls: "accent" },
+      { id: "f1", x: 170, y: 130, w: 170, h: 52, label: "fc1: Linear(2, 16)", sub: "48 个参数" },
+      { id: "a", x: 430, y: 130, w: 150, h: 52, label: "act: ReLU", sub: "无参数" },
+      { id: "f2", x: 690, y: 130, w: 170, h: 52, label: "fc2: Linear(16, 1)", sub: "17 个参数" },
+      { id: "w1", x: 100, y: 220, w: 120, h: 44, label: "weight", sub: "(16, 2)", cls: "violet" },
+      { id: "b1", x: 240, y: 220, w: 120, h: 44, label: "bias", sub: "(16,)", cls: "violet" },
+      { id: "w2", x: 620, y: 220, w: 120, h: 44, label: "weight", sub: "(1, 16)", cls: "violet" },
+      { id: "b2", x: 760, y: 220, w: 120, h: 44, label: "bias", sub: "(1,)", cls: "violet" }
+    ],
+    edges: [{ a: "m", b: "f1" }, { a: "m", b: "a" }, { a: "m", b: "f2" }, { a: "f1", b: "w1" }, { a: "f1", b: "b1" }, { a: "f2", b: "w2" }, { a: "f2", b: "b2" }]
+  });
+
+  /* 3 Sequential 形状流 */
+  (function () {
+    const host = V.$("#viz-seq");
+    const L = [
+      { t: "Flatten", sh: "(B, 784)", p: 0, d: "把 (B, 1, 28, 28) 的图片压平成 (B, 784)。没有参数。" },
+      { t: "Linear(784, 128)", sh: "(B, 128)", p: 784 * 128 + 128, d: "weight (128, 784) + bias (128,)：784 × 128 + 128 = 100,480 个参数，占全部的 92%。" },
+      { t: "ReLU", sh: "(B, 128)", p: 0, d: "逐元素运算，形状不变，没有参数。" },
+      { t: "Linear(128, 64)", sh: "(B, 64)", p: 128 * 64 + 64, d: "128 × 64 + 64 = 8,256 个参数。" },
+      { t: "ReLU", sh: "(B, 64)", p: 0, d: "逐元素运算，形状不变，没有参数。" },
+      { t: "Linear(64, 10)", sh: "(B, 10)", p: 64 * 10 + 10, d: "64 × 10 + 10 = 650 个参数。输出 10 个数，是 0–9 每个数字的得分（logits，第 2 章讲怎样变成概率）。" }
+    ];
+    const total = L.reduce((s, l) => s + l.p, 0);
+    let sel = 1;
+    const svg = V.svg(host, 960, 190), out = V.stepText(host);
+    function draw() {
+      V.clear(svg); const g = V.g(svg);
+      const bw = 128, gap = 26;
+      V.text(g, 20, 20, "输入图片 (B, 1, 28, 28)", "xs mono mute", "start");
+      L.forEach((l, i) => {
+        const x = 20 + i * (bw + gap);
+        const grp = V.g(g, { cls: "v-click" });
+        V.box(grp, x, 34, bw, 52, { label: l.t, sub: l.p ? l.p.toLocaleString() + " 参数" : "无参数", cls: i === sel ? "hl" : l.p ? "accent" : "", labelCls: "sm b", subCls: "xs" });
+        grp.addEventListener("click", () => { sel = i; draw(); });
+        if (i < L.length - 1) { V.arrow(g, x + bw + 2, 60, x + bw + gap - 3, 60, {}); }
+        V.text(g, x + bw / 2, 104, "→ " + l.sh, "xs mono mute");
+        // 参数占比条
+        const w = l.p / total * (bw - 8);
+        if (l.p) { V.s("rect", { x: x + 4, y: 120, width: Math.max(2, w), height: 10, rx: 3, style: "fill:var(--blue)" }, g); V.text(g, x + bw / 2, 146, (l.p / total * 100).toFixed(1) + "%", "xs mono"); }
+      });
+      V.text(g, 20, 172, `参数占比（蓝条长度）。合计 ${total.toLocaleString()} 个参数，float32 下约 ${(total * 4 / 1024).toFixed(0)} KB。`, "xs mute", "start");
+      out.innerHTML = `<b>${L[sel].t}</b>：${L[sel].d}`;
+    }
+    draw();
+  })();
+
+  /* 4 激活函数拟合 */
+  (function () {
+    const host = V.$("#viz-fit");
+    const gx = V.range(61).map(i => -3 + i * 0.1);
+    const ser = [["无激活", 2], ["ReLU", 1], ["Tanh", 3]].map(([k, slot]) => ({ name: k, slot, pts: ACTFIT.pred[k].map((v, i) => [+gx[i].toFixed(2), v]) }));
+    const C = V.chart(host, { w: 860, h: 320, x: { min: -3, max: 3, label: "x", ticks: [-3, -2, -1, 0, 1, 2, 3] }, y: { min: -1.6, max: 1.6, label: "y", ticks: [-1.5, -1, -0.5, 0, 0.5, 1, 1.5], tipFmt: v => v.toFixed(3) }, series: ser });
+    const gd = V.g(C.svg);
+    C.svg.insertBefore(gd, C.gData.nextSibling);
+    ACTFIT.x.forEach((xv, i) => V.s("circle", { cx: C.fx(xv), cy: C.fy(ACTFIT.y[i]), r: 3.5, style: "fill:var(--text-3);opacity:.75" }, gd));
+  })();
+
+  /* 4 激活函数曲线 */
+  (function () {
+    const host = V.$("#viz-act");
+    const row = top0(V.controls(host));
+    const erf = x => { const t = 1 / (1 + 0.3275911 * Math.abs(x)); const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x); return x >= 0 ? y : -y; };
+    const Phi = x => 0.5 * (1 + erf(x / Math.SQRT2)), phi = x => Math.exp(-x * x / 2) / Math.sqrt(2 * Math.PI);
+    const sig = x => 1 / (1 + Math.exp(-x));
+    const F = {
+      ReLU: [x => Math.max(0, x), x => x > 0 ? 1 : 0, "x < 0 时导数为 0：如果一个单元对所有样本的输入都是负的，它就永远得不到梯度（“死亡 ReLU”）。正半轴导数恒为 1，深层网络里梯度不会被逐层缩小。"],
+      GELU: [x => x * Phi(x), x => Phi(x) + x * phi(x), "形状接近 ReLU，但在 0 附近是平滑的，负半轴有一点点输出和梯度。GPT、BERT 等 Transformer 模型的默认选择。"],
+      Tanh: [Math.tanh, x => 1 - Math.tanh(x) ** 2, "输出在 (−1, 1)，以 0 为中心。|x| > 3 后导数小于 0.01：输入落到两端时梯度几乎消失（饱和）。"],
+      Sigmoid: [sig, x => sig(x) * (1 - sig(x)), "输出在 (0, 1)，可以解释为概率。导数最大只有 0.25：每经过一层，梯度至少缩小到 1/4，10 层就是 1/100 万。所以隐藏层很少用它。"]
+    };
+    let k = "ReLU";
+    V.seg(row, Object.keys(F).map(n => [n, n]), k, v => { k = v; draw(); });
+    const box = V.h("div"); host.appendChild(box);
+    const out = V.stepText(host);
+    let C;
+    function draw() {
+      const [f, d, note] = F[k];
+      const pts = fn => V.range(121).map(i => { const x = -4 + i / 15; return [+x.toFixed(3), fn(x)]; });
+      const ser = [{ name: k + "(x)", slot: 1, pts: pts(f) }, { name: "导数", slot: 2, pts: pts(d), dash: true }];
+      if (!C) C = V.chart(box, { w: 860, h: 280, x: { min: -4, max: 4, label: "x", ticks: [-4, -2, 0, 2, 4] }, y: { min: -1.2, max: 4, label: "", ticks: [-1, 0, 1, 2, 3, 4], tipFmt: v => v.toFixed(3) }, series: ser });
+      else C.update(ser);
+      out.innerHTML = `<b>${k}</b>：${note}`;
+    }
+    draw();
+  })();
+
+  /* 5 初始化 */
+  (function () {
+    const host = V.$("#viz-init");
+    const keys = ["N(0, 0.01)", "N(0, 1)", "PyTorch 默认", "Kaiming"];
+    V.chart(host, { w: 860, h: 340, margin: { r: 110 },
+      x: { min: 1, max: 10, label: "第几层", ticks: V.range(1, 11) },
+      y: { min: 1e-10, max: 1e11, log: true, label: "输出标准差", ticks: [1e-10, 1e-8, 1e-6, 1e-4, 1e-2, 1, 1e2, 1e4, 1e6, 1e8, 1e10], fmt: v => v === 1 ? "1" : "1e" + Math.round(Math.log10(v)), tipFmt: v => v < 0.01 || v > 1000 ? v.toExponential(2) : v.toFixed(3) },
+      series: keys.map((k, i) => ({ name: k, slot: [2, 7, 3, 1][i], pts: INIT[k].map((v, j) => [j + 1, v]), marks: INIT[k].map((v, j) => [j + 1, v]) }))
+    });
+  })();
+
+  /* 7 Dropout */
+  (function () {
+    const host = V.$("#viz-drop");
+    const row = top0(V.controls(host));
+    let mode = "train", seed = 0, mask = [1, 1, 1, 0, 1, 0, 1, 0, 0, 1];
+    V.seg(row, [["train", "model.train()"], ["eval", "model.eval()"]], mode, v => { mode = v; draw(); });
+    V.button(row, "再跑一次", () => { if (mode === "train") { mask = V.range(10).map(() => Math.random() < 0.5 ? 0 : 1); seed++; } draw(); });
+    const svg = V.svg(host, 820, 150), out = V.stepText(host);
+    function draw() {
+      V.clear(svg); const g = V.g(svg);
+      V.text(g, 60, 40, "输入", "sm b", "end"); V.text(g, 60, 110, "输出", "sm b", "end");
+      for (let i = 0; i < 10; i++) {
+        const x = 80 + i * 72;
+        V.rect(g, x, 22, 56, 36, "", 6); V.text(g, x + 28, 40, "1.0", "sm mono");
+        const keep = mode === "eval" || mask[i];
+        V.arrow(g, x + 28, 60, x + 28, 88, { cls: keep ? "" : "dim" });
+        V.rect(g, x, 92, 56, 36, keep ? (mode === "train" ? "ok" : "") : "ghost", 6);
+        V.text(g, x + 28, 110, mode === "eval" ? "1.0" : keep ? "2.0" : "0", "sm mono b");
+      }
+      const n = mask.reduce((a, b) => a + b, 0);
+      out.innerHTML = mode === "train" ? `train 模式：这次保留了 ${n} 个、丢弃了 ${10 - n} 个。保留的乘以 1/(1−0.5) = 2，输出之和是 ${2 * n}，平均来说等于输入之和 10。`
+        : "eval 模式：Dropout 什么都不做，输入原样通过。推理时我们想要确定的、完整网络的输出。";
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

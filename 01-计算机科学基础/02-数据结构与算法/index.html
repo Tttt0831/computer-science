@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>数据结构与算法 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="02">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">课程 02 · 写程序</p>
+  <h1>数据结构与算法</h1>
+  <p class="lead">同一个问题，换一种组织数据的方式、换一种解题思路，速度可以相差成千上万倍。这门课教你两件事：<b>衡量</b>一个方法有多快，以及<b>设计</b>出更快的方法。</p>
+</header>
+
+<h2 id="map">课程地图</h2>
+<p>第 1 章给出贯穿全课的“尺子”——复杂度。第 2–5 章按数据的形状展开：<b>线性</b>（数组、链表、哈希表）→ <b>有序</b>（排序与查找）→ <b>层次</b>（树与堆）→ <b>网状</b>（图）。第 6 章把前面零散的技巧提炼成几种通用的设计范式。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">六章之间的关系</p>
+  <p class="viz-hint">点击方框进入对应章节。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>「程序设计」课程第 1–4 章：函数、递归、list/dict、引用。高中数学中的对数、等比数列求和。</p></div>
+  <div><h4>学习方法</h4><p>每个算法都先在纸上（或本页的动画里）手动跑一遍小例子，再写代码。能独立写出来，才算真的懂了。</p></div>
+  <div><h4>配合练习</h4><p>学完每章，到 LeetCode 等平台按章节主题做 5–10 道题。本站的练习题标注了难度，建议先完成基础题。</p></div>
+</div>
+
+<h2 id="code">配套代码</h2>
+<p>完整示例在 <a href="代码示例/README.md"><code>代码示例/</code></a> 目录中，以 Python 为主，部分附 C++ 版本。每章末尾列出了对应文件。</p>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ch = n => "chapter-0" + n + ".html";
+  V.diagram("#course-map", { w: 800, h: 300,
+    groups: [
+      { x: 10, y: 20, w: 190, h: 270, label: "尺子" },
+      { x: 215, y: 20, w: 400, h: 270, label: "按数据的形状" },
+      { x: 630, y: 20, w: 160, h: 270, label: "方法论" }],
+    nodes: [
+      { id: "1", x: 105, y: 155, w: 160, h: 64, label: "1 算法分析", sub: "复杂度 · 正确性", href: ch(1), cls: "accent" },
+      { id: "2", x: 315, y: 95, w: 170, h: 60, label: "2 线性结构与哈希", sub: "数组 · 链表 · 栈 · 哈希", href: ch(2), cls: "accent" },
+      { id: "3", x: 515, y: 95, w: 170, h: 60, label: "3 排序与查找", sub: "二分 · 归并 · 快排", href: ch(3), cls: "accent" },
+      { id: "4", x: 315, y: 220, w: 170, h: 60, label: "4 树与优先队列", sub: "BST · 平衡树 · 堆", href: ch(4), cls: "accent" },
+      { id: "5", x: 515, y: 220, w: 170, h: 60, label: "5 图算法", sub: "BFS · DFS · 最短路", href: ch(5), cls: "accent" },
+      { id: "6", x: 710, y: 155, w: 140, h: 64, label: "6 设计范式", sub: "分治 · 贪心 · DP", href: ch(6), cls: "accent" }
+    ],
+    edges: [{ a: "1", b: "2" }, { a: "1", b: "4" }, { a: "2", b: "3" }, { a: "2", b: "4", label: "链式结构", lx: 38, ly: 0 }, { a: "4", b: "5", label: "树是特殊的图" }, { a: "3", b: "6" }, { a: "5", b: "6" }]
+  });
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,622 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 6 章 安全与实践：TLS 与排障 · 计算机网络 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="05" data-chapter="6">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">计算机网络 · 第 6 章</p>
+  <h1>安全与实践：TLS 与排障</h1>
+  <p class="lead">前五章的协议在设计之初几乎都没有考虑安全：IP 地址可以伪造，ARP 和 BGP 默认信任别人的宣告，HTTP 明文传输。今天互联网上的大部分流量之所以安全，靠的是在传输层之上加的一层 <b>TLS</b>。这一章先认识密码学的几件基本工具，看它们怎样在证书和 TLS 握手中组合起来；然后转向工程实践：网络出了问题怎样一层层排查，以及在一个必然会出错的网络上，怎样用超时、重试、幂等、限流和负载均衡写出健壮的程序。</p>
+  <p class="question"><b>核心问题</b>怎样在不可信的网络上安全通信？出了问题怎样定位？</p>
+  <div class="chips"><span class="chip">约 140 分钟</span><span class="chip">7 节</span><span class="chip">交互：中间人攻击 · 密码学工具 · 哈希雪崩 · 密钥交换 · 证书链验证 · TLS 握手 · 排障演练 · 重试风暴 · 幂等键 · 令牌桶 · 负载均衡</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>安全的三个目标</h2>
+<div class="key">网络安全通常追求三个目标：<b>机密性</b>——只有通信双方能看懂内容；<b>完整性</b>——内容在途中没有被篡改；<b>身份认证</b>——确认对方确实是它声称的那个人。分析安全问题时，我们假设攻击者能看到、修改、丢弃、伪造路径上的任何数据包——它可能就是你连的那个公共 Wi-Fi，或者一台被 ARP 欺骗劫持的路由器。</div>
+<div class="viz" id="viz-threat">
+  <p class="viz-title">路径上的攻击者能做什么</p>
+  <p class="viz-hint">你在咖啡馆的 Wi-Fi 上登录网站。切换攻击方式和协议。</p>
+</div>
+<p>注意 HTTPS 保护的是<b>内容</b>，不是一切：攻击者仍然能看到你连接了哪个 IP、通信了多少字节、什么时候通信，通常还能从 DNS 查询和 TLS 握手中的服务器名称得知你访问的域名。它也无法阻止攻击者直接丢弃你的包——<b>可用性</b>是另一类问题，例如拒绝服务攻击需要靠流量清洗、限流等手段应对。</p>
+</section>
+
+<section class="sec">
+<h2>密码学工具箱</h2>
+<div class="key">几件基本工具各有分工：<b>对称加密</b>（如 AES）用同一个密钥加密和解密，速度快，但双方要先拥有同一个密钥；<b>公钥密码</b>（如 RSA、椭圆曲线）使用一对密钥，公钥公开、私钥自己保管，可以用来交换密钥和签名；<b>哈希</b>（如 SHA-256）把任意数据压缩成固定长度的“指纹”；<b>消息认证码</b>（MAC）是带密钥的指纹，防篡改；<b>数字签名</b>是用私钥生成、任何人都能用公钥验证的指纹。</div>
+<div class="viz" id="viz-tools">
+  <p class="viz-title">五件工具，各解决什么问题</p>
+  <p class="viz-hint">切换工具。图中画出了谁持有哪把钥匙、线路上传的是什么。</p>
+</div>
+<p>好的哈希函数有<b>雪崩效应</b>：输入改动一点点，输出就面目全非，所以无法从输出推测输入，也几乎不可能找到两个输出相同的输入。</p>
+<div class="viz" id="viz-hash">
+  <p class="viz-title">SHA-256 的雪崩效应</p>
+  <p class="viz-hint">输入任意文字。下面一行是把最后一个字符的编码加 1 之后的结果。红色是两者不同的十六进制位。</p>
+</div>
+<p>对称加密的难题是：两个从未见过面的人，怎样在一条被监听的线路上商定一个只有他们知道的密钥？<b>Diffie-Hellman 密钥交换</b>给出了一个漂亮的答案。下面用很小的数字演示它的原理：</p>
+<div class="viz" id="viz-dh">
+  <p class="viz-title">Diffie-Hellman：在公开的线路上商定秘密</p>
+  <p class="viz-hint">公开参数 p = 23、g = 5。拖动 Alice 和 Bob 各自私下选的秘密数。</p>
+</div>
+<p>安全性来自<b>离散对数难题</b>：已知 g、p 和 g<sup>a</sup> mod p，求 a 极其困难。真实系统中 p 有 2048 位以上，或者改用椭圆曲线（ECDH），连最快的计算机也算不出来。但是请注意，DH 本身<b>不认证身份</b>：中间人可以分别与 Alice 和 Bob 各做一次密钥交换，两边都以为在和对方说话。所以还需要证书。</p>
+</section>
+
+<section class="sec">
+<h2>证书与信任链</h2>
+<div class="key">怎样确认一个公钥真的属于 example.com？靠<b>证书</b>：一个受信任的<b>证书颁发机构</b>（CA）核实申请者确实控制这个域名后，对“域名 + 公钥 + 有效期”签名。CA 的证书又由更上层的 CA 签名，一直到<b>根证书</b>——根证书预装在操作系统和浏览器的<b>信任库</b>中。这条从网站证书到根证书的链叫<b>信任链</b>。</div>
+<div class="viz" id="viz-cert">
+  <p class="viz-title">浏览器怎样验证证书</p>
+  <p class="viz-hint">切换场景，单步观察验证在哪一步失败。今天是 2026 年 12 月 23 日。</p>
+</div>
+<p>证书本身是公开的，任何人都能拿到 example.com 的证书并在握手时出示它。真正证明“我就是 example.com”的，是服务器在握手中用证书对应的<b>私钥</b>签名（下一节的 CertificateVerify），而私钥从不离开服务器。所以私钥一旦泄露，就必须立即<b>吊销</b>证书。Let's Encrypt 这样的免费 CA 让每个网站都能自动获得证书，如今绝大多数网页流量都已经使用 HTTPS。</p>
+</section>
+
+<section class="sec">
+<h2>TLS 握手</h2>
+<div class="key"><b>TLS</b> 运行在 TCP 之上，握手时完成三件事：协商使用哪些密码算法；用 (EC)DHE 密钥交换得到共享密钥；用证书和签名认证服务器。之后所有应用数据都用对称加密（如 AES-GCM）保护，同时提供机密性和完整性。最新的 <b>TLS 1.3</b> 只需 1 个 RTT 就能完成握手，比 TLS 1.2 少一个 RTT。</div>
+<div class="viz" id="viz-tls">
+  <p class="viz-title">从 TCP 连接到第一个 HTTP 请求</p>
+  <p class="viz-hint">切换 TLS 版本。绿色的消息已经加密。</p>
+</div>
+<p>TLS 1.3 的改进：客户端在第一条消息里就猜测服务器会选的算法、直接附上自己的 DH 公钥，省掉一个来回；去掉了一批不安全的老算法；只允许每次连接临时生成密钥的 DHE 交换，保证<b>前向保密</b>——即使服务器的私钥将来泄露，过去截获的通信也无法解密。对于最近访问过的服务器，TLS 1.3 还支持 <b>0-RTT</b> 恢复：在第一个包里就带上加密的请求（代价是这部分数据可能被重放，所以只适用于幂等请求）。HTTP/3 的 QUIC 把 TLS 1.3 直接集成进传输层握手，新连接总共只要 1 个 RTT。</p>
+</section>
+
+<section class="sec">
+<h2>排障工具</h2>
+<div class="key">网络问题的症状往往只有一句“打不开”，排查的诀窍是<b>按层从下往上</b>：有没有 IP 地址 → 能不能到网关 → 能不能到外网 → DNS 能否解析 → 端口通不通 → TLS 握手是否正常 → HTTP 返回什么。每一层都有对应的工具，第一个失败的检查通常就指向问题所在。</div>
+<div class="viz" id="viz-debug">
+  <p class="viz-title">排障演练</p>
+  <p class="viz-hint">选一个故障场景，单步执行检查，观察终端输出。</p>
+</div>
+<table>
+  <thead><tr><th>工具</th><th>所在层</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>ip addr</code> / <code>ipconfig</code></td><td>网络层</td><td>本机的 IP 地址、子网掩码；169.254.x.x 说明没从 DHCP 拿到地址</td></tr>
+    <tr><td><code>ping</code></td><td>网络层（ICMP）</td><td>目标是否可达、往返时延、丢包率；注意很多服务器会屏蔽 ICMP</td></tr>
+    <tr><td><code>traceroute</code> / <code>mtr</code></td><td>网络层</td><td>路径上的每一跳，定位在哪里开始丢包或变慢</td></tr>
+    <tr><td><code>dig</code> / <code>nslookup</code></td><td>应用层（DNS）</td><td>域名解析结果、使用的 DNS 服务器、TTL</td></tr>
+    <tr><td><code>nc -vz</code> / <code>ss -tan</code></td><td>传输层</td><td>远端端口能否建立 TCP 连接；本机有哪些连接、各处于什么状态</td></tr>
+    <tr><td><code>openssl s_client</code></td><td>TLS</td><td>握手过程、证书链、证书有效期</td></tr>
+    <tr><td><code>curl -v</code></td><td>应用层（HTTP）</td><td>完整的请求与响应头、状态码、重定向、耗时</td></tr>
+    <tr><td><code>tcpdump</code> / Wireshark</td><td>所有层</td><td>抓取原始数据包，查看每一层的首部——最终的“真相”</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2>超时、重试与幂等</h2>
+<div class="key">网络调用会失败，而且失败时常常<b>不知道对方到底执行了没有</b>。健壮的客户端需要：给每次调用设置<b>超时</b>，并在整条调用链上共享一个总的<b>截止时间</b>；只对可能恢复的错误<b>有限次重试</b>，重试间隔<b>指数退避</b>并加上随机<b>抖动</b>；对有副作用的请求使用<b>幂等键</b>，让重复的请求只生效一次；服务器端用<b>限流</b>保护自己。</div>
+<div class="viz" id="viz-storm">
+  <p class="viz-title">重试风暴：服务恢复的那一刻</p>
+  <p class="viz-hint">200 个客户端在同一时刻收到错误。服务器前 10 秒宕机，之后每秒最多处理 50 个请求，超出的请求失败。退避的基础间隔 1 秒、上限 16 秒。比较三种重试策略。</p>
+</div>
+<p>抖动的作用是把同步的客户端“打散”。<code>retry_schedule.py</code> 使用的是常见的“全抖动”：第 n 次重试的等待时间在 [0, min(基数 × 2<sup>n</sup>, 上限)] 中均匀随机。重试次数也必须有上限，并且要与总的截止时间配合：</p>
+<pre data-lang="python" data-title="deadline_budget.py：剩余的时间还够重试几次">
+total_budget_ms = 1000          # 用户愿意等待的总时间
+elapsed_ms = 180                # 已经花掉的
+reserve_ms = 120                # 留给后续处理（如渲染、写日志）的
+remaining_ms = max(0, total_budget_ms - elapsed_ms - reserve_ms)    # 700
+attempt_ms = 250                # 每次尝试的超时
+print(remaining_ms // attempt_ms)                                  # 最多再完整尝试 2 次
+</pre>
+<p>重试只对<b>幂等</b>的操作是安全的。扣款请求超时后，客户端无法知道服务器是“没收到”还是“扣了款但响应丢了”。解决办法是让客户端为每个业务意图生成一个唯一的<b>幂等键</b>，服务器记住每个键的处理结果：</p>
+<div class="viz" id="viz-idem">
+  <p class="viz-title">响应丢失后重试一次扣款</p>
+  <p class="viz-hint">账户余额 100。切换是否使用幂等键，单步观察。</p>
+</div>
+<p>服务器一侧，<b>令牌桶</b>是最常用的限流算法：桶里最多存放 C 个令牌，以速率 r 持续补充；每个请求消耗一个令牌，桶空了就拒绝（返回 429）。容量 C 允许短时间的突发，速率 r 限制长期平均值。</p>
+<div class="viz" id="viz-bucket">
+  <p class="viz-title">令牌桶</p>
+  <p class="viz-hint">请求模式：第 1 秒突发 8 个、3–8 秒每 0.5 秒 1 个、第 9 秒再突发 6 个。调节容量和补充速率。</p>
+</div>
+</section>
+
+<section class="sec">
+<h2>负载均衡与反向代理</h2>
+<div class="key">一台服务器扛不住时，就在前面放一个<b>负载均衡器</b>，把请求分给后端的多台服务器。它通常同时充当<b>反向代理</b>：客户端只和它通信，由它终止 TLS、做缓存和压缩、按路径把请求路由到不同的服务，并通过<b>健康检查</b>自动摘除故障的后端。常见的分配策略有轮询、最少连接和按客户端哈希。</div>
+<div class="viz" id="viz-lb">
+  <p class="viz-title">24 个请求分给 3 台后端</p>
+  <p class="viz-hint">S3 是一台旧机器，处理速度只有另外两台的一半；后端越忙，每个请求处理得越慢。每一条横条是一个请求，从到达到完成。</p>
+</div>
+<p>负载均衡可以在不同的层次进行：<b>四层</b>（传输层）负载均衡只看 IP 和端口，转发 TCP 连接，速度极快；<b>七层</b>（应用层）负载均衡能解析 HTTP，按 URL、头部、Cookie 做更精细的路由。再往前一层，<b>DNS</b> 可以给不同地区的用户返回不同的 IP，把流量引向最近的数据中心；<b>CDN</b> 则把静态内容缓存到离用户最近的边缘节点。从一次 DNS 查询开始，一个请求在到达真正的业务代码之前，可能已经经过了好几层这样的分流。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>安全目标</b>机密性、完整性、身份认证；假设攻击者能看到并修改路径上的一切。</div>
+  <div><b>密码学工具</b>对称加密快；公钥密码用于交换密钥和签名；哈希、MAC、签名防篡改。</div>
+  <div><b>密钥交换</b>Diffie-Hellman 在公开线路上商定秘密，依赖离散对数难题，但本身不认证身份。</div>
+  <div><b>证书</b>CA 签名“域名 + 公钥”；信任链通到信任库中的根证书；私钥证明身份。</div>
+  <div><b>TLS 1.3</b>1-RTT 握手，ECDHE + 证书签名 + AEAD 加密，前向保密。</div>
+  <div><b>排障</b>按层从下往上：IP → 网关 → 外网 → DNS → 端口 → TLS → HTTP。</div>
+  <div><b>健壮的客户端</b>超时与截止时间、有限次指数退避 + 抖动、幂等键；服务端令牌桶限流。</div>
+  <div><b>负载均衡</b>轮询、最少连接、哈希；健康检查；四层与七层；反向代理终止 TLS。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>对称加密和公钥密码各有什么优缺点？TLS 是怎样把两者结合起来的？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>对称加密速度快（硬件加速下每秒数 GB），但双方必须事先共享同一个密钥。公钥密码不需要事先共享秘密，可以用于密钥交换和签名，但计算慢上千倍。TLS 在握手阶段用公钥密码：ECDHE 交换得到共享秘密，证书和签名认证服务器；然后用共享秘密派生出对称密钥，用 AES-GCM 或 ChaCha20-Poly1305 加密所有应用数据。</div></details></li>
+  <li><p>某下载站在网页上公布了安装包的 SHA-256 值，让用户下载后自行核对。如果网页本身是通过 HTTP（明文）提供的，这种校验能防住什么、防不住什么？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>能发现传输中的意外损坏（下载不完整、磁盘错误）。但防不住路径上的攻击者：它可以同时替换安装包和网页上公布的哈希值，两者依然匹配。哈希没有密钥，任何人都能计算。要防篡改，哈希值本身必须通过可信的渠道传递（HTTPS 页面），或者使用发布者的数字签名。</div></details></li>
+  <li><p>你在公共 Wi-Fi 上访问 https://bank.example，攻击者通过 ARP 欺骗截获了你的流量，并出示一张自己签发的 bank.example 证书。会发生什么？如果攻击者设法从某个受信任的 CA 骗取了一张 bank.example 的证书呢？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>自签发的证书无法链接到信任库中的根证书，浏览器会显示全屏的证书错误警告，只要用户不点“继续”，攻击就失败了（HSTS 会让浏览器连“继续”的选项都不提供）。如果攻击者拿到了受信任 CA 签发的证书，浏览器的验证会通过，中间人攻击就能成功——这类事件确实发生过。应对措施：<b>证书透明度</b>（CT）要求所有证书都记录在公开日志中，域名所有者可以监控是否有人为自己的域名签发了证书；浏览器会对违规的 CA 取消信任。</div></details></li>
+  <li><p>一个请求的总超时预算为 1000 ms，已经用了 180 ms，需要为后续处理保留 120 ms，每次尝试的超时为 250 ms。还能完整地尝试几次？如果重试的基础间隔是 100 ms、每次翻倍、上限 1 s，前 5 次重试的等待上限分别是多少？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>剩余 1000 − 180 − 120 = 700 ms，700 ÷ 250 = 2 次（余 200 ms 不够一次完整尝试）。等待上限为 min(0.1 × 2<sup>n</sup>, 1.0)：0.1、0.2、0.4、0.8、1.0 秒；使用全抖动时，实际等待在 0 到上限之间均匀随机（<code>retry_schedule.py</code>、<code>deadline_budget.py</code>）。注意算上退避的等待时间，实际上可能只够再试 1 次。</div></details></li>
+  <li><p>某服务故障恢复的一瞬间又被打垮了，日志显示恢复后第一秒收到的请求是平时的 20 倍。分析可能的原因，并从客户端和服务器两方面提出至少三条改进措施。<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>原因：故障期间所有客户端都在失败、重试，请求积压；如果重试间隔固定或者退避不加抖动，客户端会同步地在同一时刻重试；用户还会手动刷新；多层调用链中每一层都各自重试，请求数会成倍放大。客户端：指数退避加全抖动；限制重试次数和总的重试预算（如重试请求不超过总请求的 10%）；使用熔断器，连续失败时暂停调用一段时间；只在调用链的一层重试。服务器：令牌桶限流并主动拒绝超额请求（返回 429 或 503 并带上 Retry-After），把资源留给能完成的请求（负载削减）；负载均衡器对恢复的实例逐步放量（慢启动）；排队请求设置截止时间，过期的直接丢弃。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/retry_schedule.py">retry_schedule.py</a> <span class="muted">— 带上限的指数退避与全抖动</span></li>
+  <li><a href="代码示例/deadline_budget.py">deadline_budget.py</a> <span class="muted">— 从总超时预算算出还能尝试几次</span></li>
+  <li><a href="代码示例/idempotency.py">idempotency.py</a> <span class="muted">— 幂等键：重复请求返回同一结果，参数不同则拒绝</span></li>
+  <li><a href="代码示例/token_bucket.py">token_bucket.py</a> <span class="muted">— 令牌桶：容量允许突发，速率限制长期平均</span></li>
+  <li><b>延伸</b> <span class="muted">— 《计算机网络：自顶向下方法》第 8 章（网络安全）；Dan Boneh 的 Cryptography I 课程；用 <code>openssl s_client -connect example.com:443 -showcerts</code> 查看真实的证书链；Google SRE 书中关于过载处理与级联故障的章节。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 206,
+    groups: [{ x: 8, y: 10, w: 844, h: 88, label: "安全通信" }, { x: 196, y: 108, w: 656, h: 88, label: "工程实践" }],
+    nodes: [
+      { s: 1, x: 100, y: 62, t: "安全的三个目标", w: 170 },
+      { s: 2, x: 310, y: 62, t: "密码学工具箱", w: 170, cls: "accent" },
+      { s: 3, x: 520, y: 62, t: "证书与信任链", w: 170 },
+      { s: 4, x: 735, y: 62, t: "TLS 握手", w: 170, cls: "accent" },
+      { s: 5, x: 310, y: 160, t: "排障工具", w: 170, cls: "accent" },
+      { s: 6, x: 520, y: 160, t: "超时、重试与幂等", w: 170 },
+      { s: 7, x: 735, y: 160, t: "负载均衡与反向代理", w: 170 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 4, b: 7 }, { a: 5, b: 6 }, { a: 6, b: 7 }]
+  });
+
+  // 可复现的伪随机数
+  const rng = seed => () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+
+  /* 6.1 威胁模型 */
+  (function () {
+    const host = V.$("#viz-threat");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 200);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let atk = "read", proto = "http";
+    V.seg(row, [["read", "窃听"], ["mod", "篡改"], ["fake", "冒充网站"]], atk, v => { atk = v; draw(); });
+    V.seg(row, [["http", "HTTP（明文）"], ["https", "HTTPS（TLS）"]], proto, v => { proto = v; draw(); });
+    function draw() {
+      V.clear(svg);
+      const safe = proto === "https";
+      V.box(svg, 20, 60, 150, 60, { label: "你的浏览器", sub: "咖啡馆 Wi-Fi", cls: "info", labelCls: "sm b", subCls: "xs" });
+      V.box(svg, 320, 50, 150, 80, { label: "攻击者", sub: "控制了 Wi-Fi 热点", cls: "bad", labelCls: "sm b", subCls: "xs" });
+      V.box(svg, 620, 60, 150, 60, { label: atk === "fake" && !safe ? "假冒的网站" : "bank.example", sub: atk === "fake" && !safe ? "攻击者自己的服务器" : "真正的服务器", cls: atk === "fake" && !safe ? "bad" : "ok", labelCls: "sm b", subCls: "xs" });
+      V.arrow(svg, 172, 90, 318, 90, { cls: "acc" }); V.arrow(svg, 472, 90, 618, 90, { cls: atk === "fake" && !safe ? "bad" : "acc" });
+      const wire = safe ? "17 03 03 00 4a 8f e1 2c …（密文）" : atk === "mod" ? "POST /transfer to=mallory&amount=5000" : "POST /login user=ana&password=hunter2";
+      V.text(svg, 245, 40, safe ? "TLS 记录" : "明文 HTTP", "xs b mute");
+      V.text(svg, 395, 160, "攻击者看到 / 发出的：", "xs b mute");
+      V.text(svg, 395, 180, wire, "xs mono" + (safe ? "" : " b"));
+      const R = {
+        read: [false, "攻击者看到了明文的用户名和密码，可以直接登录你的账户。", "攻击者只能看到一串随机的密文。它仍然知道你连接了 bank.example（服务器名称和 IP），以及传输了多少数据，但看不到内容。"],
+        mod: [false, "攻击者把转账的收款人改成了自己，服务器无从察觉。", "攻击者可以改动密文，但 TLS 记录带有认证标签（AEAD），任何改动都会让解密失败，连接被中止。它能破坏通信，但无法悄悄篡改。"],
+        fake: [false, "攻击者把你引向一个长得一模一样的假网站（例如通过 DNS 欺骗），你在上面输入了密码。", "攻击者无法出示 bank.example 的有效证书（它没有对应的私钥），浏览器显示证书错误，阻止你继续访问。"]
+      }[atk];
+      out.innerHTML = (safe ? "<b>✓ 受保护</b>：" + R[2] : "<b>✗ 攻击成功</b>：" + R[1]) + (safe ? "" : "（被破坏的是<b>" + { read: "机密性", mod: "完整性", fake: "身份认证" }[atk] + "</b>。）");
+    }
+    draw();
+  })();
+
+  /* 6.2 工具箱 */
+  (function () {
+    const host = V.$("#viz-tools");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 210);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const T = {
+      sym: { l: "加密", lk: "共享密钥 K", w: "密文", r: "解密", rk: "同一个 K", p: [1, 1, 0], ex: "AES-GCM、ChaCha20-Poly1305", n: "速度极快，用来加密所有的实际数据。现代的 AEAD 模式同时提供机密性和完整性。难题在于：双方怎样事先得到同一个 K？" },
+      pub: { l: "密钥交换", lk: "Alice 的密钥对", w: "双方的公钥", r: "密钥交换", rk: "Bob 的密钥对", p: [1, 0, 0], ex: "ECDHE（X25519）、RSA", n: "双方各自生成密钥对、交换公钥，就能算出同一个共享秘密（见下方 Diffie-Hellman 演示）。比对称加密慢上千倍，所以只用来商定对称密钥，不直接加密大量数据。" },
+      hash: { l: "计算 H(m)", lk: "不需要密钥", w: "m 和 H(m)", r: "重新计算并比较", rk: "不需要密钥", p: [0, 0, 0], ex: "SHA-256、SHA-3", n: "任意长度 → 固定长度的指纹，单向且抗碰撞。能发现意外的损坏，但<b>防不住攻击者</b>：它可以同时改掉 m 和 H(m)。常用于文件校验、密码存储（加盐）、构造其他工具。" },
+      mac: { l: "HMAC(K, m)", lk: "共享密钥 K", w: "m 和标签", r: "用 K 重算并比较", rk: "同一个 K", p: [0, 1, 1], ex: "HMAC-SHA256、GCM 的认证标签", n: "带密钥的指纹：没有 K 就算不出正确的标签，所以能防篡改，也证明消息来自持有 K 的一方。但 K 是双方共有的，第三方无法判断是谁生成的。" },
+      sig: { l: "用私钥签名", lk: "Alice 的私钥", w: "m 和签名", r: "用公钥验证", rk: "Alice 的公钥（公开）", p: [0, 1, 1], ex: "ECDSA、Ed25519、RSA-PSS", n: "只有私钥持有者能生成签名，任何人都能用公钥验证。证书就是 CA 对“这个公钥属于 example.com”的签名；TLS 握手中服务器也用签名证明自己持有私钥。" }
+    };
+    let k = "sym";
+    V.seg(row, [["sym", "对称加密"], ["pub", "公钥密码 / 密钥交换"], ["hash", "哈希"], ["mac", "消息认证码"], ["sig", "数字签名"]], k, v => { k = v; draw(); });
+    function draw() {
+      const t = T[k];
+      V.clear(svg);
+      V.box(svg, 20, 50, 100, 56, { label: "Alice", cls: "info", labelCls: "sm b" });
+      V.box(svg, 670, 50, 100, 56, { label: "Bob", cls: "info", labelCls: "sm b" });
+      V.box(svg, 150, 50, 160, 56, { label: t.l, cls: "violet", labelCls: "sm b" });
+      V.box(svg, 480, 50, 160, 56, { label: t.r, cls: "violet", labelCls: "sm b" });
+      V.text(svg, 230, 32, "🔑 " + t.lk, "xs b"); V.text(svg, 560, 32, "🔑 " + t.rk, "xs b");
+      V.arrow(svg, 120, 78, 148, 78, { cls: "acc" }); V.arrow(svg, 312, 78, 478, 78, { cls: "acc", label: t.w, ly: -10 }); V.arrow(svg, 642, 78, 668, 78, { cls: "acc" });
+      V.text(svg, 395, 100, "（公开线路）", "xs mute");
+      ["机密性", "完整性", "身份认证"].forEach((n, i) => { V.box(svg, 150 + i * 170, 140, 150, 40, { label: (t.p[i] ? "✓ " : "✗ ") + n, cls: t.p[i] ? "ok" : "fill", labelCls: "sm b" }); });
+      V.text(svg, 395, 200, "典型算法：" + t.ex, "xs mute");
+      out.innerHTML = t.n;
+    }
+    draw();
+  })();
+
+  /* 6.2b SHA-256 */
+  function sha256(str) {
+    const K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];
+    let H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    const bytes = Array.from(new TextEncoder().encode(str)), bitLen = bytes.length * 8;
+    bytes.push(0x80);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    for (let i = 7; i >= 0; i--) bytes.push(Math.floor(bitLen / 2 ** (8 * i)) % 256);
+    const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+    for (let off = 0; off < bytes.length; off += 64) {
+      const W = new Array(64);
+      for (let t = 0; t < 16; t++) W[t] = (bytes[off + 4 * t] << 24) | (bytes[off + 4 * t + 1] << 16) | (bytes[off + 4 * t + 2] << 8) | bytes[off + 4 * t + 3];
+      for (let t = 16; t < 64; t++) {
+        const s0 = rotr(W[t - 15], 7) ^ rotr(W[t - 15], 18) ^ (W[t - 15] >>> 3), s1 = rotr(W[t - 2], 17) ^ rotr(W[t - 2], 19) ^ (W[t - 2] >>> 10);
+        W[t] = (W[t - 16] + s0 + W[t - 7] + s1) | 0;
+      }
+      let [a, b, c, d, e, f, g, h] = H;
+      for (let t = 0; t < 64; t++) {
+        const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25), ch = (e & f) ^ (~e & g), t1 = (h + S1 + ch + K[t] + W[t]) | 0;
+        const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22), maj = (a & b) ^ (a & c) ^ (b & c), t2 = (S0 + maj) | 0;
+        h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+      }
+      const v = [a, b, c, d, e, f, g, h];
+      H = H.map((x, i) => (x + v[i]) | 0);
+    }
+    return H.map(x => (x >>> 0).toString(16).padStart(8, "0")).join("");
+  }
+  (function () {
+    const host = V.$("#viz-hash");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 150);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let s = "hello";
+    V.input(row, "输入", s, v => { s = v; draw(); }, { style: "width:260px" });
+    function draw() {
+      V.clear(svg);
+      const s2 = s.length ? s.slice(0, -1) + String.fromCodePoint(s.codePointAt(s.length - 1) + 1) : "\u0001";
+      const h1 = sha256(s), h2 = sha256(s2);
+      let bits = 0;
+      for (let i = 0; i < 64; i++) { let x = parseInt(h1[i], 16) ^ parseInt(h2[i], 16); while (x) { bits += x & 1; x >>= 1; } }
+      [[s, h1], [s2, h2]].forEach(([inp, h], r) => {
+        const y = 30 + r * 64;
+        V.text(svg, 20, y - 14, "SHA-256(\"" + (inp.length > 24 ? inp.slice(0, 24) + "…" : inp) + "\")", "xs b", "start");
+        h.split("").forEach((c, i) => {
+          const diff = r === 1 && c !== h1[i];
+          V.text(svg, 20 + i * 11.8, y + 10, c, "sm mono" + (diff ? " b" : ""), "start").setAttribute("style", diff ? "fill:var(--bad)" : "");
+        });
+      });
+      out.innerHTML = `输入只差一个字符，256 位输出中有 <b>${bits}</b> 位不同（约 ${Math.round(bits / 2.56)}%）。理想的哈希函数每一位翻转的概率都是 50%，两个结果之间看不出任何联系。`;
+    }
+    draw();
+  })();
+
+  /* 6.2c Diffie-Hellman */
+  (function () {
+    const host = V.$("#viz-dh");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 252);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const p = 23, g = 5;
+    let a = 6, b = 15;
+    const mp = (x, e) => { let r = 1; for (let i = 0; i < e; i++) r = r * x % p; return r; };
+    V.slider(row, "Alice 的秘密 a", 1, 22, a, 1, v => { a = v; draw(); });
+    V.slider(row, "Bob 的秘密 b", 1, 22, b, 1, v => { b = v; draw(); });
+    function draw() {
+      V.clear(svg);
+      const A = mp(g, a), B = mp(g, b), sA = mp(B, a), sB = mp(A, b);
+      V.box(svg, 20, 20, 200, 170, { cls: "info" }); V.text(svg, 120, 40, "Alice", "sm b");
+      V.box(svg, 570, 20, 200, 170, { cls: "info" }); V.text(svg, 670, 40, "Bob", "sm b");
+      V.box(svg, 295, 146, 200, 96, { cls: "bad" }); V.text(svg, 395, 164, "窃听者 Eve 看到的", "xs b");
+      V.text(svg, 120, 68, "秘密 a = " + a, "sm mono b"); V.text(svg, 670, 68, "秘密 b = " + b, "sm mono b");
+      V.text(svg, 120, 96, "A = 5^" + a + " mod 23 = " + A, "xs mono"); V.text(svg, 670, 96, "B = 5^" + b + " mod 23 = " + B, "xs mono");
+      V.arrow(svg, 222, 96, 568, 96, { cls: "acc", label: "发送 A = " + A, ly: -10 });
+      V.arrow(svg, 568, 112, 222, 112, { cls: "acc", label: "发送 B = " + B, ly: 16 });
+      V.text(svg, 120, 150, "s = B^a mod 23", "xs mono"); V.text(svg, 120, 172, "= " + sA, "sm mono b");
+      V.text(svg, 670, 150, "s = A^b mod 23", "xs mono"); V.text(svg, 670, 172, "= " + sB, "sm mono b");
+      V.text(svg, 395, 186, "p = 23, g = 5", "xs mono"); V.text(svg, 395, 206, "A = " + A + ", B = " + B, "xs mono"); V.text(svg, 395, 230, "但不知道 a、b，算不出 s", "xs b");
+      out.innerHTML = `Alice 和 Bob 各自算出了相同的共享秘密 <b>s = ${sA}</b>：因为 B<sup>a</sup> = (g<sup>b</sup>)<sup>a</sup> = g<sup>ab</sup> = (g<sup>a</sup>)<sup>b</sup> = A<sup>b</sup>（都 mod p）。线路上只出现过 p、g、A、B。在这么小的 p 下，Eve 试遍 1–22 就能找到 a；真实的 p 有六百多位十进制数，这条路就走不通了。`;
+    }
+    draw();
+  })();
+
+  /* 6.3 证书链 */
+  (function () {
+    const host = V.$("#viz-cert");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 300);
+    let sc = "ok";
+    const C = {
+      ok: { site: "example.com", visit: "example.com", issuer: "R11（中间 CA）", from: "2026-03-01", to: "2027-03-31", chain: true, fail: 0 },
+      name: { site: "example.com", visit: "www.example.org", issuer: "R11（中间 CA）", from: "2026-03-01", to: "2027-03-31", chain: true, fail: 5, err: "NET::ERR_CERT_COMMON_NAME_INVALID：证书是签发给 example.com 的，不能用于 www.example.org。" },
+      exp: { site: "example.com", visit: "example.com", issuer: "R11（中间 CA）", from: "2025-09-01", to: "2026-11-30", chain: true, fail: 4, err: "NET::ERR_CERT_DATE_INVALID：证书已于 2026-11-30 过期。管理员忘了续期——这是最常见的证书事故之一，所以要自动续期。" },
+      self: { site: "example.com", visit: "example.com", issuer: "example.com（自己签自己）", from: "2026-03-01", to: "2027-03-31", chain: false, fail: 3, err: "NET::ERR_CERT_AUTHORITY_INVALID：自签名证书，签发者不在信任库中。在内网测试环境常见，但浏览器无法确认它属于谁。" },
+      mitm: { site: "example.com", visit: "example.com", issuer: "Mallory CA", from: "2026-12-01", to: "2027-12-01", chain: false, fail: 3, err: "NET::ERR_CERT_AUTHORITY_INVALID：攻击者可以随意签发写着 example.com 的证书，但签发者 Mallory CA 不在信任库中，签名链断了。" }
+    };
+    const STEPS = [
+      "服务器在握手中发来证书链：网站证书和中间 CA 的证书（根证书不需要发，浏览器本地已有）。",
+      "用中间 CA 证书里的公钥，验证网站证书上的签名。",
+      "用根 CA 的公钥验证中间 CA 证书的签名；根 CA 必须在本机的信任库里。",
+      "检查有效期：今天（2026-12-23）必须在证书的起止日期之间。",
+      "检查域名：地址栏里的域名必须出现在证书的“使用者可选名称”（SAN）中。",
+      "（还可能通过 OCSP 查询证书是否已被吊销。）全部通过——浏览器信任了这个公钥。接下来服务器要在握手中证明自己持有对应的私钥。"
+    ];
+    function steps() {
+      const c = C[sc], n = c.fail ? c.fail : 6;
+      return V.range(n).map(i => ({ i, text: (c.fail && i === n - 1 ? "<b>✗ 验证失败</b>：" + c.err : STEPS[i]) }));
+    }
+    const st = V.stepper(host, { steps: steps(), auto: 1700, render(S) {
+      const c = C[sc];
+      V.clear(svg);
+      const failAt = c.fail ? c.fail - 1 : -1, ok = i => S.i >= i && i !== failAt;
+      const card = (x, y, title, lines, cls) => { V.box(svg, x, y, 230, 34 + lines.length * 17, { cls }); V.text(svg, x + 12, y + 18, title, "sm b", "start"); lines.forEach((l, k) => V.text(svg, x + 12, y + 40 + k * 17, l, "xs", "start")); };
+      card(20, 10, "根 CA：ISRG Root X1", ["签发者：自己（自签名）", "预装在操作系统的信任库中", "公钥 🔑 R"], c.chain ? (S.i >= 2 ? (failAt === 2 ? "bad" : "ok") : "fill") : "dim");
+      if (sc === "mitm") card(20, 120, "Mallory CA", ["签发者：Mallory CA（自签名）", "不在任何信任库中", "公钥 🔑 M"], S.i >= 2 ? "bad" : S.i >= 1 ? "yellow" : "fill");
+      else if (sc === "self") card(20, 120, "（没有中间 CA）", ["网站证书由自己的私钥签名", "签发者 = 使用者"], "dim");
+      else card(20, 120, "中间 CA：R11", ["签发者：ISRG Root X1", "有效期 2024–2027", "公钥 🔑 I"], S.i >= 2 ? "ok" : S.i >= 1 ? "yellow" : "fill");
+      card(300, 120, "网站证书", ["使用者：" + c.site, "签发者：" + c.issuer, "有效期 " + c.from + " 至 " + c.to, "公钥 🔑 S"], S.i >= failAt && failAt >= 0 ? "bad" : S.i >= 1 ? "ok" : "yellow");
+      if (c.chain) V.arrow(svg, 135, 97, 135, 118, { cls: S.i >= 2 ? "ok" : "acc" });
+      else if (S.i >= 2) V.text(svg, 135, 108, "✗ 链接不到信任库中的根证书", "xs b");
+      if (sc !== "self") V.arrow(svg, 252, 156, 298, 156, { cls: S.i >= 1 ? "ok" : "acc", label: "签名", ly: -8 });
+      V.text(svg, 560, 20, "浏览器的检查", "xs b mute", "start");
+      ["证书链", "验证网站证书签名", "验证到根证书", "有效期", "域名匹配", "建立信任"].forEach((t, i) => {
+        const y = 32 + i * 34, done = S.i >= i, bad = i === failAt && S.i >= i;
+        V.box(svg, 560, y, 210, 28, { label: (bad ? "✗ " : done ? "✓ " : "") + t, cls: bad ? "bad" : done ? "ok" : "fill", labelCls: "xs b" });
+      });
+      V.text(svg, 395, 286, "地址栏：https://" + c.visit, "sm mono");
+    } });
+    V.seg(row, [["ok", "正常"], ["name", "域名不匹配"], ["exp", "证书过期"], ["self", "自签名证书"], ["mitm", "中间人伪造"]], sc, v => { sc = v; st.setSteps(steps()); });
+  })();
+
+  /* 6.4 TLS 握手 */
+  (function () {
+    const host = V.$("#viz-tls");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 440);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let ver = "13";
+    V.seg(row, [["13", "TLS 1.3"], ["12", "TLS 1.2"]], ver, v => { ver = v; draw(); });
+    function draw() {
+      V.clear(svg);
+      const tcp = [[0, 1, "TCP SYN"], [1, 0, "TCP SYN+ACK"], [0, 1, "TCP ACK"]];
+      const M = ver === "13" ? [
+        [0, 1, "ClientHello：支持的算法、随机数、key_share（客户端 DH 公钥）"],
+        [1, 0, "ServerHello：选定算法、key_share（服务器 DH 公钥）"],
+        [1, 0, "{证书} {CertificateVerify：用私钥签名} {Finished}", "enc"],
+        [0, 1, "{Finished} + {HTTP GET /}", "enc"],
+        [1, 0, "{HTTP 200 OK}", "enc"]
+      ] : [
+        [0, 1, "ClientHello：支持的算法、随机数"],
+        [1, 0, "ServerHello + 证书 + ServerKeyExchange（签名的 DH 公钥）+ Done"],
+        [0, 1, "ClientKeyExchange（客户端 DH 公钥）+ ChangeCipherSpec + {Finished}"],
+        [1, 0, "ChangeCipherSpec + {Finished}"],
+        [0, 1, "{HTTP GET /}", "enc"],
+        [1, 0, "{HTTP 200 OK}", "enc"]
+      ];
+      const all = tcp.map(m => m.concat(["tcp"])).concat(M);
+      let y = 64; const msgs = [];
+      all.forEach(m => { msgs.push({ a: m[0], b: m[1], t0: y, t1: y, label: m[2], cls: m[3] === "enc" ? "ok" : m[3] === "tcp" ? "thin" : "acc", labelCls: m[3] === "tcp" ? "mute" : "" }); y += 36; });
+      const H = y;
+      V.seq(svg, { lanes: [{ x: 175, name: "客户端", w: 100 }, { x: 705, name: "服务器", w: 100 }], top: 8, bottom: H - 6, msgs });
+      // RTT 标注
+      const rtt = (i0, i1, lab) => { const a = msgs[i0].t0, b = msgs[i1].t1; V.line(svg, 40, a, 40, b, "acc"); V.line(svg, 36, a, 44, a, "acc"); V.line(svg, 36, b, 44, b, "acc"); V.text(svg, 50, (a + b) / 2, lab, "xs b", "start"); };
+      rtt(0, 1, "TCP 1 RTT");
+      if (ver === "13") rtt(3, 4, "TLS 1 RTT"); else { rtt(3, 4, "TLS 第 1 个 RTT"); rtt(5, 6, "TLS 第 2 个 RTT"); }
+      const reqAt = ver === "13" ? 2 : 3;
+      svg.setAttribute("viewBox", "0 0 790 " + H);
+      out.innerHTML = ver === "13" ? `TLS 1.3：客户端在 ClientHello 里就带上自己的 DH 公钥，服务器回复时双方已经能算出共享密钥，于是证书和之后的一切都是加密传输的（连证书都不让窃听者看到）。从开始连接到发出 HTTP 请求共 <b>${reqAt} 个 RTT</b>。`
+        : `TLS 1.2：第一个来回只协商算法、传证书，第二个来回才交换完密钥、确认握手。从开始连接到发出 HTTP 请求共 <b>${reqAt} 个 RTT</b>。在 RTT 为 100 ms 的移动网络上，这就是 100 ms 的差距。`;
+    }
+    draw();
+  })();
+
+  /* 6.5 排障演练 */
+  (function () {
+    const host = V.$("#viz-debug");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 270);
+    const term = V.h("pre", { class: "viz-out mono", style: "white-space:pre-wrap;margin-top:8px;min-height:5.5em" }); host.appendChild(term);
+    const CK = [
+      ["有 IP 地址吗？", "ip addr show wlan0", "inet 192.168.1.10/24 brd 192.168.1.255 scope global wlan0"],
+      ["能到网关吗？", "ping -c 1 192.168.1.1", "64 bytes from 192.168.1.1: icmp_seq=1 ttl=64 time=2.1 ms"],
+      ["能到外网吗？", "ping -c 1 8.8.8.8", "64 bytes from 8.8.8.8: icmp_seq=1 ttl=117 time=18.4 ms"],
+      ["域名能解析吗？", "dig +short example.com", "93.184.215.14"],
+      ["端口通吗？", "nc -vz example.com 443", "Connection to example.com 443 port [tcp/https] succeeded!"],
+      ["TLS 正常吗？", "openssl s_client -connect example.com:443", "Verify return code: 0 (ok)"],
+      ["HTTP 正常吗？", "curl -sI https://example.com", "HTTP/2 200\ncontent-type: text/html; charset=UTF-8"]
+    ];
+    const SC = {
+      dhcp: [0, "inet 169.254.37.12/16 scope link wlan0", "只有 169.254.x.x 的链路本地地址：没有从 DHCP 获得地址。检查 Wi-Fi 是否真的连上、路由器的 DHCP 服务是否正常、是否需要在认证页面登录。"],
+      dns: [3, ";; communications error to 192.168.1.1#53: timed out\n;; no servers could be reached", "IP 层一切正常（能 ping 通 8.8.8.8），但 DNS 服务器无响应。临时可以换一个 DNS 服务器（dig @1.1.1.1 example.com 验证），再检查路由器或系统的 DNS 配置。"],
+      fw: [4, "nc: connect to example.com port 443 (tcp) failed: Connection timed out", "DNS 解析正常，但 TCP 连接超时：SYN 发出去了，没有任何回应。通常是路径上的防火墙丢弃了包（公司网络、安全组规则）。如果是立即返回 “Connection refused”，则说明主机可达但该端口没有程序在监听。"],
+      cert: [5, "verify error:num=10:certificate has expired\nnotAfter=Nov 30 23:59:59 2026 GMT\nVerify return code: 10 (certificate has expired)", "TCP 连接正常，TLS 证书验证失败：证书已过期。这是服务器端的问题，需要管理员续期证书（并设置自动续期和到期告警）。"],
+      bad: [6, "HTTP/2 502\nserver: nginx", "网络、DNS、TCP、TLS 全部正常，HTTP 返回 502：说明请求到达了反向代理（nginx），但它连不上后端的应用服务。问题在服务器内部，查看应用进程和代理的错误日志。"]
+    };
+    let sc = "dns";
+    function steps() {
+      const [f, outF, diag] = SC[sc];
+      return V.range(f + 1).map(i => ({ i, f, outF, diag, text: i < f ? `第 ${i + 1} 项检查通过：${CK[i][0].replace("？", "")}。继续往上一层查。` : "<b>第 " + (i + 1) + " 项检查失败。</b>" + diag }));
+    }
+    const st = V.stepper(host, { steps: steps(), auto: 1500, render(S) {
+      V.clear(svg);
+      CK.forEach(([q], k) => {
+        const y = 8 + (6 - k) * 37;
+        const cls = k < S.i ? "ok" : k === S.i ? (k === S.f ? "bad" : "ok") : "fill";
+        V.box(svg, 40, y, 220, 30, { label: (k < S.i || (k === S.i && k !== S.f) ? "✓ " : k === S.i ? "✗ " : "") + q, cls, labelCls: "xs b" });
+        V.text(svg, 280, y + 15, "$ " + CK[k][1], k <= S.i ? "xs mono" : "xs mono mute", "start");
+      });
+      V.text(svg, 760, 248, "↑ 从下往上查", "xs mute", "end");
+      const k = S.i;
+      term.textContent = "$ " + CK[k][1] + "\n" + (k === S.f ? S.outF : CK[k][2]);
+    } });
+    V.seg(row, [["dhcp", "Wi-Fi 连上了却上不了网"], ["dns", "所有网站都打不开"], ["fw", "公司网络里打不开"], ["cert", "浏览器报证书错误"], ["bad", "页面显示 502"]], sc, v => { sc = v; st.setSteps(steps()); });
+  })();
+
+  /* 6.6 重试风暴 */
+  (function () {
+    const host = V.$("#viz-storm");
+    const row = V.controls(host);
+    let mode = "fixed";
+    const CAP = 50, DOWN = 10, N = 200, T = 50;
+    const ch = V.chart(host, { w: 790, h: 280, margin: { r: 20 }, endLabels: false, x: { min: 0, max: T, label: "时间（秒）", name: "t", ticks: [0, 10, 20, 30, 40, 50], tipFmt: v => v + "–" + (v + 1) + " s" }, y: { min: 0, max: 300, label: "每秒到达的请求数", ticks: [0, 50, 100, 150, 200, 250, 300] } });
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    V.seg(row, [["fixed", "固定每 1 秒重试"], ["exp", "指数退避（无抖动）"], ["jit", "指数退避 + 全抖动"]], mode, v => { mode = v; draw(); });
+    function sim() {
+      const R = rng(42);
+      const q = V.range(N).map(i => ({ t: R() * 0.2, a: 0 }));
+      const cnt = new Array(T).fill(0), served = new Array(T).fill(0);
+      let total = 0, ok = 0, last = 0;
+      while (q.length) {
+        let k = 0; for (let j = 1; j < q.length; j++) if (q[j].t < q[k].t) k = j;
+        const e = q[k], b = Math.floor(e.t);
+        if (b >= T) break;
+        cnt[b]++; total++;
+        if (e.t >= DOWN && served[b] < CAP) { served[b]++; ok++; last = e.t; q.splice(k, 1); continue; }
+        e.a++;
+        const cap = Math.min(2 ** e.a, 16);
+        e.t += mode === "fixed" ? 1 : mode === "exp" ? cap : R() * cap;
+      }
+      return { cnt, total, ok, last };
+    }
+    function draw() {
+      const S = sim();
+      ch.update([{ name: "到达的请求（含重试）", slot: 1, pts: S.cnt.map((c, b) => [b, c]) }, { name: "服务器处理能力", slot: 2, dash: true, pts: [[DOWN, CAP], [T, CAP]] }]);
+      V.line(ch.gData, ch.fx(DOWN), ch.fy(300), ch.fx(DOWN), ch.fy(0), "thin dash"); V.text(ch.gData, ch.fx(DOWN) + 4, ch.fy(285), "服务恢复", "xs mute", "start");
+      const peak = Math.max(...S.cnt.slice(DOWN));
+      out.innerHTML = `共发出 <b>${S.total}</b> 次请求；` + (S.ok === N ? `第 <b>${Math.ceil(S.last)}</b> 秒时 200 个客户端全部成功。` : `${T} 秒内只有 <b>${S.ok}</b> 个客户端成功。`) + `恢复后单秒最多到达 <b>${peak}</b> 个请求（处理能力 ${CAP}）。` +
+        { fixed: "宕机期间每秒都有 200 个请求砸向服务器，恢复后的第一秒涌来 4 倍于处理能力的请求。这里假设服务器只是拒绝多余的请求，所以很快就消化完了；真实的服务器在这样的过载下往往会被再次压垮。", exp: "请求总数少了很多，但所有客户端在完全相同的时刻重试，形成一个个 200 的尖峰：每个尖峰只有 50 个请求成功，其余的又要等更久，迟迟无法全部完成。", jit: "随机抖动把客户端打散到整个退避区间：恢复后每秒到达的请求不超过处理能力，服务器始终没有过载，请求总数也只有固定间隔的一小半。" }[mode];
+    }
+    draw();
+  })();
+
+  /* 6.6b 幂等键 */
+  (function () {
+    const host = V.$("#viz-idem");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 330);
+    let useKey = true;
+    function steps() {
+      const K = useKey ? "  Idempotency-Key: order-1" : "";
+      const S = [
+        { m: [[0, 1, "POST /charge amount=30" + K]], bal: 70, tbl: useKey ? ["order-1 → 余额 70"] : [], text: "客户端发起扣款 30。服务器扣款，余额 100 → 70" + (useKey ? "，并把幂等键 order-1 和结果一起记录下来。" : "。") },
+        { m: [[0, 1, "POST /charge amount=30" + K], [1, 0, "200 {balance: 70}", "lost"]], bal: 70, tbl: useKey ? ["order-1 → 余额 70"] : [], text: "响应在网络中丢失了。客户端等到超时，不知道扣款是否成功。" },
+        { m: [[0, 1, "POST /charge amount=30" + K], [1, 0, "200 {balance: 70}", "lost"], [0, 1, "重试：POST /charge amount=30" + K, "hl"]], bal: useKey ? 70 : 40, tbl: useKey ? ["order-1 → 余额 70"] : [], text: useKey ? "客户端带着<b>同一个</b>幂等键重试。服务器发现 order-1 已经处理过，不再扣款。" : "客户端重试。服务器无法分辨这是重试还是一笔新的扣款，于是又扣了 30：<b>余额变成 40，用户被重复扣款</b>。" },
+        { m: [[0, 1, "POST /charge amount=30" + K], [1, 0, "200 {balance: 70}", "lost"], [0, 1, "重试：POST /charge amount=30" + K, "hl"], [1, 0, "200 {balance: " + (useKey ? 70 : 40) + "}"]], bal: useKey ? 70 : 40, tbl: useKey ? ["order-1 → 余额 70"] : [], text: useKey ? "服务器直接返回记录的结果 {balance: 70}。对客户端来说，重试和第一次成功没有任何区别。如果有人用同一个键但不同的金额（比如 40）请求，服务器会拒绝（<code>idempotency.py</code>）。" : "客户端收到成功响应，但账户已经被扣了两次。所以 POST 请求不能盲目重试。" }
+      ];
+      return S;
+    }
+    const st = V.stepper(host, { steps: steps(), auto: 1900, render(S) {
+      V.clear(svg);
+      const msgs = S.m.map((m, k) => ({ a: m[0], b: m[1], t0: 80 + k * 50, t1: 80 + k * 50, label: m[2], lost: m[3] === "lost", cls: m[3] === "hl" ? "hl" : "acc" }));
+      V.seq(svg, { lanes: [{ x: 120, name: "客户端", w: 100 }, { x: 560, name: "支付服务", w: 110 }], top: 8, bottom: 270, msgs });
+      V.box(svg, 620, 70, 160, 56, { label: "余额 " + S.bal, sub: S.bal === 40 ? "被重复扣款！" : "", cls: S.bal === 40 ? "bad" : "ok", labelCls: "sm b", subCls: "xs b" });
+      V.text(svg, 700, 150, "幂等键记录", "xs b mute");
+      if (!S.tbl.length) V.text(svg, 700, 172, useKey ? "（空）" : "（未使用）", "xs mute");
+      S.tbl.forEach((t, i) => V.box(svg, 620, 160 + i * 30, 160, 26, { label: t, cls: "yellow", labelCls: "xs b" }));
+      svg.setAttribute("viewBox", "0 0 790 280");
+    } });
+    V.seg(row, [["1", "带幂等键"], ["0", "不带幂等键"]], "1", v => { useKey = v === "1"; st.setSteps(steps()); });
+  })();
+
+  /* 6.6c 令牌桶 */
+  (function () {
+    const host = V.$("#viz-bucket");
+    const row = V.controls(host);
+    let C = 4, r = 1.5;
+    V.slider(row, "桶容量 C", 1, 10, C, 1, v => { C = v; draw(); });
+    V.slider(row, "补充速率 r", 0.5, 4, r, 0.5, v => { r = v; draw(); }, v => v + " 个/秒");
+    const ch = V.chart(host, { w: 790, h: 260, margin: { r: 20 }, endLabels: false, legend: false, x: { min: 0, max: 12, label: "时间（秒）", name: "t", ticks: [0, 2, 4, 6, 8, 10, 12], tipFmt: v => v.toFixed(2) + " s" }, y: { min: 0, max: 7, label: "桶中的令牌", ticks: [0, 1, 2, 3, 4, 5, 6, 7], tipFmt: v => v.toFixed(2) } });
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const REQ = [].concat(V.range(8).map(i => 1 + i * 0.01), V.range(11).map(i => 3 + i * 0.5), V.range(6).map(i => 9 + i * 0.01));
+    function draw() {
+      let tok = C, last = 0; const pts = [[0, C]], ok = [], no = [];
+      const adv = t => { for (let s = last + 0.05; s < t; s += 0.05) pts.push([s, Math.min(C, tok + (s - last) * r)]); tok = Math.min(C, tok + (t - last) * r); last = t; pts.push([t, tok]); };
+      REQ.forEach(t => { adv(t); if (tok >= 1) { tok -= 1; ok.push(t); } else no.push(t); pts.push([t, tok]); });
+      adv(12);
+      const ym = C + 3;
+      ch.rescale(null, { max: ym, ticks: V.range(ym + 1).filter(v => ym <= 8 || v % 2 === 0) });
+      ch.update([{ name: "令牌数", slot: 1, pts }]);
+      const y1 = ch.fy(ym) + 10, y2 = ch.fy(ym) + 24;
+      ok.forEach(t => V.s("circle", { cx: ch.fx(t), cy: y1, r: 4, cls: "v-fill-6" }, ch.gData));
+      no.forEach(t => V.s("circle", { cx: ch.fx(t), cy: y2, r: 4, cls: "v-fill-8" }, ch.gData));
+      V.text(ch.gData, ch.fx(12) - 4, y1, "放行", "xs mute", "end"); V.text(ch.gData, ch.fx(12) - 4, y2, "拒绝（429）", "xs mute", "end");
+      out.innerHTML = `25 个请求中放行 <b>${ok.length}</b> 个，拒绝 <b>${no.length}</b> 个（上方两排圆点）。` + (r >= 2 ? "补充速率不低于中段每秒 2 个的请求速率，平稳阶段全部放行；" : "补充速率低于中段每秒 2 个的请求速率，平稳阶段也会周期性地拒绝；") + `两次突发中最多放行约 C = ${C} 个——容量决定能容忍多大的突发。`;
+    }
+    draw();
+  })();
+
+  /* 6.7 负载均衡 */
+  (function () {
+    const host = V.$("#viz-lb");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 300);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let algo = "rr", down = false;
+    V.seg(row, [["rr", "轮询"], ["lc", "最少连接"], ["hash", "按客户端 IP 哈希"]], algo, v => { algo = v; draw(); });
+    V.seg(row, [["0", "三台都正常"], ["1", "S2 宕机（健康检查已摘除）"]], "0", v => { down = v === "1"; draw(); });
+    const SPEED = [1, 1, 2], NAMES = ["S1", "S2", "S3（慢）"], COL = ["info", "violet", "yellow"];
+    function sim() {
+      const R = rng(7), reqs = V.range(24).map(i => ({ t: i * 0.6, base: 2 + R() * 2, client: Math.floor(R() * 5) }));
+      const alive = [0, 1, 2].filter(s => !(down && s === 1)), active = [[], [], []], res = [];
+      let rr = 0;
+      reqs.forEach((q, i) => {
+        alive.forEach(s => { active[s] = active[s].filter(e => e > q.t); });
+        let s;
+        if (algo === "rr") { s = alive[rr % alive.length]; rr++; }
+        else if (algo === "lc") s = alive.slice().sort((a, b) => active[a].length - active[b].length || a - b)[0];
+        else s = alive[(q.client * 7 + 3) % alive.length];
+        const dur = q.base * SPEED[s] * (1 + 0.35 * active[s].length);
+        active[s].push(q.t + dur);
+        res.push({ i, s, t: q.t, e: q.t + dur, client: q.client });
+      });
+      return res;
+    }
+    function draw() {
+      const res = sim();
+      V.clear(svg);
+      const lanes = [[], [], []];
+      res.forEach(q => { let k = 0; while (lanes[q.s][k] !== undefined && lanes[q.s][k] > q.t) k++; lanes[q.s][k] = q.e; q.k = k; });
+      const tMax = Math.max(25, ...res.map(q => q.e)), X0 = 110, sc = 660 / tMax;
+      const maxK = Math.max(...lanes.map(l => l.length)), rowH = Math.max(48, 12 + maxK * 10);
+      [0, 1, 2].forEach(s => {
+        const y = 10 + s * (rowH + 8), dead = down && s === 1;
+        V.rect(svg, X0 - 4, y, 672, rowH, dead ? "dim" : "region", 6);
+        V.text(svg, X0 - 12, y + rowH / 2 - 7, NAMES[s], "sm b", "end");
+        V.text(svg, X0 - 12, y + rowH / 2 + 11, dead ? "已摘除" : res.filter(q => q.s === s).length + " 个请求", "xs mute", "end");
+      });
+      res.forEach(q => {
+        const y = 10 + q.s * (rowH + 8) + 7 + q.k * 10;
+        V.rect(svg, X0 + q.t * sc, y, Math.max(3, (q.e - q.t) * sc), 7, COL[q.s], 2);
+      });
+      const H = 10 + 3 * (rowH + 8) + 14;
+      V.range(Math.floor(tMax / 5) + 1).map(i => i * 5).forEach(t => V.text(svg, X0 + t * sc, H - 4, t + " s", "xs mono mute"));
+      svg.setAttribute("viewBox", "0 0 790 " + H);
+      const avg = res.reduce((a, q) => a + q.e - q.t, 0) / res.length, worst = Math.max(...res.map(q => q.e - q.t));
+      out.innerHTML = `平均响应时间 <b>${avg.toFixed(1)} s</b>，最慢的请求 <b>${worst.toFixed(1)} s</b>。` +
+        { rr: "轮询不管后端快慢，均匀分配，慢的 S3 上请求越积越多、越来越慢。", lc: "最少连接把新请求交给当前连接最少的后端：S3 处理得慢、连接数降不下来，自然就少分到请求。", hash: "同一个客户端总是落到同一台后端（适合把会话保存在本机的应用），但分配是否均匀取决于客户端的分布，可能出现热点。" }[algo] +
+        (down ? " S2 宕机后，健康检查把它从池中摘除，流量全部由剩下两台承担。" : "");
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

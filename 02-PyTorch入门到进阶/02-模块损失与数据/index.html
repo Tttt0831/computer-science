@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模块、损失与数据 · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="02">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">阶段 02 · 组件</p>
+  <h1>模块、损失与数据</h1>
+  <p class="lead">阶段 01 结尾的训练循环是这样的：手写模型 <code>w * x + b</code>，手写损失，手动更新参数、手动清零，数据一次全塞进去。这一阶段把每个零件换成 PyTorch 的标准组件：<code>nn.Module</code> 管理模型和参数，损失函数与优化器完成“衡量”和“更新”，<code>Dataset</code> 与 <code>DataLoader</code> 负责把数据一批批送进来。</p>
+</header>
+
+<h2 id="map">阶段地图</h2>
+<p>三章分别对应训练循环里的三块：<b>模型</b>（第 1 章）、<b>损失与更新</b>（第 2 章）、<b>数据</b>（第 3 章）。它们彼此独立，可以按任意顺序读；学完后，阶段 03 会把它们组装成一个完整、可靠的训练流程。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">训练循环里的三块，各由哪一章负责</p>
+  <p class="viz-hint">点击方框进入对应章节。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>阶段 01 全部内容：张量的形状与广播、autograd、训练循环的五个步骤（前向 → 损失 → 反向 → 更新 → 清零）。</p></div>
+  <div><h4>学习环境</h4><p>本阶段所有代码在 CPU 上几秒内就能跑完，不需要 GPU。第 3 章用到 <code>torchvision</code>（和 PyTorch 一起安装）。</p></div>
+  <div><h4>学习方法</h4><p>本阶段的很多结论来自“对照实验”：有无激活函数、不同初始化、不同优化器、不同 worker 数。先预测结果，再运行代码验证。</p></div>
+</div>
+
+<h2 id="code">配套代码</h2>
+<p>都在本阶段的 <a href="代码示例/">代码示例/</a> 目录下。<code>workers_timing.py</code> 用到多进程，请在命令行里运行（<code>python workers_timing.py</code>），不要在交互式环境里运行。</p>
+<table>
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="代码示例/linear_module.py">linear_module.py</a></td><td>1</td><td>nn.Linear 与手写公式、自定义 Module、参数登记规则、Sequential</td></tr>
+    <tr><td><a href="代码示例/activation_fit.py">activation_fit.py</a></td><td>1</td><td>有无激活函数的拟合对比</td></tr>
+    <tr><td><a href="代码示例/init_scale.py">init_scale.py</a></td><td>1</td><td>四种初始化下 10 层网络的信号尺度</td></tr>
+    <tr><td><a href="代码示例/save_load.py">save_load.py</a></td><td>1</td><td>state_dict 保存加载、train/eval 与 Dropout</td></tr>
+    <tr><td><a href="代码示例/loss_regression.py">loss_regression.py</a></td><td>2</td><td>离群点下 MSE、L1、Huber 的拟合结果</td></tr>
+    <tr><td><a href="代码示例/softmax_ce.py">softmax_ce.py</a></td><td>2</td><td>softmax、交叉熵、初始损失 ln C、常见错误</td></tr>
+    <tr><td><a href="代码示例/optim_compare.py">optim_compare.py</a></td><td>2</td><td>SGD、动量、Adam 在狭长山谷上的收敛速度</td></tr>
+    <tr><td><a href="代码示例/lr_schedules.py">lr_schedules.py</a></td><td>2</td><td>三种学习率调度曲线</td></tr>
+    <tr><td><a href="代码示例/dataset_loader.py">dataset_loader.py</a></td><td>3</td><td>Dataset、DataLoader 打乱分批、补齐与掩码、数据集划分</td></tr>
+    <tr><td><a href="代码示例/transforms_demo.py">transforms_demo.py</a></td><td>3</td><td>transforms.v2 的训练与测试变换、归一化</td></tr>
+    <tr><td><a href="代码示例/workers_timing.py">workers_timing.py</a></td><td>3</td><td>num_workers 对加载速度的影响</td></tr>
+  </tbody>
+</table>
+
+<h2 id="extras">学完之后</h2>
+<p>你已经有了全部零件。阶段 03 第 1 章会把它们组装成标准的训练循环，加上验证、指标和曲线；之后再处理过拟合、复现和迁移学习。</p>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ch = n => "chapter-0" + n + ".html";
+  V.diagram("#course-map", { w: 860, h: 250,
+    groups: [{ x: 10, y: 14, w: 840, h: 226, label: "一次训练步" }],
+    nodes: [
+      { id: "d", x: 105, y: 130, w: 160, h: 64, label: "3 数据管道", sub: "Dataset · DataLoader", href: ch(3), cls: "accent" },
+      { id: "m", x: 340, y: 130, w: 160, h: 64, label: "1 nn.Module", sub: "前向：model(x)", href: ch(1), cls: "accent" },
+      { id: "l", x: 580, y: 72, w: 160, h: 56, label: "2 损失函数", sub: "loss_fn(pred, y)", href: ch(2), cls: "accent" },
+      { id: "o", x: 580, y: 192, w: 160, h: 56, label: "2 优化器", sub: "zero_grad · step", href: ch(2), cls: "accent" },
+      { id: "b", x: 785, y: 132, w: 100, h: 50, label: "backward", sub: "阶段 01", cls: "ghost" }
+    ],
+    edges: [{ a: "d", b: "m", label: "一批 x", ly: -12 }, { a: "m", b: "l", label: "pred", ly: -12 }, { a: "l", b: "b" }, { a: "b", b: "o", label: "梯度", lx: 22, ly: 4 }, { a: "o", b: "m", dash: true, label: "更新参数", ly: 20, lx: -10 }]
+  });
+});
+</script>
+</body>
+</html>

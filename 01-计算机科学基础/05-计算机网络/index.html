@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>计算机网络 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="05">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">课程 05 · 数据与通信</p>
+  <h1>计算机网络</h1>
+  <p class="lead">在浏览器里输入一个网址，不到一秒，页面就从千里之外的服务器来到你的屏幕上。这背后是一层层协议的接力：每一层只解决一个问题，又依赖下一层提供的服务。这门课跟着一个请求<b>自顶向下</b>地走一遍——应用层、传输层、网络层、链路层——最后看怎样让通信安全，以及出了问题怎样排查。</p>
+</header>
+
+<h2 id="map">课程地图</h2>
+<p>第 1 章是全景：网络由什么组成、时延从哪里来、为什么要分层。第 2 至 5 章各讲一层，从离你最近的应用层开始，一路向下到局域网里的一跳；每往下一层，问题都更“底层”，但也更接近数据真正的传输方式。第 6 章回到实践：用密码学在不可信的网络上建立安全连接，以及写网络程序时必须面对的超时、重试与排障。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">一个请求经过的各层</p>
+  <p class="viz-hint">点击方框进入对应章节。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>「程序设计」（会写 Python）；「操作系统」第 5 章的文件描述符与 I/O 模型——套接字也是文件描述符。二进制与十六进制（「计算机组成原理」第 1 章）在讲 IP 地址时会用到。</p></div>
+  <div><h4>学习环境</h4><p>浏览器的开发者工具（Network 面板）是最好的网络实验室。命令行工具 <code>ping</code>、<code>traceroute</code> / <code>tracert</code>、<code>nslookup</code> / <code>dig</code>、<code>curl -v</code> 在各系统上都能用；有兴趣可以装 Wireshark 抓包。</p></div>
+  <div><h4>学习方法</h4><p>每学一个协议，先问它解决什么问题、依赖下一层提供什么；再在交互模型里看它怎样应对丢包、乱序和拥塞；最后用工具在真实网络上观察它。</p></div>
+</div>
+
+<h2 id="extras">配套资源</h2>
+<ul class="resources">
+  <li><a href="代码示例/README.md">代码示例/</a> <span class="muted">— 本课程的 Python 小实验：HTTP 报文、DNS 缓存、序号与确认、子网与最长前缀匹配、重试与幂等……每章末尾列出对应文件</span></li>
+  <li><b>推荐教材</b> <span class="muted">— 《计算机网络：自顶向下方法》（Kurose &amp; Ross，本课程的结构即来自此书）；《TCP/IP 详解 卷 1》（Stevens）用于查阅协议细节；Julia Evans 的网络系列漫画适合入门。</span></li>
+</ul>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ch = n => "chapter-0" + n + ".html";
+  V.diagram("#course-map", { w: 800, h: 340,
+    groups: [{ x: 230, y: 10, w: 330, h: 320, label: "协议栈（第 2–5 章，自顶向下）" }],
+    nodes: [
+      { id: "1", x: 110, y: 170, w: 180, h: 70, label: "1 网络全景与分层", sub: "时延 · 吞吐 · 封装", href: ch(1), cls: "accent" },
+      { id: "2", x: 395, y: 62, w: 280, h: 52, label: "2 应用层：HTTP 与 DNS", sub: "报文 · 缓存 · 名字解析", href: ch(2), cls: "accent" },
+      { id: "3", x: 395, y: 134, w: 280, h: 52, label: "3 传输层：TCP 与 UDP", sub: "可靠传输 · 窗口 · 拥塞控制", href: ch(3), cls: "accent" },
+      { id: "4", x: 395, y: 206, w: 280, h: 52, label: "4 网络层：IP 与路由", sub: "地址 · 转发 · 路由算法", href: ch(4), cls: "accent" },
+      { id: "5", x: 395, y: 278, w: 280, h: 52, label: "5 链路层：局域网里的一跳", sub: "以太网 · ARP · 交换机", href: ch(5), cls: "accent" },
+      { id: "6", x: 690, y: 170, w: 180, h: 70, label: "6 安全与实践", sub: "TLS · 排障 · 重试", href: ch(6), cls: "accent" }
+    ],
+    edges: [{ a: "1", b: "2", curve: -20 }, { a: "2", b: "3" }, { a: "3", b: "4" }, { a: "4", b: "5" }, { a: "3", b: "6", dash: true }, { a: "2", b: "6", dash: true }]
+  });
+});
+</script>
+</body>
+</html>

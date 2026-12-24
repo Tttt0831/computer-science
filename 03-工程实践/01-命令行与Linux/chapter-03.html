@@ -1,0 +1,807 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 3 章 写可靠的脚本 · 命令行与 Linux · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="01" data-chapter="3">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">命令行与 Linux · 第 3 章</p>
+  <h1>写可靠的脚本</h1>
+  <p class="lead">一串命令敲到第二遍，就该把它写成脚本。脚本会在各种时刻出问题：中间某条命令失败了、参数给错了、写文件写到一半进程被杀了、失败以后重跑一遍把数据弄重复了、要访问的服务恰好在重启。本章先把一行命令一步步改成一个像样的实验脚本，再逐个处理这几种失败，每一种都在本机实测：失败时会留下什么，怎样写才能让重跑一次就恢复。</p>
+  <p class="question"><b>核心问题</b>脚本总会在某个时刻失败。怎样写，才能让失败被及时发现、不留下坏数据，并且重跑一次就能恢复？</p>
+  <div class="chips"><span class="chip">约 80 分钟</span><span class="chip">6 节</span><span class="chip">交互：脚本的演进 · 出错以后 · 配置从哪来 · 在哪一刻被杀 · 失败后重跑 · 重试的波峰</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>从一行命令到一个脚本</h2>
+<div class="key">两种情况该写脚本：同一串命令要<b>重复</b>运行；或者一个结果需要说清楚<b>它是怎么来的</b>。脚本是一份可以重复执行的记录。写的时候从最简单的版本开始，每遇到一个具体的问题，再加上解决它的那几行。</div>
+<p>脚本的第一行 <code>#!/usr/bin/env bash</code> 叫 shebang，告诉系统用哪个程序来解释这个文件。有了它，并且 <code>chmod +x run.sh</code> 加上执行权限以后，就可以 <code>./run.sh</code> 直接运行；也可以不管这些，写 <code>bash run.sh</code>。<code>#</code> 后面是注释，写给几个月后的自己看：这个脚本做什么、怎么用。</p>
+<p>下面是一个实验脚本的演进过程。起点是 shell 历史记录里的一行命令，终点是代码示例里的 run_experiment.sh。每一版只解决上一版暴露出的一个问题。</p>
+<div class="viz" id="viz-evo">
+  <p class="viz-title">脚本的演进</p>
+  <p class="viz-hint">逐版播放。橙色底的是这一版新加或改动的行，下方说明这一版解决了什么问题、还剩什么问题。</p>
+</div>
+<p>注意 v4 里的 <code>HERE</code>：它取的是脚本自己所在的目录。上一章说过，相对路径是相对于当前目录的；有了 HERE，在任何目录下运行这个脚本，都能找到和它放在一起的 train_cli.py。</p>
+<div class="tip">bash 适合把命令和文件串起来。当脚本里开始出现复杂的条件判断、数组和字典、算术，或者长到一两屏以上，就该改用 Python，需要调用命令时用 <code>subprocess.run</code>。不管写多短的 shell 脚本，都可以先用 <a href="https://www.shellcheck.net/" target="_blank" rel="noopener">ShellCheck</a> 检查一遍：忘了加引号、变量没定义这类错误，它大多能直接指出来。</div>
+</section>
+
+<section class="sec">
+<h2>出错就停</h2>
+<div class="key">bash 默认<b>遇到错误继续执行下一行</b>，整个脚本的退出码只是最后一条命令的。三个选项改变这一点：<code>set -e</code> 任何一条命令失败就停；<code>set -u</code> 用到没有定义的变量就停；<code>set -o pipefail</code> 管道里任何一级失败，整个管道就算失败。三个合起来写成 <code>set -euo pipefail</code>，放在每个脚本的开头。</div>
+<p>strict_mode.sh 在临时目录里放了一个会失败的 train.py（打印一行，然后以“显存不足”退出），再用几个小脚本去调用它：</p>
+<pre data-lang="out" data-title="strict_mode.sh 的输出（第 1、2 部分）">1) 默认：出错了也接着跑
+$ cat v1.sh
+cd data_typo                     # 目录名打错了
+python train.py                  # 训练失败
+echo "训练完成，开始评测"
+$ bash v1.sh; echo "退出码 $?"
+v1.sh: line 1: cd: data_typo: No such file or directory
+训练中……
+错误：显存不足
+训练完成，开始评测
+退出码 0
+
+2) set -e：哪一条失败就停在哪
+$ cat v2.sh
+set -e
+trap 'echo "第 $LINENO 行出错，脚本停止" &gt;&amp;2' ERR
+python train.py
+echo "训练完成，开始评测"
+$ bash v2.sh; echo "退出码 $?"
+训练中……
+错误：显存不足
+第 3 行出错，脚本停止
+退出码 1</pre>
+<p>第一个脚本里，目录名打错了，训练也失败了，脚本却照样打印“训练完成，开始评测”，退出码是 0。如果它是由调度系统或者持续集成调用的，它们只看退出码，会以为一切正常。加上 <code>set -e</code> 以后，脚本停在失败的那一行，退出码 1。<code>trap '…' ERR</code> 指定出错时执行的命令，<code>$LINENO</code> 是出错的行号。</p>
+<pre data-lang="out" data-title="strict_mode.sh 的输出（第 3、4 部分）">3) pipefail：管道里任何一级失败都算失败
+$ cat v3.sh
+set -e
+python train.py 2&gt;&amp;1 | tee train.log
+echo "管道的退出码是 tee 的，训练失败被吞掉了"
+set -o pipefail
+python train.py 2&gt;&amp;1 | tee train.log
+echo "这一行不会出现"
+$ bash v3.sh; echo "退出码 $?"
+训练中……
+错误：显存不足
+管道的退出码是 tee 的，训练失败被吞掉了
+训练中……
+错误：显存不足
+退出码 1
+
+4) set -u：用到没有定义的变量就停
+$ cat v4.sh
+OUT_DIR=runs/exp1
+echo rm -rf "$OUTDIR/"            # 变量名少了下划线
+set -u
+echo rm -rf "$OUTDIR/"
+$ bash v4.sh; echo "退出码 $?"
+rm -rf /
+v4.sh: line 4: OUTDIR: unbound variable
+退出码 1</pre>
+<p>第 3 部分是训练脚本里最常见的写法：<code>python train.py | tee train.log</code>，让输出同时出现在屏幕上和日志里。管道的退出码默认是<b>最后一级</b>的，也就是 tee 的；tee 总是成功，于是训练失败被吞掉了，连 <code>set -e</code> 也发现不了。加上 pipefail 才能停下来。第 4 部分里，变量名少了一个下划线，<code>$OUTDIR</code> 展开成空字符串，<code>rm -rf "$OUTDIR/"</code> 就成了 <code>rm -rf /</code>（这里只是 echo，没有真的执行）。<code>set -u</code> 让它在展开时就停下。确实可能没设置的变量，用 <code>${OUT_DIR:-runs}</code> 给默认值，或者用 <code>${OUT_DIR:?请设置 OUT_DIR}</code> 带一句说明退出。</p>
+<div class="viz" id="viz-strict">
+  <p class="viz-title">出错以后</p>
+  <p class="viz-hint">打开或关掉三个选项，看这个脚本执行到哪一行停下、输出什么、退出码是多少。八种组合都在本机实测过（rm 换成了 echo）。灰色的行没有执行；橙色是出了问题却没停下的行；红色是脚本停下的地方。</p>
+</div>
+<p><code>set -e</code> 也有例外。在 <code>if</code>、<code>while</code> 的条件里，在 <code>&amp;&amp;</code>、<code>||</code> 的左边，命令失败不会让脚本停下，因为脚本本来就要根据它的成败做判断。另一个常见的坑是 grep：没有找到匹配时它的退出码是 1，在 <code>set -e</code> 下会让脚本悄悄退出。</p>
+<pre data-lang="out" data-title="strict_mode.sh 的输出（第 5 部分）">5) set -e 的两个例外
+$ cat v5.sh
+set -euo pipefail
+check() { false; echo "check 里 false 之后还在执行"; }
+if check; then echo "if 认为 check 成功了"; fi
+n=$(grep -c ERROR clean.log || true)
+echo "日志里有 $n 个 ERROR"
+n=$(grep -c ERROR clean.log)
+echo "这一行不会出现"
+$ bash v5.sh; echo "退出码 $?"
+check 里 false 之后还在执行
+if 认为 check 成功了
+日志里有 0 个 ERROR
+退出码 1</pre>
+<div class="warn">第 5 部分的前两行最容易让人困惑：check 函数里 <code>false</code> 之后的命令照样执行了，因为 check 是在 if 的条件里被调用的，<b>它内部的 set -e 也一起失效了</b>。所以不要指望 set -e 替你检查函数内部的每一步；要检查某条命令是否成功，就明确写出来：<code>cmd || { echo "cmd 失败" &gt;&amp;2; exit 1; }</code>。</div>
+</section>
+
+<section class="sec">
+<h2>参数与帮助信息</h2>
+<div class="key">一个好用的命令行程序：<code>-h</code> 或 <code>--help</code> 打印用法；参数给错时，把错误和用法写到<b>标准错误</b>，以非 0 的退出码结束（惯例是 2）；每个设置都有合理的默认值，又可以被覆盖。</div>
+<p>Python 程序用标准库的 argparse 定义参数，帮助信息、类型检查和出错时的提示都是它生成的。train_cli.py 是一个假装训练的程序，有学习率、轮数、批大小和输出目录四个设置：</p>
+<pre data-lang="out" data-title="cli_demo.sh 的输出（第 1 部分）">1) 帮助信息和参数检查
+$ python train_cli.py --help
+usage: train_cli.py [-h] [--config FILE] [--lr LR] [--epochs EPOCHS]
+                    [--batch-size N] [--out DIR] [--dry-run] [--fail-at EPOCH]
+
+训练一个（假的）模型，把指标写进 输出目录/metrics.json。
+
+options:
+  -h, --help       show this help message and exit
+  --config FILE    JSON 配置文件
+  --lr LR          学习率，默认 0.001
+  --epochs EPOCHS  训练轮数，默认 3
+  --batch-size N   批大小，默认 64
+  --out DIR        输出目录，默认 runs/default
+  --dry-run        只打印最终配置，不训练
+  --fail-at EPOCH  （演示用）在这一轮出错
+
+例子：python train_cli.py --lr 0.01 --epochs 5 --out runs/exp1
+$ python train_cli.py --lr abc; echo "退出码 $?"
+usage: train_cli.py [-h] [--config FILE] [--lr LR] [--epochs EPOCHS]
+                    [--batch-size N] [--out DIR] [--dry-run] [--fail-at EPOCH]
+train_cli.py: error: argument --lr: invalid float value: 'abc'
+退出码 2
+$ python train_cli.py --lr -1; echo "退出码 $?"
+train_cli.py: 错误：学习率必须大于 0，收到 -1.0
+退出码 1</pre>
+<p><code>--lr abc</code> 不是浮点数，argparse 打印用法和错误，退出码 2，程序还没开始就停了。<code>--lr -1</code> 类型对了，值却不合理，这一类检查 argparse 管不了，要自己写。越早发现参数错误越好：训练跑了三个小时才因为输出目录不存在而崩溃，是很常见也很可惜的事。</p>
+<p>同一个设置往往有好几个来源。train_cli.py 按这个顺序合并，后面的覆盖前面的：代码里的默认值、<code>--config</code> 指定的 JSON 配置文件、<code>TRAIN_</code> 开头的环境变量、命令行参数。<code>--dry-run</code> 只打印合并后的结果，并注明每个值来自哪里：</p>
+<pre data-lang="out" data-title="cli_demo.sh 的输出（第 2 部分）">2) 同一个设置的四个来源
+$ python train_cli.py --dry-run
+  lr         = 0.001          ← 默认值
+  epochs     = 3              ← 默认值
+  batch_size = 64             ← 默认值
+  out        = runs/default   ← 默认值
+$ cat exp.json
+{"lr": 0.01, "epochs": 10}
+$ python train_cli.py --config exp.json --dry-run
+  lr         = 0.01           ← 配置文件
+  epochs     = 10             ← 配置文件
+  batch_size = 64             ← 默认值
+  out        = runs/default   ← 默认值
+$ TRAIN_EPOCHS=20 python train_cli.py --config exp.json --dry-run
+  lr         = 0.01           ← 配置文件
+  epochs     = 20             ← 环境变量
+  batch_size = 64             ← 默认值
+  out        = runs/default   ← 默认值
+$ TRAIN_EPOCHS=20 python train_cli.py --config exp.json --epochs 5 --dry-run
+  lr         = 0.01           ← 配置文件
+  epochs     = 5              ← 命令行
+  batch_size = 64             ← 默认值
+  out        = runs/default   ← 默认值</pre>
+<div class="viz" id="viz-cfg">
+  <p class="viz-title">配置从哪来</p>
+  <p class="viz-hint">四层来源，越往上优先级越高。点按钮打开或关掉某一层（默认值总是在），最下面一行是程序最终用的配置。数值和上面的实测输出一致。</p>
+</div>
+<p>配置文件适合放一组固定的实验设置，命令行适合临时改一两个值，环境变量适合放随机器而变的东西（数据放在哪、用哪块 GPU）。来源越多，越要记下<b>最终</b>用的是什么：最好把合并后的配置原样存进结果目录。</p>
+<p>bash 脚本用 <code>getopts</code> 解析短选项。run_experiment.sh 接受 <code>-n</code> 实验名和 <code>-r</code> 结果目录，<code>--</code> 之后的参数原样交给 train_cli.py：</p>
+<pre data-lang="out" data-title="cli_demo.sh 的输出（第 3、4 部分）">3) 把命令收进脚本：run_experiment.sh
+$ bash run_experiment.sh -h
+用法：run_experiment.sh [-n 名字] [-r 结果目录] [-h] [-- 传给 train_cli.py 的参数]
+  -n 名字    实验名，默认 exp
+  -r 目录    结果放在哪，默认 runs
+  -h         显示这段帮助
+例子：run_experiment.sh -n lr01 -- --lr 0.1 --epochs 5
+$ bash run_experiment.sh -x; echo "退出码 $?"
+run_experiment.sh: illegal option -- x
+用法：run_experiment.sh [-n 名字] [-r 结果目录] [-h] [-- 传给 train_cli.py 的参数]
+  -n 名字    实验名，默认 exp
+  -r 目录    结果放在哪，默认 runs
+  -h         显示这段帮助
+例子：run_experiment.sh -n lr01 -- --lr 0.1 --epochs 5
+退出码 2
+$ bash run_experiment.sh -n lr01 -- --lr 0.01 --epochs 2
+[04:29:46] 实验目录 runs/20261224-042946-lr01
+  lr         = 0.01           ← 命令行
+  epochs     = 2              ← 命令行
+  batch_size = 64             ← 默认值
+  out        = runs/20261224-042946-lr01 ← 命令行
+epoch 1/2  loss 2.004
+epoch 2/2  loss 1.562
+完成，指标写在 runs/20261224-042946-lr01/metrics.json
+[04:29:47] 完成，结果在 runs/20261224-042946-lr01/metrics.json
+$ ls runs/*lr01
+args.txt
+commit.txt
+metrics.json
+train.log
+$ cat runs/*lr01/metrics.json; echo
+{"epoch": 2, "loss": 1.5623}
+
+4) 失败的时候
+$ bash run_experiment.sh -n bad -- --epochs 3 --fail-at 2; echo "退出码 $?"
+[04:29:48] 实验目录 runs/20261224-042948-bad
+  lr         = 0.001          ← 默认值
+  epochs     = 3              ← 命令行
+  batch_size = 64             ← 默认值
+  out        = runs/20261224-042948-bad ← 命令行
+epoch 1/3  loss 2.532
+错误：第 2 轮出现 NaN，停止训练
+[04:29:48] 失败（退出码 1），日志在 runs/20261224-042948-bad/train.log
+退出码 1
+$ ls runs
+20261224-042946-lr01
+20261224-042948-bad
+$ cat runs/*bad/metrics.json; echo
+{"epoch": 1, "loss": 2.532}</pre>
+<p>失败的那次实验，目录、参数、日志都留下了，ERR 陷阱报告了日志在哪。metrics.json 停在第 1 轮，而且是一个<b>完整</b>的 JSON 文件：train_cli.py 每轮都用下一节的原子写入保存它。</p>
+</section>
+
+<section class="sec">
+<h2>原子写入：要么全有，要么全无</h2>
+<div class="key">写文件不是一瞬间完成的：先把文件清空（或者新建），再一块一块写进去。中途进程被杀、机器断电、磁盘写满，留下的就是半个文件，而旧的那份已经没了。<b>原子写入</b>：先写到同一个目录里的临时文件，写完再用 <code>os.replace</code>（shell 里是 <code>mv</code>）一步换上去。同一个文件系统内的改名是原子的，任何时刻读到的，要么是完整的旧文件，要么是完整的新文件。</div>
+<p>上一章的 fake_train.py 用 <code>write_text</code> 直接写检查点。atomic_write.py 检验这样做的风险：子进程像训练一样循环“算 50 毫秒、存一个 32 MiB 的检查点”，父进程在 0.2 到 0.6 秒之间的随机时刻把它强行杀掉，然后检查磁盘上的文件是否完整。三种保存方式：</p>
+<pre data-lang="py" data-title="atomic_write.py：三种保存方式">def save_direct(path, data):
+    with open(path, "wb") as f:             # 打开的这一刻，旧文件就被清空了
+        for i in range(0, len(data), CHUNK):
+            f.write(data[i:i + CHUNK])
+
+def replace(tmp, path, tries=100):
+    """os.replace 一步换掉旧文件。Windows 上目标文件可能正被杀毒软件扫描、
+    暂时打不开，这时等 20 毫秒再试。返回重试了几次。"""
+    for i in range(tries):
+        try:
+            os.replace(tmp, path)
+            return i
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(0.02)
+
+def save_atomic(path, data, fsync=False):
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "wb") as f:
+        for i in range(0, len(data), CHUNK):
+            f.write(data[i:i + CHUNK])
+        if fsync:
+            f.flush()
+            os.fsync(f.fileno())            # 等数据真的写到磁盘上（防断电，很慢）
+    return replace(tmp, path)               # 要么还是旧文件，要么是完整的新文件</pre>
+<pre data-lang="out" data-title="atomic_write.py 的输出">1) 检查点 32 MiB，每算 50 毫秒存一次；在随机时刻强行结束，各试 40 次
+直接写：完整 33，损坏 7，不存在 0
+  共存了 176 次，每次（中位数）：写入 19.1 毫秒；一轮“算+存” 81 毫秒
+  例：第 310 毫秒被杀，版本 4 只写了 9%
+  例：第 471 毫秒被杀，版本 6 只写了 19%
+  例：第 557 毫秒被杀，版本 7 只写了 34%
+原子写：完整 40，损坏 0，不存在 0；留下 .tmp 27 次
+  共存了 59 次，每次（中位数）：写入 18.5 + replace 4.8 毫秒
+  其中 13 次 replace 遇到文件被占用，等一会儿再试，最多试了 12 次
+原子写+fsync：完整 40，损坏 0，不存在 0；留下 .tmp 32 次
+  共存了 55 次，每次（中位数）：写入 19.0 + fsync 27.6 + replace 5.0 毫秒
+  其中 12 次 replace 遇到文件被占用，等一会儿再试，最多试了 12 次</pre>
+<p>直接写的 40 次里坏了 7 次。这个比例可以估算：一轮“算+存”约 81 毫秒，其中写文件占 19.1 毫秒，随机时刻落在写文件期间的概率约 24%，40 次里约 9.4 次，实测 7 次。损坏的文件只写了一部分，旧版本也已经被清空，重启以后无从恢复。原子写的 80 次全部完整。它们留下的 .tmp 是被杀时正在写的临时文件，不影响正式文件，下次保存会覆盖它，也可以在程序启动时清理掉。</p>
+<div class="viz" id="viz-atomic">
+  <p class="viz-title">在哪一刻被杀</p>
+  <p class="viz-hint">时间轴是三种方式各自的“算一会儿、存一次”的循环，各段长度是上面实测的中位数。拖动滑块选择进程被杀的时刻，下面的表是此刻磁盘上的样子。最下面的点是 120 次实测：绿色完整，红色损坏，鼠标停在点上看详情。</p>
+</div>
+<div class="note" data-label="本机的情况">输出里有十几次 replace 遇到“文件被占用”。在 Windows 上，杀毒软件会扫描刚写完的文件，扫描期间别的程序不能替换它，<code>os.replace</code> 抛出 PermissionError。replace 函数遇到这种情况等 20 毫秒再试（这正是第 6 节的重试），最多试了 12 次就成功了。在 Linux 上，目标文件被别的进程打开着也可以替换，不会碰到这个问题。</div>
+<p>fsync 管的是另一种失败。进程被杀时，已经交给操作系统的数据还在内存缓存里，系统会把它写到磁盘上，所以对付进程被杀不需要 fsync，上面的“原子写”同样一次都没坏。<b>断电或者系统崩溃</b>时缓存里的数据会丢，这时就要在换名之前调用 fsync，确认数据已经在磁盘上；Linux 上严格来说还要对所在的目录也做一次 fsync，才能保证改名本身被记录下来。本机写 32 MiB 时 fsync 要 27.6 毫秒，比写入本身还长，要不要用，取决于你要防的是哪一种失败。</p>
+<div class="tip"><code>torch.save</code> 本身不做这些。保存检查点时写成 <code>torch.save(state, tmp)</code> 再 <code>os.replace(tmp, path)</code>，临时文件和正式文件放在同一个目录里（跨文件系统的改名不是原子的）。更稳妥的做法是保留最近的两三个检查点，而不是一直覆盖同一个：万一最新的那个有问题，还能退回上一个。</div>
+</section>
+
+<section class="sec">
+<h2>幂等：重跑不出错</h2>
+<div class="key">一个操作做一次和做很多次效果相同，就说它是<b>幂等</b>的。失败以后重跑是最常用的恢复办法，所以脚本的每一步都应该可以放心地重做：已经做完的不重复做，做了一半的从头再做一遍，结果都一样。</div>
+<p>数据准备脚本是重跑最多的一类。prepare_naive.sh 有四步：下载、解压、建索引、统计。idempotent_demo.sh 让它第一次运行时在第 3 步写到第 3 个文件时失败（模拟网络中断），然后重跑：</p>
+<pre data-lang="out" data-title="idempotent_demo.sh 的输出（第 1、2 部分）">1) 朴素写法：mkdir 和 &gt;&gt;
+第 1 次运行
+  1 下载
+  2 解压
+  3 建索引
+  网络中断，退出
+  （退出码 1）
+第 2 次运行
+  1 下载
+mkdir: cannot create directory 'downloads': File exists
+  （退出码 1）
+
+2) 只把 mkdir 换成 mkdir -p
+第 1 次运行
+  1 下载
+  2 解压
+  3 建索引
+  网络中断，退出
+  （退出码 1）
+第 2 次运行
+  1 下载
+  2 解压
+  3 建索引
+  4 统计：索引里有 5 个文件
+  （退出码 0）
+$ cat index.txt
+data/a.csv
+data/b.csv
+data/a.csv
+data/b.csv
+data/c.csv</pre>
+<p>朴素写法重跑时，<code>mkdir</code> 因为目录已经存在而报错。只把它换成 <code>mkdir -p</code>，错误消失了，问题却更糟：建索引用的是 <code>&gt;&gt;</code> 追加，第一次失败前写进去的两行还在，重跑又写了三行，索引里有 5 个文件，其中两个是重复的。<b>报错的问题容易发现，悄悄出错的问题要很久以后才会暴露</b>，比如训练集里混进了重复的样本。</p>
+<p>常见操作的幂等写法：</p>
+<table>
+  <thead><tr><th>不幂等</th><th>重跑时</th><th>幂等的写法</th></tr></thead>
+  <tbody>
+    <tr><td><code>mkdir out</code></td><td>报错：目录已存在</td><td><code>mkdir -p out</code></td></tr>
+    <tr><td><code>echo "$f" &gt;&gt; list.txt</code></td><td>内容重复</td><td>先写临时文件，写完 <code>mv</code> 过去（整体重写，不追加）</td></tr>
+    <tr><td><code>rm old.log</code></td><td>报错：文件不存在</td><td><code>rm -f old.log</code></td></tr>
+    <tr><td><code>ln -s data/v2 data/latest</code></td><td>报错：链接已存在</td><td><code>ln -sfn data/v2 data/latest</code></td></tr>
+    <tr><td><code>git clone URL repo</code></td><td>报错：目录不为空</td><td><code>[ -d repo ] || git clone URL repo</code></td></tr>
+    <tr><td>下载一个大文件</td><td>从头再下一遍</td><td>文件已在且校验和正确就跳过</td></tr>
+  </tbody>
+</table>
+<p>prepare.sh 是幂等的写法。每一步都改成可以重做的（<code>mkdir -p</code>、写临时文件再 mv），再用一个 step 函数包起来：做过的步骤跳过，<b>成功做完才打上标记</b>：</p>
+<pre data-lang="sh" data-title="prepare.sh">step() {   # step 名字 函数：做过就跳过；成功做完才打上标记
+  if [ -f ".done/$1" ]; then echo "  $1：已完成，跳过"; return 0; fi
+  echo "  $1"
+  "$2"
+  touch ".done/$1"
+}
+
+download() { mkdir -p downloads; cp remote/*.csv downloads/; }
+unpack()   { mkdir -p data; cp downloads/*.csv data/; }
+build_index() {
+  local n=0
+  : &gt; index.tmp                              # 每次从空文件开始，写完再换上去
+  for f in data/*.csv; do
+    n=$((n + 1))
+    if [ "$n" = 3 ] &amp;&amp; [ -f FAIL_ONCE ]; then
+      rm FAIL_ONCE; echo "  网络中断，退出" &gt;&amp;2; exit 1
+    fi
+    echo "$f" &gt;&gt; index.tmp
+  done
+  mv index.tmp index.txt
+}
+stats() { echo "  索引里有 $(wc -l &lt; index.txt) 个文件"; }
+
+mkdir -p .done
+step "1 下载" download
+step "2 解压" unpack
+step "3 建索引" build_index
+step "4 统计" stats</pre>
+<pre data-lang="out" data-title="idempotent_demo.sh 的输出（第 3 部分）">3) 幂等写法：每一步可以重做，做完打标记
+第 1 次运行
+  1 下载
+  2 解压
+  3 建索引
+  网络中断，退出
+  （退出码 1）
+$ ls .done
+1 下载
+2 解压
+第 2 次运行
+  1 下载：已完成，跳过
+  2 解压：已完成，跳过
+  3 建索引
+  4 统计
+  索引里有 3 个文件
+  （退出码 0）
+第 3 次运行
+  1 下载：已完成，跳过
+  2 解压：已完成，跳过
+  3 建索引：已完成，跳过
+  4 统计：已完成，跳过
+  （退出码 0）
+$ cat index.txt
+data/a.csv
+data/b.csv
+data/c.csv</pre>
+<div class="viz" id="viz-idem">
+  <p class="viz-title">失败后重跑</p>
+  <p class="viz-hint">三种写法各运行几次，第一次都在第 3 步失败。每一格是一次运行里的一步：绿色做完，红色失败，橙色做了但结果有问题，灰色跳过，虚线框没有执行到。右边是那次运行结束后 index.txt 的内容。</p>
+</div>
+<div class="warn">完成标记只记得“做过”，不记得“用什么做的”。远端的数据更新了、处理的参数改了，标记还在，这一步就会被错误地跳过。要么在输入变化时删掉对应的标记（全部重做就是 <code>rm -rf .done</code>），要么把输入的校验和写进标记里，对不上就重做。make、DVC 这类工具做的就是这件事，课程 03 会用到。</div>
+</section>
+
+<section class="sec">
+<h2>重试与退避</h2>
+<div class="key">网络抖动、服务重启、被限流，这类<b>临时性</b>的错误，等一会儿再试往往就好了。重试要注意三点：只重试临时性的错误；等待时间按指数增长，并且加上随机抖动；设上限，次数或者总时间到了就放弃，把错误报出来。只有<b>幂等</b>的操作才能放心重试。</div>
+<p>retry_backoff.py 里的重试装饰器：第 k 次失败以后，在 0 到 <code>min(cap, base·2<sup>k-1</sup>)</code> 秒之间随机等一段时间。</p>
+<pre data-lang="py" data-title="retry_backoff.py：重试装饰器">def retry(tries=5, base=0.1, cap=2.0,
+          on=(ConnectionError, TimeoutError), rng=random):
+    """最多试 tries 次。第 k 次失败后等 uniform(0, min(cap, base·2^(k-1))) 秒。
+    只有 on 里列出的（临时性的）错误才重试，其他错误直接抛出。"""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            for attempt in range(1, tries + 1):
+                try:
+                    return fn(*args, **kwargs)
+                except on as e:
+                    if attempt == tries:
+                        raise
+                    delay = rng.uniform(0, min(cap, base * 2 ** (attempt - 1)))
+                    print(f"  第 {attempt} 次失败：{e}；等 {delay:.2f} 秒再试")
+                    time.sleep(delay)
+        return wrapper
+    return deco</pre>
+<pre data-lang="out" data-title="retry_backoff.py 的输出（第 1 部分）">1) 重试装饰器
+download()
+  第 1 次失败：连接被重置；等 0.01 秒再试
+  第 2 次失败：连接被重置；等 0.17 秒再试
+  第 3 次失败：连接被重置；等 0.31 秒再试
+  成功：下载完成（用时 0.49 秒）
+load_config()
+  放弃：ValueError: 配置文件格式错误（用时 0.00 秒）
+always_down()
+  第 1 次失败：服务无响应；等 0.03 秒再试
+  第 2 次失败：服务无响应；等 0.10 秒再试
+  第 3 次失败：服务无响应；等 0.18 秒再试
+  放弃：TimeoutError: 服务无响应（用时 0.31 秒）</pre>
+<p>download 前三次连接被重置，第四次成功。load_config 抛出的 ValueError 不在重试的列表里，立刻报错：配置文件格式不对，再试多少次也不会变好，重试只会浪费时间，还把真正的问题藏起来。always_down 试满 4 次以后放弃，把最后一次的异常原样抛出。</p>
+<p>为什么要“指数”，为什么要“随机”？问题出在很多客户端同时重试的时候。第 2 部分模拟这样一个场景：100 个客户端在同一时刻请求一个刚出故障的服务。服务每 0.1 秒最多处理 20 个请求；超载时，多出来的请求也在占用资源（排队、超时），能成功处理的个数降到 20 × 20 / 负载。每个客户端最多坚持 30 秒。这是一个简化的模拟，比较三种策略：间隔 0.1 秒立刻重试；从 0.1 秒开始每次加倍、最长 5 秒的指数退避；在指数退避的基础上加随机抖动。</p>
+<pre data-lang="out" data-title="retry_backoff.py 的输出（第 2 部分）">2) 100 个客户端同时请求一个刚出故障的服务（每 0.1 秒最多处理 20 个），
+   每个客户端最多坚持 30 秒。每种情况模拟 20 次，取平均：
+故障持续 1 秒
+  策略            总请求  成功的客户端  每个成功发了  全部成功用时
+  立刻重试          1935         100.0       19.4 次        2.4 秒
+  指数退避          1010          32.0       31.6 次        做不到
+  指数退避+抖动      575         100.0        5.8 次        3.9 秒
+故障持续 3 秒
+  策略            总请求  成功的客户端  每个成功发了  全部成功用时
+  立刻重试          3935         100.0       39.4 次        4.4 秒
+  指数退避          1037          27.0       38.4 次        做不到
+  指数退避+抖动      746         100.0        7.5 次        7.5 秒
+故障持续 6 秒
+  策略            总请求  成功的客户端  每个成功发了  全部成功用时
+  立刻重试          6935         100.0       69.3 次        7.4 秒
+  指数退避          1059          22.0       48.1 次        做不到
+  指数退避+抖动      881         100.0        8.8 次       10.6 秒</pre>
+<div class="viz" id="viz-retry">
+  <p class="viz-title">重试的波峰</p>
+  <p class="viz-hint">一次模拟的前 30 秒。每根细柱是 0.1 秒里发出的请求数，其中蓝色的部分成功了；虚线是服务的容量 20，浅色区域是故障期间。切换故障持续的时间，比较三种策略。</p>
+</div>
+<p>三种策略各有各的问题。<b>立刻重试</b>在这个模型里对客户端自己最快，代价是故障期间每 0.1 秒都有 100 个请求打在服务上，故障 3 秒就发出了将近 4000 个请求，平均每个成功的请求发了 39 次。真实的服务被这么多请求压着，往往恢复不过来，或者刚恢复又被压垮，模拟里没有算这一层。<b>不加抖动的指数退避</b>最糟：所有客户端同时失败，等待的时间也完全一样，于是每一波都是 100 个请求同时到达，每一波都超载，30 秒里只有约四分之一成功。<b>加上抖动</b>以后，重试被打散到不同时刻，负载降到容量附近，总请求数最少，所有客户端都在几秒内成功。</p>
+<div class="tip">实际写代码时不必自己实现：Python 有 tenacity 库，<code>curl --retry</code>、<code>pip --retries</code>、云服务的官方 SDK 都内置了带抖动的指数退避。服务返回 429（请求太多）或 503（暂时不可用）并带有 Retry-After 头时，按它说的时间等。</div>
+</section>
+
+<section class="end" id="summary">
+<h2>本章小结</h2>
+<div class="summary-grid">
+  <div><b>脚本</b>同一串命令要重复运行、结果要说清来历时，写成脚本。从一行开始，遇到一个问题加一段：独立的结果目录、出错就停、参数和帮助、记录现场。</div>
+  <div><b>出错就停</b>set -euo pipefail 放在开头。只开 -e 不够，管道的失败会被最后一级吞掉。if 条件里、&amp;&amp; || 左边的命令不受 -e 管。</div>
+  <div><b>参数</b>-h 打印用法；参数错了写到标准错误，退出码 2。默认值 &lt; 配置文件 &lt; 环境变量 &lt; 命令行；把最终用的配置存下来。</div>
+  <div><b>原子写入</b>先写同目录的临时文件，再 os.replace 换上去。实测直接写被杀 40 次坏 7 次，原子写 0 次。防断电还要 fsync。</div>
+  <div><b>幂等</b>每一步都能安全重做：mkdir -p、rm -f、整体重写代替追加。成功后打完成标记，重跑时跳过；输入变了要让标记失效。</div>
+  <div><b>重试</b>只重试临时性错误和幂等的操作；指数退避加随机抖动，设上限。不加抖动时所有客户端步调一致，一波波地压垮服务。</div>
+</div>
+</section>
+
+<section class="end" id="exercises">
+<h2>练习</h2>
+<ol class="exercises">
+  <li>脚本里写着 <code>python train.py | tee train.log</code>，下一行 <code>echo $?</code> 打印 0，可训练明明失败了。为什么？给出两种能拿到 python 退出码的写法。 <span class="lvl e">基础</span>
+    <details><summary>查看解答</summary><p>管道的退出码默认是最后一级 tee 的，tee 成功了，所以是 0。第一种：脚本开头 <code>set -o pipefail</code>，管道里任何一级失败，整个管道就返回那个非 0 的值。第二种：bash 把管道每一级的退出码存在数组 <code>PIPESTATUS</code> 里，紧接着管道写 <code>echo "${PIPESTATUS[0]}"</code> 就是 python 的退出码（要立刻读，下一条命令会覆盖它）。</p></details></li>
+  <li>把下面四条命令改成幂等的：<code>mkdir out</code>、<code>echo "a.csv" &gt;&gt; list.txt</code>、<code>ln -s data/v2 data/latest</code>、<code>rm old.log</code>。 <span class="lvl e">基础</span>
+    <details><summary>查看解答</summary><p><code>mkdir -p out</code>；把整个列表一次生成到临时文件再 <code>mv list.tmp list.txt</code>（或者追加前先 <code>grep -qx "a.csv" list.txt ||</code> 判断是否已有）；<code>ln -sfn data/v2 data/latest</code>（-f 覆盖已有的链接，-n 防止 latest 是指向目录的链接时把新链接建到那个目录里面去）；<code>rm -f old.log</code>。</p></details></li>
+  <li>run_experiment.sh 用精确到秒的时间戳给实验目录命名。在集群上同一秒提交了两个实验，会发生什么？怎样改？ <span class="lvl m">进阶</span>
+    <details><summary>查看解答</summary><p>如果两个实验名也相同，它们会用同一个目录，日志和 metrics.json 互相覆盖，而 <code>mkdir -p</code> 不会报错，问题被悄悄掩盖了。可以用 <code>RUN=$(mktemp -d "$ROOT/$(date +%Y%m%d-%H%M%S)-$NAME-XXXX")</code>，mktemp 保证生成一个之前不存在的新目录；或者在名字里加上进程号 <code>$$</code>、调度系统的作业编号。这里 <code>mkdir</code> 不加 -p 反而是对的：目录已经存在说明撞名了，就该报错。幂等不是处处都要。</p></details></li>
+  <li>把上一章 fake_train.py 的 save 函数改成原子写入。如果 SIGTERM 恰好在 os.replace 执行时到达，会有问题吗？如果是 kill -9 呢？ <span class="lvl m">进阶</span>
+    <details><summary>查看解答</summary><p><code>tmp = CKPT.with_name(CKPT.name + ".tmp"); tmp.write_text(json.dumps({"step": step})); os.replace(tmp, CKPT)</code>。SIGTERM 不会有问题：信号处理函数只设了一个标记，replace 照常完成，主循环之后再处理停止。kill -9 时进程立刻消失：如果 replace 还没执行，正式文件仍是完整的旧检查点，只多了一个 .tmp；如果已经执行，就是完整的新检查点。无论哪种情况，下次启动都能读到一个完整的检查点。</p></details></li>
+  <li>训练每个 epoch 结束时调用 <code>upload_metrics()</code>，它向一个服务发请求，服务在表里追加一行。你给它加上了 @retry。某次请求超时了，但其实服务已经收到并写入了那一行，只是回复在路上丢了。会发生什么？怎样改？ <span class="lvl h">挑战</span>
+    <details><summary>查看解答</summary><p>重试又发了一次，服务又追加一行，同一个 epoch 的指标出现两次：追加操作不是幂等的，超时时客户端无法知道服务到底有没有处理。办法是让这个操作变成幂等的：客户端为每次上报生成一个唯一的编号（比如“实验名 + epoch”），随请求一起发送；服务端以这个编号为键，已经存在就不再写入（或者覆盖成同样的值）。很多支付、消息接口都提供这样的“幂等键”，正是为了能安全地重试。</p></details></li>
+</ol>
+</section>
+
+<section class="end" id="more">
+<h2>配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/strict_mode.sh">strict_mode.sh</a> <span class="muted">— 默认行为与 set -e、pipefail、set -u，以及 set -e 的例外</span></li>
+  <li><a href="代码示例/train_cli.py">train_cli.py</a> <span class="muted">— 用 argparse 定义参数，四个来源的配置按优先级合并</span></li>
+  <li><a href="代码示例/run_experiment.sh">run_experiment.sh</a> <span class="muted">— 第 1 节演进的最后一版：实验目录、严格模式、参数、日志与现场记录</span></li>
+  <li><a href="代码示例/cli_demo.sh">cli_demo.sh</a> <span class="muted">— 把上面两个程序各种用法跑一遍</span></li>
+  <li><a href="代码示例/atomic_write.py">atomic_write.py</a> <span class="muted">— 在随机时刻杀掉正在保存检查点的进程，比较三种保存方式</span></li>
+  <li><a href="代码示例/prepare_naive.sh">prepare_naive.sh</a>、<a href="代码示例/prepare.sh">prepare.sh</a>、<a href="代码示例/idempotent_demo.sh">idempotent_demo.sh</a> <span class="muted">— 数据准备的朴素写法与幂等写法，失败后重跑</span></li>
+  <li><a href="代码示例/retry_backoff.py">retry_backoff.py</a> <span class="muted">— 重试装饰器，以及 100 个客户端同时重试的模拟</span></li>
+  <li><a href="https://www.gnu.org/software/bash/manual/html_node/The-Set-Builtin.html" target="_blank" rel="noopener">Bash 手册：The Set Builtin</a> <span class="muted">— set -e 的完整规则和所有例外</span></li>
+  <li><a href="https://google.github.io/styleguide/shellguide.html" target="_blank" rel="noopener">Google Shell Style Guide</a> <span class="muted">— 什么时候用 shell、怎样写得清楚</span></li>
+  <li><a href="https://danluu.com/file-consistency/" target="_blank" rel="noopener">Dan Luu：Files are hard</a> <span class="muted">— 把数据安全地写到磁盘上为什么这么难</span></li>
+  <li><a href="https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/" target="_blank" rel="noopener">AWS：Exponential Backoff And Jitter</a> <span class="muted">— 几种退避和抖动策略的模拟比较</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+const D = {"atomic":{"size_mib":32,"compute_ms":50.0,"n":40,"direct":{"rows":[{"kill_ms":456,"state":"完整","version":5,"frac":1.0,"tmp":false},{"kill_ms":210,"state":"完整","version":2,"frac":1.0,"tmp":false},{"kill_ms":310,"state":"损坏","version":4,"frac":0.094,"tmp":false},{"kill_ms":289,"state":"完整","version":3,"frac":1.0,"tmp":false},{"kill_ms":495,"state":"完整","version":6,"frac":1.0,"tmp":false},{"kill_ms":471,"state":"损坏","version":6,"frac":0.187,"tmp":false},{"kill_ms":557,"state":"损坏","version":7,"frac":0.344,"tmp":false},{"kill_ms":235,"state":"损坏","version":3,"frac":0.625,"tmp":false},{"kill_ms":369,"state":"完整","version":4,"frac":1.0,"tmp":false},{"kill_ms":212,"state":"完整","version":2,"frac":1.0,"tmp":false},{"kill_ms":287,"state":"完整","version":3,"frac":1.0,"tmp":false},{"kill_ms":402,"state":"损坏","version":5,"frac":0.656,"tmp":false},{"kill_ms":211,"state":"完整","version":2,"frac":1.0,"tmp":false},{"kill_ms":280,"state":"完整","version":3,"frac":1.0,"tmp":false},{"kill_ms":460,"state":"完整","version":5,"frac":1.0,"tmp":false},{"kill_ms":418,"state":"完整","version":5,"frac":1.0,"tmp":false},{"kill_ms":288,"state":"完整","version":3,"frac":1.0,"tmp":false},{"kill_ms":436,"state":"完整","version":5,"frac":1.0,"tmp":false},{"kill_ms":524,"state":"完整","version":6,"frac":1.0,"tmp":false},{"kill_ms":203,"state":"完整","version":2,"frac":1.0,"tmp":false},{"kill_ms":522,"state":"完整","version":6,"frac":1.0,"tmp":false},{"kill_ms":479,"state":"完整","version":6,"frac":1.0,"tmp":false},{"kill_ms":336,"state":"完整","version":4,"frac":1.0,"tmp":false},{"kill_ms":262,"state":"完整","version":3,"frac":1.0,"tmp":false},{"kill_ms":583,"state":"完整","version":7,"frac":1.0,"tmp":false},{"kill_ms":335,"state":"完整","version":4,"frac":1.0,"tmp":false},{"kill_ms":237,"state":"损坏","version":3,"frac":0.562,"tmp":false},{"kill_ms":239,"state":"损坏","version":3,"frac":0.937,"tmp":false},{"kill_ms":539,"state":"完整","version":6,"frac":1.0,"tmp":false},{"kill_ms":441,"state":"完整","version":5,"frac":1.0,"tmp":false},{"kill_ms":523,"state":"完整","version":6,"frac":1.0,"tmp":false},{"kill_ms":492,"state":"完整","version":6,"frac":1.0,"tmp":false},{"kill_ms":414,"state":"完整","version":5,"frac":1.0,"tmp":false},{"kill_ms":589,"state":"完整","version":7,"frac":1.0,"tmp":false},{"kill_ms":351,"state":"完整","version":4,"frac":1.0,"tmp":false},{"kill_ms":421,"state":"完整","version":5,"frac":1.0,"tmp":false},{"kill_ms":532,"state":"完整","version":6,"frac":1.0,"tmp":false},{"kill_ms":447,"state":"完整","version":5,"frac":1.0,"tmp":false},{"kill_ms":545,"state":"完整","version":6,"frac":1.0,"tmp":false},{"kill_ms":431,"state":"完整","version":5,"frac":1.0,"tmp":false}],"write_ms":19.1,"fsync_ms":0.0,"replace_ms":0.0,"cycle_ms":81.2,"saves":176,"retried":0,"max_retry":0,"bad":7,"tmp":0},"atomic":{"rows":[{"kill_ms":482,"state":"完整","version":2,"frac":1.0,"tmp":false},{"kill_ms":218,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":291,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":316,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":232,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":293,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":240,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":311,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":454,"state":"完整","version":2,"frac":1.0,"tmp":false},{"kill_ms":346,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":348,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":284,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":307,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":575,"state":"完整","version":3,"frac":1.0,"tmp":false},{"kill_ms":459,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":444,"state":"完整","version":2,"frac":1.0,"tmp":false},{"kill_ms":268,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":492,"state":"完整","version":2,"frac":1.0,"tmp":false},{"kill_ms":265,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":352,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":596,"state":"完整","version":3,"frac":1.0,"tmp":false},{"kill_ms":456,"state":"完整","version":2,"frac":1.0,"tmp":false},{"kill_ms":423,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":474,"state":"完整","version":2,"frac":1.0,"tmp":false},{"kill_ms":537,"state":"完整","version":3,"frac":1.0,"tmp":false},{"kill_ms":510,"state":"完整","version":2,"frac":1.0,"tmp":true},{"kill_ms":292,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":213,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":326,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":307,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":284,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":577,"state":"完整","version":3,"frac":1.0,"tmp":false},{"kill_ms":551,"state":"完整","version":3,"frac":1.0,"tmp":false},{"kill_ms":326,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":462,"state":"完整","version":2,"frac":1.0,"tmp":false},{"kill_ms":358,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":566,"state":"完整","version":3,"frac":1.0,"tmp":false},{"kill_ms":384,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":306,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":299,"state":"完整","version":1,"frac":1.0,"tmp":true}],"write_ms":18.5,"fsync_ms":0.0,"replace_ms":4.8,"cycle_ms":357.2,"saves":59,"retried":13,"max_retry":12,"bad":0,"tmp":27},"fsync":{"rows":[{"kill_ms":425,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":305,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":434,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":559,"state":"完整","version":2,"frac":1.0,"tmp":false},{"kill_ms":360,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":288,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":599,"state":"完整","version":3,"frac":1.0,"tmp":false},{"kill_ms":404,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":236,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":219,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":244,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":451,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":517,"state":"完整","version":2,"frac":1.0,"tmp":false},{"kill_ms":369,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":225,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":353,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":598,"state":"完整","version":3,"frac":1.0,"tmp":false},{"kill_ms":412,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":588,"state":"完整","version":3,"frac":1.0,"tmp":false},{"kill_ms":544,"state":"完整","version":2,"frac":1.0,"tmp":true},{"kill_ms":205,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":488,"state":"完整","version":2,"frac":1.0,"tmp":false},{"kill_ms":473,"state":"完整","version":2,"frac":1.0,"tmp":false},{"kill_ms":415,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":307,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":456,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":245,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":374,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":381,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":582,"state":"完整","version":3,"frac":1.0,"tmp":false},{"kill_ms":550,"state":"完整","version":2,"frac":1.0,"tmp":true},{"kill_ms":305,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":400,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":271,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":565,"state":"完整","version":2,"frac":1.0,"tmp":true},{"kill_ms":548,"state":"完整","version":2,"frac":1.0,"tmp":true},{"kill_ms":319,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":456,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":444,"state":"完整","version":1,"frac":1.0,"tmp":true},{"kill_ms":261,"state":"完整","version":1,"frac":1.0,"tmp":true}],"write_ms":19.0,"fsync_ms":27.6,"replace_ms":5.0,"cycle_ms":358.7,"saves":55,"retried":12,"max_retry":12,"bad":0,"tmp":32}},"combos":{"000":{"lines":[1,2,3,4,5,6],"code":0,"out":["训练中……","错误：显存不足","rm -rf /cache","训练完成"]},"001":{"lines":[1,2,3,4,5,6],"code":0,"out":["训练中……","错误：显存不足","rm -rf /cache","训练完成"]},"010":{"lines":[1,2,3,4],"code":1,"out":["训练中……","错误：显存不足","run.sh: line 5: RUNDIR: unbound variable"]},"011":{"lines":[1,2,3,4],"code":1,"out":["训练中……","错误：显存不足","run.sh: line 5: RUNDIR: unbound variable"]},"100":{"lines":[1,2,3,4,5,6],"code":0,"out":["训练中……","错误：显存不足","rm -rf /cache","训练完成"]},"101":{"lines":[1,2,3,4],"code":1,"out":["训练中……","错误：显存不足"]},"110":{"lines":[1,2,3,4],"code":1,"out":["训练中……","错误：显存不足","run.sh: line 5: RUNDIR: unbound variable"]},"111":{"lines":[1,2,3,4],"code":1,"out":["训练中……","错误：显存不足"]}},"evolve":[{"t":"v0 历史里的一行","note":"能跑，但只存在于 shell 的历史记录里：过一周就找不到了，也说不清当时用的是哪些参数。","code":"python train_cli.py --lr 0.01 --epochs 3 --out runs/exp1 > runs/exp1.log 2>&1","add":[]},{"t":"v1 存成文件","note":"第一行 #! 告诉系统用哪个程序来解释这个文件；<code>chmod +x<\/code> 以后就能 <code>./run.sh<\/code> 直接运行。命令有了记录，可以重复。问题：每次都写进 runs/exp1，第二次运行会覆盖第一次的结果。","code":"#!/usr/bin/env bash\n# 跑一次实验\npython train_cli.py --lr 0.01 --epochs 3 --out runs/exp1 > runs/exp1.log 2>&1","add":[0,1]},{"t":"v2 每次一个新目录","note":"用时间戳给每次运行建一个新目录，结果互不覆盖；<code>tee<\/code> 让日志同时出现在屏幕上和文件里。问题：训练失败了，脚本照样返回 0，调用它的人以为成功了。","code":"#!/usr/bin/env bash\n# 跑一次实验，每次一个带时间戳的新目录\nRUN=\"runs/$(date +%Y%m%d-%H%M%S)\"\nmkdir -p \"$RUN\"\npython train_cli.py --lr 0.01 --epochs 3 --out \"$RUN\" 2>&1 | tee \"$RUN/train.log\"","add":[1,2,3,4]},{"t":"v3 出错就停","note":"<code>set -euo pipefail<\/code>：任何一条命令失败就停、用到没定义的变量就停、管道里任何一级失败都算失败（第 2 节）。问题：学习率和轮数写死在脚本里，换个参数就要改脚本。","code":"#!/usr/bin/env bash\n# 跑一次实验，每次一个带时间戳的新目录\nset -euo pipefail\nRUN=\"runs/$(date +%Y%m%d-%H%M%S)\"\nmkdir -p \"$RUN\"\npython train_cli.py --lr 0.01 --epochs 3 --out \"$RUN\" 2>&1 | tee \"$RUN/train.log\"","add":[2]},{"t":"v4 参数和帮助","note":"实验名和结果目录用 <code>-n<\/code>、<code>-r<\/code> 指定，<code>--<\/code> 之后的参数原样交给 train_cli.py；<code>-h<\/code> 打印用法，用错了打印用法并返回 2（第 3 节）。<code>HERE<\/code> 让脚本在任何目录下运行都能找到 train_cli.py。","code":"#!/usr/bin/env bash\n# 跑一次实验，每次一个带时间戳的新目录。用法：bash run_experiment.sh -h\nset -euo pipefail\n\nusage() {\n  cat <<'EOF'\n用法：run_experiment.sh [-n 名字] [-r 结果目录] [-h] [-- 传给 train_cli.py 的参数]\n  -n 名字    实验名，默认 exp\n  -r 目录    结果放在哪，默认 runs\n  -h         显示这段帮助\n例子：run_experiment.sh -n lr01 -- --lr 0.1 --epochs 5\nEOF\n}\n\nNAME=exp\nROOT=runs\nwhile getopts \"n:r:h\" opt; do\n  case $opt in\n    n) NAME=$OPTARG ;;\n    r) ROOT=$OPTARG ;;\n    h) usage; exit 0 ;;\n    *) usage >&2; exit 2 ;;\n  esac\ndone\nshift $((OPTIND - 1))                 # 剩下的参数原样交给 train_cli.py\n\nHERE=$(cd \"$(dirname \"$0\")\" && pwd)   # 脚本自己所在的目录，和当前目录无关\nRUN=\"$ROOT/$(date +%Y%m%d-%H%M%S)-$NAME\"\nmkdir -p \"$RUN\"\n\npython \"$HERE/train_cli.py\" --out \"$RUN\" \"$@\" 2>&1 | tee \"$RUN/train.log\"","add":[1,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,29,30]},{"t":"v5 记录现场","note":"最后一版，就是代码示例里的 run_experiment.sh：带时间的日志写到标准错误；记下这次的参数和代码版本（git 提交号），几个月后还能知道结果是怎么来的；失败时由 ERR 陷阱报告日志在哪。","code":"#!/usr/bin/env bash\n# 跑一次实验：建一个带时间戳的目录，记下参数和代码版本，训练，日志同时写到屏幕和文件。\n# 这是第 3 章“从一行命令到一个脚本”的最后一版。用法：bash run_experiment.sh -h\nset -euo pipefail\n\nusage() {\n  cat <<'EOF'\n用法：run_experiment.sh [-n 名字] [-r 结果目录] [-h] [-- 传给 train_cli.py 的参数]\n  -n 名字    实验名，默认 exp\n  -r 目录    结果放在哪，默认 runs\n  -h         显示这段帮助\n例子：run_experiment.sh -n lr01 -- --lr 0.1 --epochs 5\nEOF\n}\n\nNAME=exp\nROOT=runs\nwhile getopts \"n:r:h\" opt; do\n  case $opt in\n    n) NAME=$OPTARG ;;\n    r) ROOT=$OPTARG ;;\n    h) usage; exit 0 ;;\n    *) usage >&2; exit 2 ;;\n  esac\ndone\nshift $((OPTIND - 1))                 # 剩下的参数原样交给 train_cli.py\n\nHERE=$(cd \"$(dirname \"$0\")\" && pwd)   # 脚本自己所在的目录，和当前目录无关\nRUN=\"$ROOT/$(date +%Y%m%d-%H%M%S)-$NAME\"\nmkdir -p \"$RUN\"\nlog() { echo \"[$(date +%H:%M:%S)] $*\" >&2; }\ntrap 'log \"失败（退出码 $?），日志在 $RUN/train.log\"' ERR\n\nlog \"实验目录 $RUN\"\necho \"$*\" > \"$RUN/args.txt\"\ngit -C \"$HERE\" rev-parse --short HEAD > \"$RUN/commit.txt\" 2>/dev/null \\\n  || echo \"（不在 git 仓库里）\" > \"$RUN/commit.txt\"\npython \"$HERE/train_cli.py\" --out \"$RUN\" \"$@\" 2>&1 | tee \"$RUN/train.log\"\nlog \"完成，结果在 $RUN/metrics.json\"","add":[1,2,30,31,33,34,35,36,38]}],"retry":{"cap":20,"tick":0.1,"clients":100,"runs":{"1-immediate":{"load":[100,100,100,100,100,100,100,100,100,100,100,96,92,88,83,78,73,68,62,56,49,41,31,18,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"ok":[0,0,0,0,0,0,0,0,0,0,4,4,4,5,5,5,5,6,6,7,8,10,13,18,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"requests":1935,"succeeded":100,"peak":100,"last":2.4000000000000004},"1-backoff":{"load":[100,100,0,100,0,0,0,100,0,0,0,0,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,96,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,92,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,88,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,83,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,78,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,73,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"ok":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"requests":1010,"succeeded":32,"peak":100,"last":null},"1-jitter":{"load":[100,100,83,49,28,34,34,22,14,14,15,14,13,5,2,3,3,8,3,8,4,8,4,2,2,1,0,1,0,0,0,0,1,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"ok":[0,0,0,0,0,0,0,0,0,0,15,14,13,5,2,3,3,8,3,8,4,8,4,2,2,1,0,1,0,0,0,0,1,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"requests":578,"succeeded":100,"peak":100,"last":4.9},"3-immediate":{"load":[100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,96,92,88,83,78,73,68,62,56,49,41,31,18,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"ok":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,4,4,5,5,5,5,6,6,7,8,10,13,18,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"requests":3935,"succeeded":100,"peak":100,"last":4.4},"3-backoff":{"load":[100,100,0,100,0,0,0,100,0,0,0,0,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,96,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,92,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,88,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,83,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,78,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"ok":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"requests":1037,"succeeded":27,"peak":100,"last":null},"3-jitter":{"load":[100,100,83,49,28,34,34,22,14,14,15,15,20,8,3,5,9,13,5,11,7,13,10,4,12,5,5,8,3,2,5,3,7,3,1,3,4,3,6,3,5,4,6,4,5,4,2,2,6,3,1,2,2,1,0,3,1,2,0,1,2,1,0,1,1,0,1,1,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"ok":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5,3,7,3,1,3,4,3,6,3,5,4,6,4,5,4,2,2,6,3,1,2,2,1,0,3,1,2,0,1,2,1,0,1,1,0,1,1,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"requests":751,"succeeded":100,"peak":100,"last":7.1000000000000005},"6-immediate":{"load":[100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,96,92,88,83,78,73,68,62,56,49,41,31,18,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"ok":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,4,4,5,5,5,5,6,6,7,8,10,13,18,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"requests":6935,"succeeded":100,"peak":100,"last":7.4},"6-backoff":{"load":[100,100,0,100,0,0,0,100,0,0,0,0,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,96,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,92,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,88,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,83,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"ok":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"requests":1059,"succeeded":22,"peak":100,"last":null},"6-jitter":{"load":[100,100,83,49,28,34,34,22,14,14,15,15,20,8,3,5,9,13,5,11,7,13,10,4,12,5,5,8,3,2,5,4,8,5,3,3,4,3,6,4,5,5,6,7,7,5,3,3,7,6,3,5,4,2,2,5,3,8,6,6,3,2,1,6,3,5,4,3,5,3,1,4,6,2,5,1,4,3,2,2,2,0,2,2,1,2,5,2,1,1,1,4,3,0,2,0,0,1,2,0,0,3,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"ok":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3,2,1,6,3,5,4,3,5,3,1,4,6,2,5,1,4,3,2,2,2,0,2,2,1,2,5,2,1,1,1,4,3,0,2,0,0,1,2,0,0,3,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"requests":894,"succeeded":100,"peak":100,"last":10.5}}}};
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 200,
+    groups: [{ x: 8, y: 10, w: 412, h: 180, label: "脚本本身" }, { x: 432, y: 10, w: 420, h: 180, label: "失败以后" }],
+    nodes: [
+      { s: 1, x: 105, y: 72, t: "一个脚本", w: 120 },
+      { s: 2, x: 305, y: 72, t: "出错就停", w: 120, cls: "accent" },
+      { s: 3, x: 205, y: 145, t: "参数与帮助", w: 130 },
+      { s: 4, x: 540, y: 72, t: "原子写入", w: 120 },
+      { s: 5, x: 745, y: 72, t: "幂等", w: 110 },
+      { s: 6, x: 645, y: 145, t: "重试与退避", w: 130 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 1, b: 3 }, { a: 2, b: 4 }, { a: 4, b: 5 }, { a: 5, b: 6 }]
+  });
+
+  /* ---------- 脚本的演进 ---------- */
+  (function () {
+    const host = V.$("#viz-evo");
+    const box = V.h("div");
+    host.appendChild(box);
+    const steps = D.evolve.map(e => Object.assign({}, e, { text: "<b>" + e.t + "</b>：" + e.note }));
+    V.stepper(host, { steps, auto: 4200, render(st) {
+      V.clear(box);
+      box.appendChild(V.h("p", { class: "viz-sub", style: "margin:0 0 6px;font-weight:600" },
+        st.t + "　·　" + st.code.split("\n").length + " 行" + (st.add.length ? "，改动 " + st.add.length + " 行" : "")));
+      const cv = V.codeView(box, st.code, "sh");
+      cv.el.style.maxHeight = "430px";
+      cv.el.style.overflowY = "auto";
+      cv.hl(st.add.map(k => k + 1));
+      if (st.add.length) {           // 滚到最长的一段连续改动
+        let best = st.add[0], len = 0, start = st.add[0], run = 0;
+        st.add.forEach((k, j) => {
+          if (j && k === st.add[j - 1] + 1) run++; else { start = k; run = 1; }
+          if (run > len) { len = run; best = start; }
+        });
+        const row = cv.el.children[best];
+        cv.el.scrollTop = Math.max(0, row.offsetTop - cv.el.offsetTop - 40);
+      }
+    } });
+  })();
+
+  /* ---------- 出错以后 ---------- */
+  (function () {
+    const host = V.$("#viz-strict");
+    const C = D.combos;
+    const BODY = ['RUN=runs/exp1', 'mkdir -p "$RUN"', 'python train.py 2>&1 | tee train.log   # 训练会失败',
+      'rm -rf "$RUNDIR/cache"                 # 变量名写错了，应该是 RUN', 'echo "训练完成"'];
+    const f = { e: 0, u: 0, p: 0 };
+    const row = V.controls(host);
+    [["e", "-e"], ["u", "-u"], ["p", "-o pipefail"]].forEach(([k, label]) => {
+      const b = V.button(row, label, () => { f[k] ^= 1; b.classList.toggle("on", !!f[k]); draw(); });
+    });
+    const box = V.h("div");
+    host.appendChild(box);
+    const out = V.stepText(host);
+    const TXT = {
+      "000": "什么都不开：训练失败了，脚本接着往下走。<code>$RUNDIR</code> 没有定义，展开成空字符串，<b>rm 删的是 /cache</b>。最后一条 echo 成功，退出码 0，看上去一切正常。",
+      "001": "只开 pipefail：训练那一行的管道返回了 1，但没有 -e，没有谁理会它，结果和什么都不开一样。",
+      "010": "只开 -u：训练失败没人管；到第 5 行用到没定义的 <code>$RUNDIR</code>，脚本立刻停下，rm 没有执行。退出码 1。",
+      "011": "-u 加 pipefail：管道返回了 1，但没有 -e 不会停；还是第 5 行的 -u 让脚本停下。",
+      "100": "只开 -e：管道的退出码是最后一级 tee 的 0，训练失败被吞掉，<b>-e 根本没有察觉</b>，rm 照样执行，退出码 0。这是最常见的误解：以为写了 set -e 就安全了。",
+      "101": "-e 加 pipefail：训练那一行的管道返回 1，脚本就停在这里，退出码 1，调用它的程序知道失败了。不过要是训练没失败，第 5 行的 rm 仍然会删 /cache。",
+      "110": "-e 加 -u：训练失败仍然被 tee 吞掉；第 5 行因为变量没定义而停下。",
+      "111": "三个都开：停在第一个出问题的地方，也就是训练失败的第 4 行；就算训练成功，第 5 行也会因为 -u 停下。这就是 <code>set -euo pipefail</code> 放在每个脚本开头的原因。"
+    };
+    function draw() {
+      const key = "" + f.e + f.u + f.p, r = C[key];
+      const flags = [f.e && "-e", f.u && "-u", f.p && "-o pipefail"].filter(Boolean).join(" ");
+      V.clear(box);
+      const cv = V.codeView(box, [flags ? "set " + flags : "# 没有打开任何选项"].concat(BODY).join("\n"), "sh");
+      const unbound = r.out.some(l => l.includes("unbound variable"));
+      const stop = r.code === 0 ? 0 : unbound ? 5 : Math.max(...r.lines);
+      [...cv.el.children].forEach((rowEl, i) => {
+        const n = i + 1, ran = r.lines.includes(n);
+        const cls = n === stop ? "bad" : ran && (n === 4 || n === 5) ? "hl" : "";
+        rowEl.style.opacity = ran || n === stop ? "" : ".38";
+        rowEl.style.background = cls === "bad" ? "var(--bad-soft)" : cls === "hl" ? "var(--hl-soft)" : "";
+        rowEl.style.borderLeftColor = cls === "bad" ? "var(--bad)" : cls === "hl" ? "var(--hl)" : "transparent";
+      });
+      const o = V.h("pre", { style: "margin:10px 0 0;padding:10px 14px;background:var(--code-bg);border:1px solid var(--border);border-radius:9px;font:13px/1.7 var(--mono);color:var(--code-text)" });
+      o.textContent = "$ bash run.sh; echo \"退出码 $?\"\n" + r.out.join("\n") + "\n退出码 " + r.code;
+      box.appendChild(o);
+      out.innerHTML = TXT[key];
+    }
+    draw();
+  })();
+
+  /* ---------- 配置从哪来 ---------- */
+  (function () {
+    const host = V.$("#viz-cfg");
+    const KEYS = ["lr", "epochs", "batch_size", "out"];
+    const L = [
+      { id: "cli", name: "命令行", sub: "--epochs 5", v: { epochs: "5" } },
+      { id: "env", name: "环境变量", sub: "TRAIN_EPOCHS=20", v: { epochs: "20" } },
+      { id: "cfg", name: "配置文件", sub: "exp.json", v: { lr: "0.01", epochs: "10" } },
+      { id: "def", name: "默认值", sub: "写在代码里", v: { lr: "0.001", epochs: "3", batch_size: "64", out: "runs/default" } }
+    ];
+    const on = { cli: true, env: true, cfg: true, def: true };
+    const row = V.controls(host);
+    L.slice(0, 3).forEach(l => {
+      const b = V.button(row, l.name, () => { on[l.id] = !on[l.id]; b.classList.toggle("on", on[l.id]); draw(); }, "on");
+    });
+    const svg = V.svg(host, 860, 300);
+    const out = V.stepText(host);
+    const cx = k => 270 + KEYS.indexOf(k) * 160;
+    function draw() {
+      V.clear(svg);
+      KEYS.forEach(k => V.text(svg, cx(k), 16, k, "sm b mono"));
+      const win = {};
+      L.forEach(l => KEYS.forEach(k => { if (on[l.id] && l.v[k] != null && !win[k]) win[k] = l; }));
+      L.forEach((l, i) => {
+        const y = 30 + i * 52;
+        V.text(svg, 20, y + 13, l.name, "sm b" + (on[l.id] ? "" : " mute"), "start");
+        V.text(svg, 20, y + 30, l.sub, "xs mute mono", "start");
+        if (i === 0) V.text(svg, 165, y + 20, "↑ 优先", "xs mute");
+        KEYS.forEach(k => {
+          if (l.v[k] == null) return;
+          const cls = !on[l.id] ? "ghost" : win[k] === l ? "hl" : "dim";
+          V.box(svg, cx(k) - 70, y, 140, 38, { cls, label: l.v[k] });
+        });
+      });
+      V.line(svg, 20, 240, 840, 240, "thin dash");
+      V.text(svg, 20, 270, "最终配置", "sm b", "start");
+      KEYS.forEach(k => {
+        V.box(svg, cx(k) - 70, 250, 140, 42, { cls: "ok", label: win[k].v[k], sub: "← " + win[k].name });
+      });
+      const parts = KEYS.map(k => `${k} = ${win[k].v[k]}（${win[k].name}）`);
+      out.innerHTML = "train_cli.py 按 默认值 → 配置文件 → 环境变量 → 命令行 的顺序合并，每个设置取打开的层里<b>最上面</b>的那个值。现在：" + parts.join("，") + "。";
+    }
+    draw();
+  })();
+
+  /* ---------- 在哪一刻被杀 ---------- */
+  (function () {
+    const host = V.$("#viz-atomic");
+    const A = D.atomic;
+    const compute = A.direct.cycle_ms - A.direct.write_ms;
+    const MODES = [
+      { id: "direct", name: "直接写", seg: [["算", compute, "dim"], ["写入", A.direct.write_ms, "hl"]] },
+      { id: "atomic", name: "原子写", seg: [["算", compute, "dim"], ["写 .tmp", A.atomic.write_ms, "hl"], ["replace", A.atomic.replace_ms, "info"]] },
+      { id: "fsync", name: "原子写+fsync", seg: [["算", compute, "dim"], ["写 .tmp", A.fsync.write_ms, "hl"], ["fsync", A.fsync.fsync_ms, "violet"], ["replace", A.fsync.replace_ms, "info"]] }
+    ];
+    const TMAX = 260;
+    let t = 75;
+    const row = V.controls(host);
+    V.slider(row, "进程被杀的时刻", 0, TMAX, t, 1, v => { t = v; draw(); }, v => v + " 毫秒");
+    const svg = V.svg(host, 860, 196);
+    const tab = V.h("div");
+    host.appendChild(tab);
+    const out = V.stepText(host);
+    const X0 = 140, W = 700, x = ms => X0 + ms / TMAX * W;
+    function phase(m, ms) {      // 此刻处在哪一段、这一段完成了多少、已经存完几个版本
+      const cyc = m.seg.reduce((s, g) => s + g[1], 0);
+      const k = Math.floor(ms / cyc);
+      let r = ms - k * cyc;
+      for (const g of m.seg) { if (r < g[1]) return { name: g[0], frac: r / g[1], done: k }; r -= g[1]; }
+      return { name: "算", frac: 0, done: k + 1 };
+    }
+    function draw() {
+      V.clear(svg);
+      for (let ms = 0; ms <= TMAX; ms += 50) {
+        V.line(svg, x(ms), 18, x(ms), 158, "thin dash");
+        V.text(svg, x(ms), 176, ms + " ms", "xs mute");
+      }
+      MODES.forEach((m, i) => {
+        const y = 22 + i * 46;
+        V.text(svg, X0 - 12, y + 17, m.name, "sm b", "end");
+        let s = 0;
+        while (s < TMAX) {
+          for (const g of m.seg) {
+            if (s >= TMAX) break;
+            const w = Math.min(g[1], TMAX - s);
+            const r = V.rect(svg, x(s), y, Math.max(w / TMAX * W - 1, 0.5), 30, g[2], 3);
+            V.s("title", { text: `${g[0]}：${g[1].toFixed(1)} 毫秒` }, r);
+            if (w / TMAX * W > 34 && g[0] !== "算") V.text(svg, x(s) + w / TMAX * W / 2, y + 16, g[0], "xs");
+            s += g[1];
+          }
+        }
+      });
+      V.line(svg, x(t), 12, x(t), 162, "bad");
+      V.text(svg, x(t), 192, "被杀", "xs bad");
+      const rows = MODES.map(m => {
+        const p = phase(m, t), v = p.done, pct = Math.round(p.frac * 100) + "%";
+        if (m.id === "direct") {
+          if (p.name === "写入") return [m.name, `ckpt.bin：版本 ${v + 1} 只写了 ${pct}，<b>损坏</b>（版本 ${v} 已被清空）`, "—", "bad"];
+          return [m.name, `ckpt.bin：版本 ${v}，完整`, "—", "ok"];
+        }
+        if (p.name === "写 .tmp") return [m.name, `ckpt.bin：版本 ${v}，完整`, `版本 ${v + 1} 写了 ${pct}，残留`, "ok"];
+        if (p.name === "fsync") return [m.name, `ckpt.bin：版本 ${v}，完整`, `版本 ${v + 1} 已写完，正在刷到磁盘`, "ok"];
+        if (p.name === "replace") return [m.name, `ckpt.bin：版本 ${v} 或 ${v + 1}，都完整`, "正在换名", "ok"];
+        return [m.name, `ckpt.bin：版本 ${v}，完整`, "—", "ok"];
+      });
+      V.clear(tab);
+      V.kv(tab, rows, { cols: 3, head: ["方式", "正式文件", "临时文件 ckpt.bin.tmp"] });
+      const pd = phase(MODES[0], t);
+      out.innerHTML = pd.name === "写入"
+        ? `第 ${t} 毫秒，直接写正处在写文件的中途：旧版本在打开文件时就被清空了，新版本只写了一部分，<b>两个版本都没了</b>。两种原子写此刻的正式文件都完好。`
+        : `第 ${t} 毫秒，直接写不在写文件，这次运气好。直接写每轮 ${A.direct.cycle_ms.toFixed(0)} 毫秒里有 ${A.direct.write_ms} 毫秒在写，被杀时落在这段的概率约 ${Math.round(A.direct.write_ms / A.direct.cycle_ms * 100)}%。`;
+    }
+    draw();
+    /* 120 次实测 */
+    const dots = V.svg(host, 860, 120);
+    MODES.forEach((m, i) => {
+      const y = 22 + i * 36, R = A[m.id].rows;
+      V.text(dots, X0 - 12, y + 4, m.name, "sm b", "end");
+      R.forEach((r, j) => {
+        const c = V.circle(dots, X0 + 8 + j * 16.4, y, 6, r.state === "完整" ? "ok" : "bad");
+        V.s("title", { text: `第 ${r.kill_ms} 毫秒被杀：${r.state}` + (r.state === "损坏" ? `（版本 ${r.version ?? "?"} 只写了 ${Math.round(r.frac * 100)}%）` : `（版本 ${r.version}）`) + (r.tmp ? "，留下 .tmp" : "") }, c);
+      });
+      V.text(dots, 852, y + 4, `${R.filter(r => r.state !== "完整").length} 坏`, "sm b" + (A[m.id].bad ? " bad" : " ok"), "end");
+    });
+  })();
+
+  /* ---------- 失败后重跑 ---------- */
+  (function () {
+    const host = V.$("#viz-idem");
+    const STEPS = ["1 下载", "2 解压", "3 建索引", "4 统计"];
+    const VAR = {
+      naive: { runs: [
+        { s: ["ok", "ok", "bad", "none"], code: 1, idx: ["data/a.csv", "data/b.csv"], note: "网络中断" },
+        { s: ["bad", "none", "none", "none"], code: 1, idx: ["data/a.csv", "data/b.csv"], note: "mkdir：目录已存在" }
+      ], text: "朴素写法：第一次在第 3 步失败，index.txt 里留下了 2 行。重跑时第 1 步的 <code>mkdir downloads</code> 就因为目录已存在而失败，<b>永远跑不过去</b>，只能手工清理后重来。" },
+      naive_p: { runs: [
+        { s: ["ok", "ok", "bad", "none"], code: 1, idx: ["data/a.csv", "data/b.csv"], note: "网络中断" },
+        { s: ["ok", "ok", "hl", "ok"], code: 0, idx: ["data/a.csv", "data/b.csv", "data/a.csv", "data/b.csv", "data/c.csv"], note: "统计：5 个文件" }
+      ], text: "只换成 mkdir -p：重跑成功了，退出码 0，可建索引还是用 <code>&gt;&gt;</code> 追加，<b>a.csv 和 b.csv 各出现了两次</b>，统计说有 5 个文件。没有任何报错，这种错误要很久以后才会被发现。" },
+      good: { runs: [
+        { s: ["ok", "ok", "bad", "none"], code: 1, idx: [], note: "网络中断；.done 里有 1、2" },
+        { s: ["skip", "skip", "ok", "ok"], code: 0, idx: ["data/a.csv", "data/b.csv", "data/c.csv"], note: "统计：3 个文件" },
+        { s: ["skip", "skip", "skip", "skip"], code: 0, idx: ["data/a.csv", "data/b.csv", "data/c.csv"], note: "什么也没改变" }
+      ], text: "幂等写法：第一次失败时，建索引写的是 index.tmp，正式的 index.txt 还没出现；1、2 步打上了完成标记。第二次跳过 1、2，从第 3 步重新开始，<b>索引正好 3 行</b>。第三次全部跳过，什么也没改变：这正是幂等的意思。" }
+    };
+    let cur = "naive";
+    const row = V.controls(host);
+    V.seg(row, [["naive", "朴素写法"], ["naive_p", "只换成 mkdir -p"], ["good", "幂等写法"]], cur, v => { cur = v; draw(); });
+    const svg = V.svg(host, 860, 250);
+    const out = V.stepText(host);
+    const LAB = { ok: "做完", bad: "失败", hl: "重复写入", skip: "跳过", none: "未执行" };
+    const CLS = { ok: "ok", bad: "bad", hl: "hl", skip: "dim", none: "ghost" };
+    function draw() {
+      V.clear(svg);
+      STEPS.forEach((s, j) => V.text(svg, 160 + j * 112, 14, s, "sm b"));
+      V.text(svg, 640, 14, "index.txt", "sm b mono", "start");
+      VAR[cur].runs.forEach((r, i) => {
+        const y = 26 + i * 76;
+        V.text(svg, 12, y + 20, `第 ${i + 1} 次`, "sm b", "start");
+        V.text(svg, 12, y + 38, `退出码 ${r.code}`, "xs " + (r.code ? "bad" : "ok"), "start");
+        r.s.forEach((st, j) => V.box(svg, 110 + j * 112, y, 100, 46, { cls: CLS[st], label: LAB[st] }));
+        const lines = r.idx.length ? r.idx : ["（不存在）"];
+        const g = V.s("g", {}, svg);
+        V.rect(g, 636, y - 4, 214, 54, "fill", 6);
+        const show = lines.length > 3 ? lines.slice(0, 2).concat(["… 共 " + lines.length + " 行"]) : lines;
+        show.forEach((l, k) => V.text(g, 646, y + 12 + k * 15, l, "xs mono" + (lines.length > 3 && k === 2 ? " hl" : ""), "start"));
+        V.s("title", { text: lines.join("\n") }, g);
+        V.text(svg, 112, y + 58, r.note, "xs mute", "start");
+      });
+      out.innerHTML = VAR[cur].text;
+    }
+    draw();
+  })();
+
+  /* ---------- 重试的波峰 ---------- */
+  (function () {
+    const host = V.$("#viz-retry");
+    const R = D.retry;
+    const NAMES = [["immediate", "立刻重试"], ["backoff", "指数退避"], ["jitter", "指数退避+抖动"]];
+    let outage = 3;
+    const row = V.controls(host);
+    V.seg(row, [[1, "故障 1 秒"], [3, "故障 3 秒"], [6, "故障 6 秒"]], outage, v => { outage = v; draw(); });
+    const svg = V.svg(host, 860, 372);
+    const out = V.stepText(host);
+    const X0 = 128, W = 712, N = 300, bw = W / N, PH = 92, YMAX = 100;
+    function draw() {
+      V.clear(svg);
+      const stats = [];
+      NAMES.forEach(([id, name], i) => {
+        const run = R.runs[outage + "-" + id];
+        const top = 10 + i * 112, base = top + PH, y = v => base - v / YMAX * PH;
+        V.rect(svg, X0, top, outage * 10 * bw, PH, "region", 0);
+        V.line(svg, X0, base, X0 + W, base, "thin");
+        [0, 50, 100].forEach(v => V.text(svg, X0 - 6, y(v) + 4, v + "", "xs mute", "end"));
+        V.text(svg, 8, top + 16, name, "sm b", "start");
+        V.text(svg, 8, top + 34, `${run.requests} 个请求`, "xs mute", "start");
+        V.text(svg, 8, top + 50, `成功 ${run.succeeded} / 100`, "xs " + (run.succeeded === 100 ? "ok" : "bad"), "start");
+        V.text(svg, 8, top + 66, run.last ? `${run.last.toFixed(1)} 秒全部成功` : "30 秒内没做到", "xs mute", "start");
+        run.load.forEach((v, k) => {
+          if (!v) return;
+          const r = V.s("rect", { x: X0 + k * bw, y: y(v), width: Math.max(bw - 0.6, 0.8), height: base - y(v), cls: "v-bar" }, svg);
+          V.s("title", { text: `${(k / 10).toFixed(1)} 秒：请求 ${v}，成功 ${run.ok[k]}` }, r);
+          if (run.ok[k]) V.s("rect", { x: X0 + k * bw, y: y(run.ok[k]), width: Math.max(bw - 0.6, 0.8), height: base - y(run.ok[k]), cls: "v-bar blue", "pointer-events": "none" }, svg);
+        });
+        V.line(svg, X0, y(R.cap), X0 + W, y(R.cap), "dash hl");
+        if (i === 0) V.text(svg, X0 + W - 4, y(R.cap) - 6, "容量 20", "xs hl v-label", "end");
+        stats.push([name, run]);
+      });
+      for (let s = 0; s <= 30; s += 5) V.text(svg, X0 + s * 10 * bw, 352, s + " 秒", "xs mute");
+      const [im, bo, ji] = stats.map(x => x[1]);
+      out.innerHTML = `故障 ${outage} 秒（浅色区域）。立刻重试在故障期间每 0.1 秒都有 100 个请求，共发出 <b>${im.requests}</b> 个；` +
+        `不加抖动的退避一波波整齐地到达，每一波都是 100 个，远超容量，只成功了 <b>${bo.succeeded}</b> 个；` +
+        `加了抖动以后请求被打散，共 <b>${ji.requests}</b> 个请求，${ji.last ? ji.last.toFixed(1) + " 秒时全部成功" : ""}。这是其中一次模拟，上面的表是 20 次的平均。`;
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

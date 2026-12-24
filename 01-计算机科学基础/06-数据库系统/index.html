@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>数据库系统 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="06">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">课程 06 · 数据与通信</p>
+  <h1>数据库系统</h1>
+  <p class="lead">几乎每个应用都把数据交给数据库保管：你只要写一句 SQL 说明<b>想要什么</b>，数据库就会自己决定<b>怎样去拿</b>，同时保证多人并发读写不出错、机器崩溃后数据不丢。这门课分两半：前两章站在使用者的角度，学会用关系模型和 SQL 描述数据、设计好的表结构；后四章打开数据库的“引擎盖”，看它怎样存储与索引数据、优化查询、管理并发事务，以及在故障和海量数据面前保持可靠。</p>
+</header>
+
+<h2 id="map">课程地图</h2>
+<p>一条 SQL 进入数据库之后，先由查询处理器把它变成执行计划（第 4 章），执行计划通过存储引擎读写磁盘上的页和索引（第 3 章）；与此同时，事务管理器协调并发访问（第 5 章），日志与复制保证数据在故障后依然完好（第 6 章）。下图把这些部分画在一起，点击方框进入对应章节。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">一条 SQL 经过的数据库组件</p>
+  <p class="viz-hint">点击方框进入对应章节。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>「程序设计」（会写 Python）；「数据结构与算法」中的二叉搜索树、哈希表和排序——索引和连接算法就建立在它们之上；「操作系统」中的文件、页缓存与并发——数据库在用户态把这些事重新做了一遍，而且做得更细。</p></div>
+  <div><h4>学习环境</h4><p>Python 自带 <code>sqlite3</code>，不用安装任何东西就能运行本课程的全部示例。想动手写 SQL，可以用 <code>sqlite3</code> 命令行或 DB Browser for SQLite；后几章提到的 PostgreSQL、MySQL 行为差异，有兴趣可以装一个对照。</p></div>
+  <div><h4>学习方法</h4><p>每学一个 SQL 特性，先猜结果再运行；学到内部机制时，多问“如果机器在这一步崩溃会怎样”“如果两个人同时做会怎样”。交互模型里的每个数字都可以改，试着把它推到极端。</p></div>
+</div>
+
+<h2 id="extras">配套资源</h2>
+<ul class="resources">
+  <li><a href="代码示例/README.md">代码示例/</a> <span class="muted">— 本课程的 Python 小实验：建表与约束、NULL 语义、连接与子查询、索引范围、执行计划、事务回滚、快照读、键值过期、向量检索……每章末尾列出对应文件</span></li>
+  <li><b>推荐教材</b> <span class="muted">— 《数据库系统概念》（Silberschatz 等，经典教材，本课程的结构大体与之对应）；CMU 15-445 Database Systems 课程（讲义与视频公开，偏重实现）；《数据密集型应用系统设计》（Kleppmann，第 6 章的复制、分区与一致性的最佳读物）。</span></li>
+</ul>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ch = n => "chapter-0" + n + ".html";
+  V.diagram("#course-map", { w: 800, h: 372,
+    groups: [{ x: 10, y: 10, w: 780, h: 96, label: "使用数据库（第 1–2 章）" }, { x: 10, y: 122, w: 780, h: 240, label: "数据库内部（第 3–6 章）" }],
+    nodes: [
+      { id: "1", x: 230, y: 64, w: 260, h: 52, label: "1 关系模型与 SQL", sub: "表 · 查询 · 连接 · NULL", href: ch(1), cls: "accent" },
+      { id: "2", x: 590, y: 64, w: 260, h: 52, label: "2 数据库设计与范式", sub: "ER 模型 · 函数依赖 · 范式", href: ch(2), cls: "accent" },
+      { id: "4", x: 230, y: 190, w: 260, h: 52, label: "4 查询处理与优化", sub: "执行计划 · 连接算法 · 代价", href: ch(4), cls: "accent" },
+      { id: "3", x: 230, y: 304, w: 260, h: 52, label: "3 存储与索引", sub: "页 · 缓冲池 · B+ 树 · LSM", href: ch(3), cls: "accent" },
+      { id: "5", x: 590, y: 190, w: 260, h: 52, label: "5 事务与并发控制", sub: "ACID · 锁 · MVCC · 隔离级别", href: ch(5), cls: "accent" },
+      { id: "6", x: 590, y: 304, w: 260, h: 52, label: "6 恢复、复制与 NoSQL", sub: "WAL · 复制 · 分片 · CAP", href: ch(6), cls: "accent" }
+    ],
+    edges: [
+      { a: "1", b: "2", label: "表怎样设计" },
+      { a: "1", b: "4", label: "SQL 进入数据库", lx: 58, ly: 4 },
+      { a: "4", b: "3", label: "读写页与索引", lx: 52, ly: 4 },
+      { a: "4", b: "5", label: "并发执行", ly: -8 },
+      { a: "5", b: "6", label: "提交要持久", lx: 50, ly: 4 },
+      { a: "3", b: "6", label: "日志与页", ly: -8, dash: true }
+    ]
+  });
+});
+</script>
+</body>
+</html>

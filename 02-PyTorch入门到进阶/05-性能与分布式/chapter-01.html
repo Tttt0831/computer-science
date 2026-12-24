@@ -1,0 +1,868 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 章 GPU 与混合精度 · 性能与分布式 · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="05" data-chapter="1">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">性能与分布式 · 第 1 章</p>
+  <h1>GPU 与混合精度</h1>
+  <p class="lead">阶段 04 的小 GPT 训练 3000 步用了 3 分多钟。模型再大一些，第一个要解决的问题就是怎样用好手上这一张 GPU：计算要放到 GPU 上，计时要等 GPU 真正做完，显存要算清楚花在了哪里，能用 16 位的地方就不用 32 位。本章把阶段 04 的 GPT 放大到 1135 万个参数，在一块 4 GB 显存的笔记本显卡上逐项实测。</p>
+  <p class="question"><b>核心问题</b>同样的模型，怎样在 GPU 上跑得更快、占更少的显存？</p>
+  <div class="chips"><span class="chip">约 100 分钟</span><span class="chip">7 节</span><span class="chip">交互：CPU 与 GPU 的矩阵乘法 · 数据搬运 · 异步时间线 · 显存账本 · 浮点数的位 · 累加误差 · 梯度与 FP16 的范围 · 混合精度的一步 · 四种精度的训练 · 激活检查点</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>GPU 为什么快</h2>
+<div class="key">CPU 只有少数几个强大的核心，擅长一条接一条地快速执行复杂的指令；GPU 有成千上万个简单的运算单元，擅长<b>同时对大量数据做同样的运算</b>。本机的 RTX 3050 笔记本显卡有 16 个 SM（流式多处理器），每个 SM 有 128 个 FP32 运算单元，一共 2048 个。深度学习的主要计算是矩阵乘法，正好属于“大量数据做同样的运算”。</div>
+<div class="viz" id="viz-mm">
+  <p class="viz-title">N × N 矩阵乘法：CPU 和 GPU 各要多久</p>
+  <p class="viz-hint">两个坐标轴都是对数刻度。拖动滑块看不同大小的矩阵；切换到“速度”看每秒完成多少万亿次浮点运算。数据来自 gpu_basics.py。</p>
+</div>
+<p>N = 1024 时，GPU 每秒完成 2.644 万亿次浮点运算，是 CPU（0.433 TFLOP/s）的 6.1 倍。N = 64 时 GPU 反而更慢（0.019 ms 对 0.011 ms）：一次乘法只有约 52 万次运算，GPU 还没忙起来就做完了，时间主要花在启动核函数上；到 N = 128 两者差不多。GPU 要“喂饱”了才快：矩阵越大、批次越大，越能发挥它的并行能力。</p>
+<pre data-lang="out" data-title="gpu_basics.py 的输出（第 1 部分）">1) 设备：NVIDIA GeForce RTX 3050 Laptop GPU，计算能力 8.6
+   16 个 SM，显存 4.0 GiB；CPU 线程 8
+   N×N 矩阵乘法    CPU 毫秒   GPU 毫秒   CPU TFLOP/s  GPU TFLOP/s  GPU 快几倍
+      64              0.011      0.019       0.049       0.028        0.6
+     128              0.027      0.026       0.156       0.160        1.0
+     256              0.144      0.031       0.233       1.091        4.7
+     512              0.724      0.130       0.371       2.069        5.6
+    1024              4.958      0.812       0.433       2.644        6.1
+    2048             52.418      6.847       0.328       2.509        7.7
+    4096            347.008     64.532       0.396       2.130        5.4</pre>
+<table>
+  <tr><th style="width:4.5em"></th><th>CPU</th><th>GPU</th></tr>
+  <tr><td>核心</td><td>少而强：本机 8 个线程，每个都能独立执行复杂的分支和逻辑</td><td>多而简单：2048 个 FP32 单元，32 个一组执行同一条指令</td></tr>
+  <tr><td>擅长</td><td>延迟低：一件事尽快做完</td><td>吞吐高：同一时间做很多件事</td></tr>
+  <tr><td>内存</td><td>系统内存，容量大</td><td>显存，容量小（本机 4 GB），带宽高</td></tr>
+  <tr><td>适合</td><td>数据预处理、控制流程、小运算</td><td>矩阵乘法、卷积、逐元素运算这类大批量计算</td></tr>
+</table>
+<div class="note" data-label="峰值和实测">笔记本显卡受功耗和温度限制，频率会浮动：同一个乘法多测几次，结果可能差 10% 左右，N = 4096 时速度下降也和发热有关。比较两种做法时，要在同一次运行里交替测量，或者多测几次取中位数。</div>
+</section>
+
+<section class="sec">
+<h2>把计算搬到 GPU</h2>
+<div class="key">PyTorch 的张量带着自己的设备（<code>cpu</code> 或 <code>cuda</code>），运算在输入所在的设备上执行。所以要做的只有两件事：用 <code>model.to(dev)</code> 把参数搬进显存，再把每个批次用 <code>x.to(dev)</code> 搬过去。参与同一个运算的张量必须在同一个设备上，否则直接报错。</div>
+<pre data-lang="py" data-title="把模型和数据搬到 GPU">dev = "cuda" if torch.cuda.is_available() else "cpu"
+model = GPT(V).to(dev)                     # 参数和缓冲区一次搬进显存
+for x, y in loader:
+    x, y = x.to(dev), y.to(dev)            # 每个批次都要搬
+    _, loss, _ = model(x, y)</pre>
+<pre data-lang="out" data-title="忘了搬数据时的报错">RuntimeError: Expected all tensors to be on the same device, but found at least
+two devices, cuda:0 and cpu! (when checking argument for argument mat1 in
+method wrapper_CUDA_addmm)</pre>
+<p>搬运本身并不便宜。CPU 内存和显存之间隔着 PCIe 总线，显卡读写自己的显存则快得多：</p>
+<div class="viz" id="viz-move">
+  <p class="viz-title">数据从哪里来，路有多宽</p>
+  <p class="viz-hint">箭头的粗细正比于实测带宽。拖动滑块改变数据量，下面按实测带宽估算两条路各要多久。数据来自 gpu_basics.py。</p>
+</div>
+<pre data-lang="out" data-title="gpu_basics.py 的输出（第 2 部分）">2) 搬运 256 MB：
+   CPU→GPU 普通内存    41.2 ms    6.1 GB/s
+   CPU→GPU 锁页内存    40.1 ms    6.2 GB/s
+   GPU→CPU            41.4 ms    6.0 GB/s
+   显存里读写一遍       3.5 ms  142.7 GB/s（读 + 写）</pre>
+<p>经过 PCIe 搬 256 MB 要 41 ms 左右（约 6 GB/s），而显卡在自己的显存里把同样多的数据读一遍、写一遍只要 3.5 ms（读写合计 142.7 GB/s）。锁页内存在这台机器上只快了一点（41.2 → 40.1 ms）；它更重要的作用是允许 <code>non_blocking=True</code> 的异步拷贝：拷贝交给 GPU 的复制引擎去做，CPU 不用等，可以接着准备下一个批次，GPU 也可以一边算上一批、一边收下一批。</p>
+<pre data-lang="py" data-title="锁页内存 + 异步拷贝">loader = DataLoader(ds, batch_size=64, num_workers=4, pin_memory=True)   # 批次放在锁页内存里
+for x, y in loader:
+    x = x.to(dev, non_blocking=True)       # 立刻返回，拷贝和 GPU 上的计算可以同时进行
+    y = y.to(dev, non_blocking=True)</pre>
+<div class="tip">最常见的性能问题之一，是在训练循环里不知不觉地来回搬数据：每一步都 <code>loss.item()</code>、<code>.cpu().numpy()</code> 或者在 CPU 上建一个张量再和 GPU 张量相加。数据一旦上了 GPU，就尽量让它留在那里。</div>
+</section>
+
+<section class="sec">
+<h2>异步执行：计时为什么不准</h2>
+<div class="key">Python 调用一个 GPU 运算时，PyTorch 只是把这个运算（一个<b>核函数</b>）放进 GPU 的队列，然后立刻返回，Python 接着往下执行；GPU 在后面按顺序做。这样 CPU 准备下一个运算和 GPU 计算可以同时进行。代价是：在 CPU 上用 <code>time.time()</code> 量到的，只是“发出命令”的时间。</div>
+<div class="viz" id="viz-async">
+  <p class="viz-title">CPU 发命令，GPU 排队执行</p>
+  <p class="viz-hint">10 次 4096 × 4096 矩阵乘法。切换四种停表方式，看停表时 GPU 做到了哪里。数据来自 gpu_basics.py。</p>
+</div>
+<pre data-lang="out" data-title="gpu_basics.py 的输出（第 3、4 部分）">3) 10 次 4096×4096 矩阵乘法：
+   不同步就停表            0.46 ms   ← 只是发出了命令
+   synchronize 后停表    631.90 ms
+   最后调用 .item()      690.79 ms   ← .item() 隐含了同步
+   CUDA 事件计时         678.14 ms
+
+4) 一次加法 x += 1 用时（微秒）：
+        1,000 个元素   CPU      5.3   GPU     12.3
+      100,000 个元素   CPU     11.0   GPU     17.4
+   10,000,000 个元素   CPU   4056.9   GPU    525.5</pre>
+<p>不同步就停表，只量到 0.46 ms，比真实时间小一千多倍。后三种方法量到的都在 630 到 690 ms 之间：它们是先后分别运行的，笔记本显卡的频率随温度变化，所以相差约 9%。第 4 部分是另一面：每次 GPU 运算都有十几微秒的固定开销（Python 调度、启动核函数），1000 个元素的加法 GPU 要 12.3 μs，比 CPU 的 5.3 μs 还慢；到 1000 万个元素，GPU 只要 525.5 μs，CPU 要 4056.9 μs。大量很小的运算是 GPU 程序变慢的常见原因，第 2 章的算子融合就是针对它的。</p>
+<pre data-lang="py" data-title="common.py（节选）：在 GPU 上正确计时">def gpu_time(fn, n=10, warmup=3):
+    """在 GPU 上正确计时：先预热，再用同步包住 n 次调用，返回每次的平均毫秒数。"""
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    t = time.perf_counter()
+    for _ in range(n):
+        fn()
+    torch.cuda.synchronize()
+    return (time.perf_counter() - t) / n * 1000</pre>
+<div class="note" data-label="为什么要预热">第一次调用要初始化 CUDA、加载核函数、让 cuBLAS 选算法、让显存分配器向驱动申请内存，都比后面慢得多。计时前先跑几次，结果才代表稳定状态。</div>
+<div class="warn"><code>.item()</code>、<code>print(tensor)</code>、<code>.cpu()</code>、<code>.tolist()</code> 和依赖张量值的 <code>if</code> 都会让 CPU 停下来等 GPU。训练循环里每一步都调用 <code>loss.item()</code> 会打断流水线；只在需要打印的那几步取值即可。</div>
+</section>
+
+<section class="sec">
+<h2>显存都用在了哪里</h2>
+<div class="key">训练时显存里有四样东西：<b>权重</b>、<b>梯度</b>、<b>优化器状态</b>（AdamW 每个参数存两个数：一阶矩和二阶矩），以及前向时为反向传播保存的<b>激活值</b>。前三样合称模型状态，FP32 训练时每个参数共 4 + 4 + 8 = 16 字节，只和参数量有关；激活值和批次大小、序列长度、层数成正比。</div>
+<div class="viz" id="viz-mem">
+  <p class="viz-title">显存账本</p>
+  <p class="viz-hint">“一步之内”：训练第 1 步的各个阶段已分配的显存，前向之后那一列把激活值按模块拆开。“不同批次大小”：每一步的显存峰值。数据来自 memory_ledger.py。</p>
+</div>
+<pre data-lang="out" data-title="memory_ledger.py 的输出">1) 模型 E=384、L=6、T=256，参数 11,346,816 个；批次 B=16，AdamW
+   权重 43.3 MB，梯度 43.3 MB，Adam 的两份状态 86.6 MB（每个参数 16 字节）
+   模型搬上 GPU    已分配    43.3 MB
+   前向之后        已分配   682.3 MB
+   反向之后        已分配    88.7 MB
+   优化器更新之后  已分配   176.1 MB
+   梯度清空之后    已分配   130.7 MB
+   第 1 步的峰值 731.2 MB；之后每一步的峰值 817.9 MB
+   PyTorch 向驱动预留了 896 MB（缓存起来反复使用，nvidia-smi 看到的是这个数）
+
+2) B=16 时前向保存给反向用的张量（激活值）共 633.0 MB，前向前后显存差 638.2 MB：
+   线性层            222.0 MB  35.1%
+   注意力（SDPA）    144.6 MB  22.8%
+   GELU              144.0 MB  22.7%
+   LayerNorm          78.4 MB  12.4%
+   输出与损失         24.5 MB   3.9%
+   Dropout 掩码       19.5 MB   3.1%
+   嵌入                0.0 MB   0.0%
+   其中输出层的打分 B×T×V = 16×256×1565，一份 FP32 就是 24.5 MB
+
+3) 不同批次大小（模型状态 = 权重 + 梯度 + Adam，固定不变）：
+   B= 4  激活值   161.8 MB   一步的峰值   307.0 MB
+   B= 8  激活值   316.5 MB   一步的峰值   471.7 MB
+   B=16  激活值   638.2 MB   一步的峰值   817.9 MB
+   B=32  激活值  1266.6 MB   一步的峰值  1495.4 MB
+   B=64  激活值  2532.1 MB   一步的峰值  2859.3 MB</pre>
+<p>按顺序看第 1 步：模型搬上 GPU 后是 43.3 MB 权重；前向之后多出约 639 MB，几乎全是激活值；反向用掉激活值，换成 43.3 MB 梯度；优化器第一次更新时才创建 86.6 MB 的 Adam 状态；<code>zero_grad(set_to_none=True)</code> 释放梯度。从第 2 步起 Adam 状态一直都在，所以每步的峰值（817.9 MB）比第 1 步（731.2 MB）多 86.6 MB。</p>
+<p>激活值里占得最多的是线性层的输入（35.1%）、注意力（22.8%）和 GELU（22.7%）：MLP 的中间层有 4E 维，它的输入和输出都要存。批次从 4 加到 64，激活值从 161.8 MB 涨到 2532.1 MB，和批次严格成正比；模型状态始终是 173.2 MB。对这个模型来说，<b>决定显存的是激活值</b>。</p>
+<pre data-lang="py" data-title="memory_ledger.py（节选）：看显存的几个函数">torch.cuda.memory_allocated()          # 张量实际占用的显存
+torch.cuda.max_memory_allocated()      # 从上次重置以来的峰值
+torch.cuda.reset_peak_memory_stats()   # 重置峰值，开始新的一段测量
+torch.cuda.memory_reserved()           # 分配器缓存着的显存，nvidia-smi 主要看到它</pre>
+<div class="note" data-label="缓存分配器">PyTorch 释放张量后不把显存还给驱动，而是缓存起来下次直接用，因为向驱动申请很慢。所以 nvidia-smi 显示的占用（这里预留了 896 MB，再加上 CUDA 运行时本身）比实际分配的大。另外，cuBLAS 在第一次做矩阵乘法时会为前向和反向各分配约 8 MB 的工作区，脚本在测量前先触发了它们，没有算进账本。</div>
+</section>
+
+<section class="sec">
+<h2>浮点格式：FP32、FP16 与 BF16</h2>
+<div class="key">浮点数由三部分组成：<b>符号</b>、<b>指数</b>和<b>尾数</b>，值 = (−1)<sup>符号</sup> × 1.尾数 × 2<sup>指数 − 偏置</sup>。指数的位数决定<b>范围</b>（能表示多大、多小的数），尾数的位数决定<b>精度</b>（1 附近相邻两个数隔多远）。FP16 把两者都砍了；BF16 保留 FP32 的 8 位指数、只砍尾数，所以范围和 FP32 一样，精度更差。</div>
+<div class="viz" id="viz-float">
+  <p class="viz-title">同一个数在三种格式里的位</p>
+  <p class="viz-hint">选一个数或者自己输入。BF16 就是 FP32 的前 16 位（舍入后），所以上下对齐。实心的格子是 1。</p>
+</div>
+<pre data-lang="out" data-title="float_formats.py 的输出（第 1、2 部分）">1) 格式   符号+指数+尾数   最大值      最小正规数   最小次正规数   1 附近的间隔
+   FP32   1 + 8 + 23       3.403e+38   1.175e-38    1.401e-45      2^-23
+   FP16   1 + 5 + 10       65504       6.104e-05    5.96e-08       2^-10
+   BF16   1 + 8 + 7        3.39e+38    1.175e-38    9.184e-41      2^-7
+
+2) 把同一个数存进三种格式：
+   0.1         FP32 0.100000001     FP16 0.0999755859  BF16 0.100097656
+   1 + 0.0001  FP32 1.00010002      FP16 1             BF16 1
+   70000       FP32 70000           FP16 inf           BF16 70144
+   1e-8        FP32 9.99999994e-09  FP16 0             BF16 1.00117177e-08
+
+   把 0.0001 累加 10000 次（正确答案是 1）：
+   FP32   结果 1.00005
+   FP16   结果 0.25
+   BF16   结果 0.03125
+   原因：和越大，相邻两个可表示数的间隔越大；
+   间隔的一半超过 0.0001 以后，再加上去就被舍入掉了。
+   同样的事发生在参数更新上：权重 1.0、更新量 1e-4，在 FP16 里 1.0 + 1e-4 还是 1.0。</pre>
+<p>FP16 最大只能到 65504，70000 存进去就是 inf；小于约 3 × 10<sup>−8</sup> 的数会变成 0。BF16 的范围和 FP32 一样，但只有 7 位尾数：1 附近的间隔是 2<sup>−7</sup> ≈ 0.0078，比 FP16 的 2<sup>−10</sup> 还粗。精度不够最直接的后果是<b>小数加到大数上会被吞掉</b>：</p>
+<div class="viz" id="viz-accum">
+  <p class="viz-title">把 0.0001 累加 10000 次</p>
+  <p class="viz-hint">每累加 250 次记录一次。虚线是正确答案。数据来自 float_formats.py。</p>
+</div>
+<p>FP16 的和到 0.25 就不动了：0.25 附近相邻两个 FP16 数相隔 2<sup>−12</sup> ≈ 0.000244，它的一半 0.000122 比 0.0001 大，加上去的结果又被舍入回 0.25。BF16 更早，到 0.03125 就停了。训练时的参数更新正是这种“大数加小数”：权重 1.0、更新量 1e-4，在 FP16 里一步也走不动。所以混合精度训练总是把<b>权重和优化器状态留在 FP32</b>，只把计算放到 16 位。</p>
+<div class="note" data-label="TF32">Ampere 以后的 NVIDIA GPU 还有一种 TF32：输入是 FP32，张量核心内部只用 10 位尾数做乘法、FP32 累加。它不改变张量的类型，只改变矩阵乘法的算法，用 <code>torch.backends.cuda.matmul.allow_tf32 = True</code> 打开（PyTorch 默认对矩阵乘法关闭）。</div>
+</section>
+
+<section class="sec">
+<h2>自动混合精度</h2>
+<div class="key"><b>混合精度</b>：矩阵乘法和卷积用 FP16 或 BF16 算，跑在 GPU 的张量核心上；softmax、LayerNorm、求和、损失这些对精度敏感的运算仍用 FP32；权重和优化器状态保留 FP32。PyTorch 的 <code>torch.autocast</code> 自动替每个运算选精度。用 FP16 时还要配一个 <code>GradScaler</code> 做<b>损失缩放</b>，防止小梯度变成 0；BF16 范围够大，不需要。</div>
+<pre data-lang="out" data-title="amp_train.py 的输出（第 1 部分）">1) 4096×4096 矩阵乘法          毫秒    TFLOP/s   和 FP64 结果的平均误差
+   FP32                      66.25     2.07     2.8e-05
+   TF32                      28.22     4.87     0.015
+   FP16                      14.84     9.26     0.018
+   BF16                      14.21     9.67     0.14</pre>
+<p>FP16 和 BF16 的矩阵乘法每秒完成 9.26 和 9.67 万亿次运算，是 FP32（2.07）的 4 倍多：它们用的是张量核心，每个数也只占一半的字节。TF32 不改任何代码也快了一倍多（4.87）。代价是误差：和 FP64 的结果比，FP32 的平均误差是 2.8 × 10<sup>−5</sup>，TF32 和 FP16 约 0.015 到 0.018，BF16 是 0.14。这些乘法的结果大小在 ±64 左右（4096 个乘积相加），这样的误差对训练来说可以接受。</p>
+<p>FP16 的问题在范围。用阶段 04 训练好的小 GPT 在一个批次上算一次梯度，看看它们有多小：</p>
+<div class="viz" id="viz-range">
+  <p class="viz-title">梯度的大小和 FP16 能表示的范围</p>
+  <p class="viz-hint">横轴是梯度绝对值的 log₂，柱高是落在每一格里的元素个数。拖动滑块把损失乘以 2<sup>k</sup>，所有梯度一起右移 k 格。数据来自 float_formats.py。</p>
+</div>
+<pre data-lang="out" data-title="float_formats.py 的输出（第 3 部分）">3) 训练好的小 GPT（阶段 04）一个批次的梯度，2,104,885 个非零元素：
+   绝对值的中位数 0.000284，最大 0.0639，最小 3.64e-12
+   乘以 2^0  后转成 FP16：变成 0 的  0.264%，落进次正规数的 17.094%，溢出的 0.000%
+   乘以 2^8  后转成 FP16：变成 0 的  0.021%，落进次正规数的  0.723%，溢出的 0.000%
+   乘以 2^16 后转成 FP16：变成 0 的  0.000%，落进次正规数的  0.046%，溢出的 0.000%</pre>
+<p>不缩放时，0.264% 的梯度在 FP16 里直接变成 0，17.094% 落进次正规数区间，只剩几位有效数字。由链式法则，损失乘以 S，所有梯度也乘以 S；反向算完再除以 S，就回到原来的大小。S = 2<sup>16</sup> 时变成 0 的比例降到 0.000%，而最大的梯度离溢出还很远。把这些步骤连起来，就是混合精度训练的一步：</p>
+<div class="viz" id="viz-ampflow">
+  <p class="viz-title">混合精度训练的一步</p>
+  <p class="viz-hint">蓝色标签是 FP32，橙色标签是 FP16。逐步播放，跟着一个真实大小为 2 × 10⁻⁸ 的梯度走一遍。</p>
+</div>
+<pre data-lang="py" data-title="FP16 混合精度的标准写法">scaler = torch.amp.GradScaler("cuda")             # 只有 FP16 需要
+for x, y in loader:
+    with torch.autocast("cuda", dtype=torch.float16):
+        _, loss, _ = model(x, y)                  # 前向和损失放在 autocast 里
+    scaler.scale(loss).backward()                 # 反向放在 autocast 外面
+    scaler.unscale_(opt)                          # 先把梯度还原，再裁剪
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    scaler.step(opt)                              # 梯度里有 inf/NaN 就跳过这一步
+    scaler.update()                               # 调整缩放系数
+    opt.zero_grad(set_to_none=True)
+
+# BF16：只换 dtype，不需要 GradScaler
+with torch.autocast("cuda", dtype=torch.bfloat16):
+    _, loss, _ = model(x, y)
+loss.backward()
+opt.step()</pre>
+<table>
+  <tr><th>autocast 下用 16 位</th><th>autocast 下用 FP32</th></tr>
+  <tr><td>矩阵乘法、线性层、卷积、<code>bmm</code>、注意力（SDPA）</td><td>softmax、log_softmax、交叉熵、LayerNorm、求和与求均值、指数和对数</td></tr>
+</table>
+<p>两种类型的张量相加时按提升规则取更宽的类型：本章 GPT 的残差流起点是 FP32 的嵌入，所以每层的 <code>x + a</code> 结果都是 FP32，残差流全程保持 FP32。</p>
+<p>最后，用同一个 GPT 和完全相同的批次，按四种方式各训练 400 步：</p>
+<div class="viz" id="viz-amp">
+  <p class="viz-title">四种精度训练同一个模型</p>
+  <p class="viz-hint">“训练损失”每 20 步记录一次；“与 FP32 之差”把 FP32 的曲线当作 0；“速度与显存”是第 51 到 400 步的平均用时和整个过程的显存峰值。数据来自 amp_train.py。</p>
+</div>
+<pre data-lang="out" data-title="amp_train.py 的输出（第 2 部分）">2) FP32
+   模型 11,346,816 个参数，B=16，T=256，各训练 400 步
+      每步  209.1 ms   显存峰值   855 MB   第 400 步训练损失 3.849   验证损失 4.161
+      第 200 步梯度里恰好为 0 的比例 0.000%
+   FP16 + GradScaler
+      每步   74.0 ms   显存峰值   616 MB   第 400 步训练损失 3.839   验证损失 4.162
+      第 200 步梯度里恰好为 0 的比例 0.000%；跳过 0 步，最终缩放系数 65536
+   FP16 不缩放
+      每步   71.2 ms   显存峰值   617 MB   第 400 步训练损失 3.900   验证损失 4.201
+      第 200 步梯度里恰好为 0 的比例 0.146%
+   BF16
+      每步   71.9 ms   显存峰值   614 MB   第 400 步训练损失 3.811   验证损失 4.136
+      第 200 步梯度里恰好为 0 的比例 0.000%
+
+   相对 FP32：
+      FP16 + GradScaler 快 2.83 倍，显存峰值是它的 72%
+      FP16 不缩放       快 2.94 倍，显存峰值是它的 72%
+      BF16              快 2.91 倍，显存峰值是它的 72%</pre>
+<p>为了只看精度本身的影响，这里关掉了 dropout（它在不同精度下走不同的随机数路径）。FP32、FP16 + GradScaler 和 BF16 的验证损失是 4.161、4.162 和 4.136，学到的东西几乎一样；后两者每步却只要 74.0 和 71.9 ms，是 FP32（209.1 ms）的 2.8 到 2.9 倍，显存峰值降到 72%。FP16 不缩放最快（71.2 ms），却学得最慢（验证损失 4.201）：第 200 步时它有 0.146% 的梯度元素恰好是 0，另外三种都不超过 0.0003%。整体只快了不到 3 倍、没到矩阵乘法的 4 倍多，是因为一步里还有大量逐元素运算、LayerNorm 和优化器更新，它们受显存带宽限制，这是第 2 章的内容。</p>
+<div class="note" data-label="FP16 还是 BF16">BF16 范围和 FP32 相同，不用损失缩放，代码最简单，是 A100、RTX 30 系列及以后的 GPU 上的首选。更早的 GPU（V100、T4 等）没有快速的 BF16，只能用 FP16 + GradScaler。BF16 精度更低，个别对精度敏感的计算（比如很长的累加）要留意。</div>
+</section>
+
+<section class="sec">
+<h2>显存不够时：梯度累积与激活检查点</h2>
+<div class="key">激活值和批次成正比，批次太大放不下时有两个办法。<b>梯度累积</b>：把一个大批次拆成 K 个小批次，逐个前向、反向，梯度在 <code>.grad</code> 里累加，K 次以后才更新一次参数。<b>激活检查点</b>：前向时只保存每个块的输入，块内部的中间结果用完就扔，反向时从保存的输入把这个块重算一遍。前者用更多步数换显存，后者用多一次前向的计算换显存。</div>
+<pre data-lang="py" data-title="梯度累积的写法">K = 4                                      # 每 4 个小批次更新一次
+for i, (x, y) in enumerate(loader):
+    loss = model(x, y)[1] / K              # 损失是平均值，所以要除以 K
+    loss.backward()                        # 梯度在 .grad 里累加
+    if (i + 1) % K == 0:
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)   # 裁剪放在累加完之后
+        opt.step()
+        opt.zero_grad(set_to_none=True)</pre>
+<pre data-lang="out" data-title="accum_ckpt.py 的输出（第 1 部分）">1) 一次 32 段 vs 4 次 × 8 段累积（11,346,816 个梯度元素）：
+   相对误差 7.6e-07（只是浮点运算顺序不同）；忘了除以 4：梯度是原来的 4.00 倍
+   显存峰值：一次 32 段 1376 MB，4 × 8 段 484 MB</pre>
+<p>4 次 × 8 段和一次 32 段的梯度只差 7.6 × 10<sup>−7</sup>（浮点数加法的顺序不同），峰值显存从 1376 MB 降到 484 MB。忘了除以 K，梯度就是原来的 4 倍，相当于学习率放大了 4 倍。梯度累积对 BatchNorm 不完全等价：它的均值和方差按每个小批次计算。</p>
+<div class="viz" id="viz-ckpt">
+  <p class="viz-title">6 个块的激活值：普通训练和激活检查点</p>
+  <p class="viz-hint">逐步播放一次前向和反向。左边是每个块保存着的东西，右边是激活值总量随时间的变化（另一种做法画成浅色作对照）。示意按 B = 16、FP32 估算：每块的激活值约 100 MB，每块的输入 6.3 MB。</p>
+</div>
+<pre data-lang="py" data-title="accum_ckpt.py（节选）：每个块包在 checkpoint 里">def forward_ckpt(idx, targets):
+    """和 GPT.forward 一样，只是每个块都包在 checkpoint 里。"""
+    h = model.tok(idx) + model.pos(torch.arange(idx.shape[1], device=dev))
+    for b in model.blocks:
+        h, _ = checkpoint(b, h, use_reentrant=False)       # 只留下 h，块内部反向时重算
+    logits = model.head(model.ln(h))
+    return torch.nn.functional.cross_entropy(logits.view(-1, V), targets.view(-1))</pre>
+<pre data-lang="out" data-title="accum_ckpt.py 的输出（第 2 部分）">2) 每步用时和显存峰值（含权重、梯度、Adam 状态）：
+   批次    FP32                 BF16                 BF16 + 激活检查点
+     32     359.1 ms  1472 MB     123.6 ms   966 MB     149.6 ms   366 MB
+     64     732.3 ms  2797 MB     241.7 ms  1751 MB     292.9 ms   575 MB
+    128    显存不够               470.0 ms  3332 MB     575.1 ms   999 MB</pre>
+<p>B = 32 时，BF16 已经把峰值从 1472 MB 降到 966 MB，再加上激活检查点只剩 366 MB，每步只慢了 21%（123.6 → 149.6 ms）。B = 128 时 FP32 放不下，BF16 要 3332 MB，加上检查点只要 999 MB。检查点省掉的是块内部的激活值；剩下的是模型状态、每个块的输入、输出层的打分，以及反向时正在重算的那一个块。</p>
+<div class="tip">显存不够时的顺序：先开混合精度（又快又省）；再试激活检查点（慢 20% 左右，省一大半激活值）；还不够就减小批次、用梯度累积保持等效批次。模型状态本身放不下一张卡时，就要把它们拆到多张卡上，这是第 3 章的内容。</div>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>GPU 为什么快</b>大量简单单元同时做同样的运算。矩阵要够大才能喂饱 GPU，很小的运算反而比 CPU 慢。</div>
+  <div><b>搬到 GPU</b><code>model.to(dev)</code> 和 <code>x.to(dev)</code>。PCIe 比显存带宽窄 20 多倍，数据上了 GPU 就留在那里。</div>
+  <div><b>异步</b>Python 只是把核函数放进队列。计时要先 <code>synchronize()</code> 或用 CUDA 事件；<code>.item()</code> 会悄悄同步。</div>
+  <div><b>显存账本</b>FP32 + AdamW 每个参数 16 字节；激活值和批次、序列长度、层数成正比，往往才是大头。</div>
+  <div><b>浮点格式</b>指数位决定范围，尾数位决定精度。FP16 范围小，BF16 精度低；小数加大数会被吞掉。</div>
+  <div><b>混合精度</b>autocast 让矩阵乘法用 16 位、敏感运算用 FP32；权重留 FP32；FP16 要配 GradScaler。</div>
+  <div><b>省显存</b>梯度累积用步数换显存；激活检查点用重算换显存。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>用 FP32 和 AdamW 训练一个 13 亿（1.3 × 10<sup>9</sup>）参数的模型，权重、梯度和优化器状态一共要多少显存？还没算激活值。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>每个参数 4（权重）+ 4（梯度）+ 8（Adam 的两个矩）= 16 字节，1.3 × 10<sup>9</sup> × 16 = 20.8 × 10<sup>9</sup> 字节，约 20.8 GB（19.4 GiB）。单张 16 GB 的卡连模型状态都放不下，更别说激活值；第 3 章的分片训练就是为这种情况准备的。</div></details></li>
+  <li><p>下面的计时代码有什么问题？怎样改？<br><code>t = time.time(); logits = model(x); print(time.time() - t)</code><span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>三个问题。① 没有同步：量到的主要是发出核函数的时间，GPU 可能还没算完；在停表前调用 <code>torch.cuda.synchronize()</code>，或者用 CUDA 事件。② 没有预热：第一次调用包含初始化和显存申请。③ 只测一次：结果受频率波动影响。参考 <code>common.py</code> 里的 <code>gpu_time</code>：先跑几次，再同步、计时多次取平均。</div></details></li>
+  <li><p>在 FP16 里，2048 + 1 等于多少？在 BF16 里，256 + 1 呢？为什么？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>都等于原数：FP16 里 2048 + 1 = 2048，BF16 里 256 + 1 = 256。FP16 有 10 位尾数，在 [2048, 4096) 里相邻两个数相隔 2048 × 2<sup>−10</sup> = 2；2049 正好在 2048 和 2050 中间，按“舍入到偶数”取尾数为偶的 2048。BF16 只有 7 位尾数，在 [256, 512) 里间隔是 256 × 2<sup>−7</sup> = 2，同样的道理。用 PyTorch 验证：FP16 的 2048 + 3 = 2052，BF16 的 2048 + 3 = 2048（那里的间隔是 16）。</div></details></li>
+  <li><p>混合精度训练为每个参数存 FP32 权重、FP32 梯度和两份 FP32 的 Adam 状态，还是 16 字节。那它在第 6 节为什么能把显存峰值降到 FP32 的 72%？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>省下来的是激活值。autocast 下线性层和注意力的输出是 16 位的，为反向保存的激活值大多只占一半空间；而这个模型的显存大头正是激活值（第 4 节：B = 16 时约 639 MB，模型状态只有 173 MB）。残差流和 LayerNorm、softmax、损失的部分仍是 FP32，加上前向时缓存的 16 位权重副本，所以省不到一半。模型状态更大、激活值更小的模型（比如大模型用小批次微调），混合精度省的显存就少得多。</div></details></li>
+  <li><p>第 6 节 400 步里，GradScaler 的缩放系数一直是 65536。它什么时候会变？如果某一步的梯度里出现了 inf，这一步会发生什么？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>GradScaler 的默认设置：初始 S = 2<sup>16</sup> = 65536，连续 2000 步没有出现 inf/NaN 就把 S 乘以 2，一旦出现就把 S 乘以 0.5。400 步不到 2000 步，也没有溢出，所以 S 没变。某一步出现 inf 时，<code>scaler.step(opt)</code> 不调用 <code>opt.step()</code>，参数保持不变（这一步的数据白算了），<code>scaler.update()</code> 把 S 减半，下一步再试。偶尔跳过几步无妨；如果频繁跳过，说明训练本身数值不稳定，要检查学习率或模型。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/common.py">common.py</a> <span class="muted">— 本阶段的公用部分：复用阶段 04 的 GPT 和语料，GPU 计时函数</span></li>
+  <li><a href="代码示例/gpu_basics.py">gpu_basics.py</a> <span class="muted">— CPU 与 GPU 的矩阵乘法、数据搬运、异步与计时、核函数启动开销</span></li>
+  <li><a href="代码示例/memory_ledger.py">memory_ledger.py</a> <span class="muted">— 训练一步的显存账本、激活值按模块分类、批次大小的影响</span></li>
+  <li><a href="代码示例/float_formats.py">float_formats.py</a> <span class="muted">— 三种浮点格式的范围和精度、累加误差、真实梯度在 FP16 里的下溢</span></li>
+  <li><a href="代码示例/amp_train.py">amp_train.py</a> <span class="muted">— 不同精度的矩阵乘法速度；四种精度各训练 400 步</span></li>
+  <li><a href="代码示例/accum_ckpt.py">accum_ckpt.py</a> <span class="muted">— 梯度累积的等价性；激活检查点的显存与用时</span></li>
+  <li><a href="https://pytorch.org/docs/stable/notes/cuda.html" target="_blank" rel="noopener">PyTorch 文档：CUDA semantics</a> <span class="muted">— 异步执行、流、缓存分配器、锁页内存</span></li>
+  <li><a href="https://pytorch.org/docs/stable/amp.html" target="_blank" rel="noopener">PyTorch 文档：Automatic Mixed Precision</a> <span class="muted">— autocast 对每个运算选什么精度、GradScaler 的参数</span></li>
+  <li><a href="https://pytorch.org/docs/stable/checkpoint.html" target="_blank" rel="noopener">PyTorch 文档：torch.utils.checkpoint</a> <span class="muted">— 激活检查点</span></li>
+  <li><a href="https://arxiv.org/abs/1710.03740" target="_blank" rel="noopener">Micikevicius 等：Mixed Precision Training</a> <span class="muted">— FP32 主权重和损失缩放的出处</span></li>
+  <li><a href="https://arxiv.org/abs/1905.12322" target="_blank" rel="noopener">Kalamkar 等：A Study of BFLOAT16 for Deep Learning Training</a> <span class="muted">— BF16 为什么不需要损失缩放</span></li>
+  <li><a href="https://arxiv.org/abs/1604.06174" target="_blank" rel="noopener">Chen 等：Training Deep Nets with Sublinear Memory Cost</a> <span class="muted">— 激活检查点（重计算）</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script src="../assets/pt.js"></script>
+<script>
+const D = {"accum_ckpt":{"accum":{"rel":7.554648391305818e-07,"wrong":4.0,"peak":[1376,484]},"ckpt":[[32,[359.1,1472],[123.6,966],[149.6,366]],[64,[732.3,2797],[241.7,1751],[292.9,575]],[128,null,[470.0,3332],[575.1,999]]]},"amp_train":{"mm":[["FP32",66.25,2.07,2.8158083296148106e-05],["TF32",28.22,4.87,0.015017600730061531],["FP16",14.84,9.26,0.018129050731658936],["BF16",14.21,9.67,0.14499250054359436]],"runs":[{"name":"FP32","ms":209.1,"peak":855,"val":4.1606,"loss":[5.9459,5.4423,5.4694,5.2543,5.2122,4.8432,4.9264,4.7398,4.6012,4.3878,4.6695,4.3804,4.4245,4.286,4.1474,4.2827,4.1078,4.0548,3.9673,3.8485],"scale":[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null],"skipped":0,"zero":2.1151308828848414e-06},{"name":"FP16 + GradScaler","ms":74.0,"peak":616,"val":4.1624,"loss":[5.9462,5.4424,5.4691,5.2564,5.2123,4.8424,4.9272,4.7363,4.593,4.3793,4.675,4.378,4.4192,4.282,4.1443,4.2794,4.1047,4.0615,3.9822,3.8394],"scale":[65536.0,65536.0,65536.0,65536.0,65536.0,65536.0,65536.0,65536.0,65536.0,65536.0,65536.0,65536.0,65536.0,65536.0,65536.0,65536.0,65536.0,65536.0,65536.0,65536.0],"skipped":0,"zero":2.379522129558609e-06},{"name":"FP16 不缩放","ms":71.2,"peak":617,"val":4.2008,"loss":[5.9485,5.5053,5.534,5.3231,5.2797,4.8844,4.9956,4.8068,4.6596,4.43,4.7422,4.4241,4.4939,4.3463,4.205,4.3518,4.183,4.1341,4.0439,3.8999],"scale":[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null],"skipped":0,"zero":0.0014607622288167477},{"name":"BF16","ms":71.9,"peak":614,"val":4.1364,"loss":[5.9457,5.4333,5.471,5.2458,5.2166,4.8428,4.9215,4.731,4.5845,4.3717,4.6499,4.3576,4.3839,4.251,4.1317,4.2502,4.0888,4.0288,3.9455,3.8109],"scale":[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null],"skipped":0,"zero":0.0}]},"float_formats":{"fmt":[["FP32",8,23,3.4028234663852886e+38,1.1754943508222875e-38,1.401298464324817e-45,1.1920928955078125e-07],["FP16",5,10,65504.0,6.103515625e-05,5.960464477539063e-08,0.0009765625],["BF16",8,7,3.3895313892515355e+38,1.1754943508222875e-38,9.183549615799121e-41,0.0078125]],"examples":[["0.1","0.100000001","0.0999755859","0.100097656"],["1 + 0.0001","1.00010002","1","1"],["70000","70000","inf","70144"],["1e-8","9.99999994e-09","0","1.00117177e-08"]],"accum":[[0.025,0.05,0.075001,0.100001,0.125002,0.150002,0.175002,0.200003,0.225003,0.250004,0.275,0.299997,0.324994,0.34999,0.374987,0.399984,0.424981,0.449977,0.474974,0.499971,0.524975,0.549979,0.574983,0.599987,0.624991,0.649996,0.675,0.700004,0.725008,0.750012,0.775016,0.80002,0.825025,0.850029,0.875033,0.900037,0.925041,0.950045,0.975049,1.000054],[0.025528,0.049225,0.075317,0.105835,0.136353,0.16687,0.197388,0.227905,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25],[0.028442,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125,0.03125]],"grad":{"hist":[0,0,10,27,66,111,230,275,130,120,270,605,950,1413,1341,1496,3006,5621,9685,14773,19605,24723,32780,47008,74739,126379,221361,366173,494746,440824,177180,34652,4103,365,101,16,1,0,0,0],"lo":-40,"scales":[[0,0.002635773504152894,0.17094282805919647,0.0],[8,0.00021093788382131606,0.007234124466776848,0.0],[16,0.0,0.0004603576962836087,0.0]]}},"gpu_basics":{"matmul":[[64,0.011,0.019,0.049,0.028],[128,0.027,0.026,0.156,0.16],[256,0.144,0.031,0.233,1.091],[512,0.724,0.13,0.371,2.069],[1024,4.958,0.812,0.433,2.644],[2048,52.418,6.847,0.328,2.509],[4096,347.008,64.532,0.396,2.13]],"copy":[[41.2,6.1],[40.1,6.2],[41.4,6.0],[3.5,142.7]],"async":[0.46,631.9,690.79,678.14],"small":[[1000,5.3,12.3],[100000,11.0,17.4],[10000000,4056.9,525.5]]},"memory_ledger":{"n":11346816,"B":16,"stages":[["模型搬上 GPU",43.3],["前向之后",682.3],["反向之后",88.7],["优化器更新之后",176.1],["梯度清空之后",130.7]],"peak":817.9,"saved":[["线性层",222.0],["注意力（SDPA）",144.6],["GELU",144.0],["LayerNorm",78.4],["输出与损失",24.5],["Dropout 掩码",19.5],["嵌入",0.0]],"batch":[[4,161.8,307.0],[8,316.5,471.7],[16,638.2,817.9],[32,1266.6,1495.4],[64,2532.1,2859.3]]}};
+V.ready(function () {
+  const top0 = row => { row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0"; return row; };
+  const HALO = { style: "paint-order:stroke;stroke:var(--surface);stroke-width:5px" };
+  const SUP = n => String(n).split("").map(c => c === "-" ? "⁻" : "⁰¹²³⁴⁵⁶⁷⁸⁹"[+c]).join("");
+  const pct = (a, d = 3) => (a * 100).toFixed(d) + "%";
+
+  V.chapterMap("#map", { w: 860, h: 230,
+    groups: [{ x: 8, y: 10, w: 330, h: 210, label: "让 GPU 忙起来" }, { x: 350, y: 10, w: 220, h: 210, label: "显存" }, { x: 582, y: 10, w: 270, h: 210, label: "更少的位" }],
+    nodes: [
+      { s: 1, x: 95, y: 72, t: "GPU 为什么快", w: 140 },
+      { s: 2, x: 255, y: 72, t: "搬到 GPU", w: 120 },
+      { s: 3, x: 172, y: 168, t: "异步与计时", w: 140 },
+      { s: 4, x: 460, y: 72, t: "显存账本", w: 140, cls: "accent" },
+      { s: 7, x: 460, y: 168, t: "累积与检查点", w: 150 },
+      { s: 5, x: 717, y: 72, t: "浮点格式", w: 130 },
+      { s: 6, x: 717, y: 168, t: "自动混合精度", w: 150, cls: "accent" }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 1, b: 3 }, { a: 2, b: 4 }, { a: 4, b: 7 }, { a: 4, b: 5 }, { a: 5, b: 6 }]
+  });
+
+  /* ---------- 1. CPU 与 GPU 的矩阵乘法 ---------- */
+  (function () {
+    const host = V.$("#viz-mm"), M = D.gpu_basics.matmul;
+    const row = top0(V.controls(host));
+    let mode = "t", k = 4, C, O;
+    V.seg(row, [["t", "用时（毫秒）"], ["f", "速度（TFLOP/s）"]], mode, v => { mode = v; build(); });
+    V.slider(row, "矩阵边长 N", 0, M.length - 1, k, 1, v => { k = v; draw(); }, v => M[v][0]);
+    const box = V.h("div"); host.appendChild(box);
+    const out = V.stepText(host);
+    const X = { min: 50, max: 5300, log: true, ticks: M.map(r => r[0]), label: "矩阵边长 N（对数刻度）", name: "N" };
+    function build() {
+      box.innerHTML = "";
+      O = mode === "t"
+        ? { w: 780, h: 300, x: Object.assign({}, X), y: { min: 0.005, max: 1000, log: true, label: "毫秒（对数刻度）", tipFmt: v => v.toFixed(3) + " ms" } }
+        : { w: 780, h: 300, x: Object.assign({}, X), y: { min: 0, max: 3, ticks: [0, 0.5, 1, 1.5, 2, 2.5, 3], label: "TFLOP/s", tipFmt: v => v.toFixed(3) } };
+      C = V.chart(box, O);
+      draw();
+    }
+    function draw() {
+      const [n, tc, tg, fc, fg] = M[k];
+      O.vlines = [{ x: n }];
+      const col = mode === "t" ? [1, 2] : [3, 4];
+      C.update([
+        { name: "GPU", slot: 1, pts: M.map(r => [r[0], r[col[1]]]), marks: [[n, mode === "t" ? tg : fg]] },
+        { name: "CPU（8 线程）", slot: 2, pts: M.map(r => [r[0], r[col[0]]]), marks: [[n, mode === "t" ? tc : fc]] }
+      ]);
+      const gf = 2 * n ** 3 / 1e9;
+      out.innerHTML = `N = ${n}：一次乘法 2N³ = ${gf < 1 ? (gf * 1000).toFixed(1) + " 百万" : gf.toFixed(1) + " 十亿"}次浮点运算。CPU ${tc.toFixed(3)} ms（${fc.toFixed(3)} TFLOP/s），GPU ${tg.toFixed(3)} ms（${fg.toFixed(3)} TFLOP/s）。` +
+        (tg > tc ? `<b class="bad">GPU 反而慢</b>：运算太少，时间主要花在启动核函数上。` : `GPU 快 <b>${(tc / tg).toFixed(1)}</b> 倍。`);
+    }
+    build();
+  })();
+
+  /* ---------- 2. 数据搬运 ---------- */
+  (function () {
+    const host = V.$("#viz-move"), CP = D.gpu_basics.copy;
+    const row = top0(V.controls(host));
+    const sizes = [0.03125, 1, 16, 147, 256, 1024, 4096];
+    const names = { 0.03125: "32 KB（本章 GPT 的一个批次）", 147: "147 MB（256 张 224×224 彩色图）" };
+    let k = 4;
+    V.slider(row, "数据量", 0, sizes.length - 1, k, 1, v => { k = v; draw(); }, v => names[sizes[v]] || (sizes[v] >= 1024 ? sizes[v] / 1024 + " GB" : sizes[v] + " MB"));
+    const svg = V.svg(host, 900, 330), g = V.g(svg), out = V.stepText(host);
+    const pcie = CP[0][1], vram = CP[3][1];
+    function draw() {
+      V.clear(g);
+      V.box(g, 20, 40, 170, 100, { cls: "info", label: "CPU 内存", sub: "批次在这里准备" });
+      V.box(g, 370, 40, 170, 100, { cls: "accent", label: "显存 4 GB", sub: "权重、激活值、梯度" });
+      V.box(g, 720, 40, 160, 100, { label: "16 个 SM", sub: "2048 个 FP32 单元" });
+      const band = (xa, xb, bw, cls, label) => {
+        const h = Math.max(3, bw / vram * 60), hw = h / 2 + 7, hl = 16, y = 90;
+        const d = `M${xa} ${y} L${xa + hl} ${y - hw} L${xa + hl} ${y - h / 2} L${xb - hl} ${y - h / 2} L${xb - hl} ${y - hw} L${xb} ${y} ` +
+          `L${xb - hl} ${y + hw} L${xb - hl} ${y + h / 2} L${xa + hl} ${y + h / 2} L${xa + hl} ${y + hw} Z`;
+        V.s("path", { d, cls }, g).style.opacity = 0.6;
+        V.text(g, (xa + xb) / 2, y - hw - 12, label, "sm b", "middle", HALO);
+      };
+      band(196, 364, pcie, "v-fill-2", `PCIe ≈ ${pcie} GB/s`);
+      band(546, 714, vram, "v-fill-1", `显存带宽 ≈ ${vram} GB/s`);
+      V.text(g, 280, 130, "普通内存，实测", "xs mute");
+      V.text(g, 630, 152, "读 + 写，实测", "xs mute");
+      const mb = sizes[k], gb = mb / 1024;
+      const t1 = gb / pcie * 1000, t2 = gb / vram * 1000, x0 = 220, W = 600, tmax = 4096 / 1024 / pcie * 1000;
+      const sc = t => Math.max(2, Math.log10(1 + t * 100) / Math.log10(1 + tmax * 100) * W);
+      V.text(g, 20, 205, `${names[mb] || (mb >= 1024 ? mb / 1024 + " GB" : mb + " MB")}：`, "sm b", "start");
+      [["经过 PCIe 搬到显存", t1, "v-fill-2"], ["在显存里读写一遍", t2, "v-fill-1"]].forEach(([lab, t, cls], i) => {
+        const y = 230 + i * 44;
+        V.text(g, 20, y + 12, lab, "sm", "start");
+        V.s("rect", { x: x0, y, width: sc(t), height: 24, rx: 4, cls }, g);
+        V.text(g, x0 + sc(t) + 8, y + 12, t >= 1 ? t.toFixed(1) + " ms" : (t * 1000).toFixed(1) + " μs", "sm mono b", "start");
+      });
+      V.text(g, x0, 318, "条形长度按 log(1 + 100t) 缩放，好让很短的时间也看得见", "xs mute", "start");
+      out.innerHTML = `按实测带宽估算：经过 PCIe 约 <b>${t1 >= 1 ? t1.toFixed(1) + " ms" : (t1 * 1000).toFixed(1) + " μs"}</b>，显存里读写一遍约 ${t2 >= 1 ? t2.toFixed(1) + " ms" : (t2 * 1000).toFixed(1) + " μs"}，相差 ${(vram / pcie).toFixed(0)} 倍。` +
+        (mb < 1 ? "文字批次很小，搬运几乎不花时间。" : mb === 147 ? "图像批次大得多，搬运要和计算重叠起来才不拖后腿。" : "");
+    }
+    draw();
+  })();
+
+  /* ---------- 3. 异步时间线 ---------- */
+  (function () {
+    const host = V.$("#viz-async"), A = D.gpu_basics.async;
+    const row = top0(V.controls(host));
+    let mode = 0;
+    V.seg(row, [[0, "不同步就停表"], [1, "先 synchronize 再停表"], [2, "最后调用 .item()"], [3, "CUDA 事件"]], mode, v => { mode = v; draw(); });
+    const svg = V.svg(host, 900, 260), g = V.g(svg), out = V.stepText(host);
+    const x0 = 150, W = 700, TM = 800, X = t => x0 + t / TM * W, yc = 70, yg = 160;
+    function draw() {
+      V.clear(g);
+      const total = [A[1], A[1], A[2], A[3]][mode];
+      V.text(g, 20, yc, "CPU（Python）", "sm b", "start");
+      V.text(g, 20, yg, "GPU", "sm b", "start");
+      [yc, yg].forEach(y => V.s("rect", { x: x0, y: y - 22, width: W, height: 44, cls: "v-box region" }, g));
+      V.range(10).forEach(i => {
+        const a = X(total * i / 10), b = X(total * (i + 1) / 10);
+        V.s("rect", { x: a + 1, y: yg - 16, width: b - a - 2, height: 32, rx: 4, cls: "v-fill-1" }, g).style.opacity = 0.75;
+        V.text(g, (a + b) / 2, yg, "乘法 " + (i + 1), "xs b", "middle", HALO);
+      });
+      V.s("rect", { x: x0, y: yc - 16, width: 8, height: 32, rx: 2, cls: "v-fill-2" }, g);
+      V.text(g, x0 + 14, yc - 30, `发出 10 个命令：${A[0]} ms`, "xs b hl", "start");
+      for (let t = 0; t <= TM; t += 200) { V.s("line", { x1: X(t), x2: X(t), y1: yg + 24, y2: yg + 30, cls: "v-axis" }, g); V.text(g, X(t), yg + 42, t + " ms", "xs mute mono"); }
+      let stop = A[0], label = "", cls = "bad";
+      if (mode === 0) {
+        V.text(g, x0 + 20, yc + 2, "Python 已经往下执行了……", "sm mute", "start");
+        label = `停表：${A[0]} ms`;
+      } else if (mode === 3) {
+        stop = A[3]; cls = "ok";
+        [[0, "ev0.record()"], [A[3], "ev1.record()"]].forEach(([t, s]) => {
+          V.s("line", { x1: X(t), x2: X(t), y1: yg - 26, y2: yg + 22, cls: "v-line ok" }, g).style.strokeWidth = 3;
+          V.text(g, X(t), yg - 34, s, "xs b ok", t ? "end" : "start");
+        });
+        V.text(g, x0 + 20, yc + 2, "事件和核函数一起排在 GPU 的队列里，由 GPU 记录时刻", "sm mute", "start");
+        label = `elapsed_time：${A[3]} ms`;
+      } else {
+        stop = total; cls = "ok";
+        V.s("rect", { x: x0 + 10, y: yc - 10, width: X(total) - x0 - 10, height: 20, rx: 4, cls: "v-box dim" }, g);
+        V.text(g, (x0 + X(total)) / 2, yc, mode === 1 ? "torch.cuda.synchronize()：等 GPU 做完" : "c.sum().item()：要拿回一个数，只能等", "sm", "middle", HALO);
+        label = `停表：${total} ms`;
+      }
+      const xs = X(stop);
+      V.s("line", { x1: xs, x2: xs, y1: 30, y2: yg + 22, cls: "v-line dash " + cls }, g).style.strokeWidth = 2;
+      V.text(g, Math.min(xs + 6, 790), 228, label, "sm b " + cls, xs > 700 ? "end" : "start", HALO);
+      out.innerHTML = [
+        `CPU 只花 ${A[0]} ms 就把 10 个乘法交给了 GPU，这时停表，量到的几乎是 0。GPU 还要再算六七百毫秒。`,
+        `<code>torch.cuda.synchronize()</code> 让 CPU 等 GPU 队列清空，量到 ${A[1]} ms，才是真正的计算时间。`,
+        `<code>.item()</code> 要把结果拷回 CPU，必须等 GPU 算完，所以也起到了同步的作用：${A[2]} ms。训练循环里随手写的 <code>.item()</code> 就是这样拖慢速度的。`,
+        `CUDA 事件插在 GPU 的队列里，GPU 执行到它时记下时刻，不需要 CPU 在中途等待：${A[3]} ms。`
+      ][mode];
+    }
+    draw();
+  })();
+
+  /* ---------- 4. 显存账本 ---------- */
+  (function () {
+    const host = V.$("#viz-mem"), M = D.memory_ledger;
+    const row = top0(V.controls(host));
+    let mode = "step";
+    V.seg(row, [["step", "一步之内（B = 16）"], ["batch", "不同批次大小"]], mode, v => { mode = v; draw(); });
+    const svg = V.svg(host, 900, 400), g = V.g(svg), out = V.stepText(host);
+    const W = M.stages[0][1], GR = W, AD = +(2 * W).toFixed(1), STATES = +(W + GR + AD).toFixed(1);
+    const PART = { w: ["权重", 1], a: ["激活值", 2], g: ["梯度", 3], o: ["Adam 状态", 7], x: ["其他", 0] };
+    function legend() {
+      let x = 40;
+      ["w", "g", "o", "a", "x"].forEach(k => {
+        const r = V.s("rect", { x, y: 14, width: 12, height: 12, rx: 3, cls: PART[k][1] ? "v-fill-" + PART[k][1] : "v-box dim" }, g);
+        if (PART[k][1]) r.style.opacity = 0.8;
+        V.text(g, x + 18, 20, PART[k][0], "xs", "start"); x += 30 + PART[k][0].length * 13;
+      });
+    }
+    function column(x, w, base, segs, fy) {
+      let y = base;
+      segs.forEach(([k, v]) => {
+        const h = v * fy; if (h <= 0) return;
+        const r = V.s("rect", { x, y: y - h, width: w, height: Math.max(h, 0.8), cls: PART[k][1] ? "v-fill-" + PART[k][1] : "v-box dim" }, g);
+        if (PART[k][1]) r.style.opacity = 0.8;
+        y -= h;
+      });
+      return y;
+    }
+    function draw() {
+      V.clear(g); legend();
+      const base = 360;
+      if (mode === "step") {
+        const fy = 270 / 900, S = M.stages.map(s => s[1]);
+        const cols = [
+          [["w", W]],
+          [["w", W], ["a", +(S[1] - W).toFixed(1)]],
+          [["w", W], ["g", GR], ["x", +(S[2] - W - GR).toFixed(1)]],
+          [["w", W], ["g", GR], ["o", AD], ["x", +(S[3] - STATES).toFixed(1)]],
+          [["w", W], ["o", AD], ["x", +(S[4] - W - AD).toFixed(1)]]
+        ];
+        const xs = [50, 170, 450, 590, 730], cw = 70;
+        V.s("line", { x1: 30, x2: 880, y1: base - M.peak * fy, y2: base - M.peak * fy, cls: "v-line dash bad" }, g);
+        V.text(g, 880, base - M.peak * fy - 8, `第 2 步起每步的峰值 ${M.peak} MB`, "xs b bad", "end");
+        cols.forEach((c, i) => {
+          const top = column(xs[i], cw, base, c, fy);
+          V.text(g, xs[i] + cw / 2, top - 10, S[i].toFixed(1), "sm b mono", "middle", HALO);
+          V.text(g, xs[i] + cw / 2, base + 16, M.stages[i][0], "xs");
+          if (i < 4) V.arrow(g, xs[i] + cw + 4, base - 20, (i === 1 ? 450 : xs[i + 1]) - 4, base - 20, { cls: "thin" });
+        });
+        // 激活值按模块拆开
+        const sv = M.saved.filter(s => s[1] > 0), act = S[1] - W;
+        let y = base - W * fy, lab = [];
+        sv.forEach(([name, v]) => { const h = v * fy; lab.push({ name, v, yc: y - h / 2 }); V.s("line", { x1: 170, x2: 240, y1: y - h, y2: y - h, cls: "v-grid" }, g); y -= h; });
+        let ly = lab.map(l => l.yc);
+        for (let i = 1; i < ly.length; i++) if (ly[i - 1] - ly[i] < 15) ly[i] = ly[i - 1] - 15;
+        const topLab = Math.min(...ly);
+        lab.forEach((l, i) => {
+          V.s("path", { d: `M242 ${l.yc} L256 ${ly[i]} L262 ${ly[i]}`, cls: "v-line thin" }, g);
+          V.text(g, 266, ly[i], `${l.name} ${l.v.toFixed(1)}`, "xs", "start");
+        });
+        V.text(g, 266, Math.min(topLab, base - (W + act) * fy) - 18, `其中激活值 ≈ ${act.toFixed(1)} MB：`, "xs b hl", "start");
+        out.innerHTML = `权重 ${W} MB、梯度 ${GR} MB、Adam 状态 ${AD} MB（${M.n.toLocaleString()} 个参数 × 16 字节）。前向之后显存里大部分是<b>激活值</b>，反向一结束就释放；Adam 状态在第一次更新时才创建，之后一直占着。“其他”是批次数据、损失、Adam 的步数计数器等零碎。`;
+      } else {
+        const fy = 290 / 4096, cw = 80;
+        V.s("line", { x1: 30, x2: 880, y1: base - 4096 * fy, y2: base - 4096 * fy, cls: "v-line dash bad" }, g);
+        V.text(g, 880, base - 4096 * fy - 8, "显卡总共 4096 MB", "xs b bad", "end");
+        M.batch.forEach(([B, act, peak], i) => {
+          const x = 90 + i * 160;
+          const top = column(x, cw, base, [["w", W], ["g", GR], ["o", AD], ["a", act], ["x", +(peak - STATES - act).toFixed(1)]], fy);
+          V.text(g, x + cw / 2, top - 10, peak.toFixed(1), "sm b mono");
+          V.text(g, x + cw / 2, base + 16, "B = " + B, "sm");
+          V.text(g, x + cw + 6, base - (STATES + act / 2) * fy, act.toFixed(0), "xs mono hl", "start");
+        });
+        out.innerHTML = `模型状态固定是 ${STATES} MB（底部三层），激活值和批次成正比：${M.batch.map(b => b[1].toFixed(1)).join(" → ")} MB。柱子旁边的橙色数字是激活值，顶上是一步的峰值；“其他”主要是反向时的临时张量。`;
+      }
+    }
+    draw();
+  })();
+
+  /* ---------- 5. 浮点数的位 ---------- */
+  (function () {
+    const host = V.$("#viz-float");
+    const row = top0(V.controls(host));
+    const PRE = ["0.1", "1.0001", "70000", "1e-8", "3.14159", "65504"];
+    let val = "0.1";
+    V.seg(row, PRE.map(v => [v, v]), val, v => { val = v; inp.value = v; draw(); });
+    const inp = V.input(row, "或输入", val, v => { val = v; draw(); }, { size: 10 });
+    const svg = V.svg(host, 900, 340), g = V.g(svg), out = V.stepText(host);
+    const f32 = new Float32Array(1), u32 = new Uint32Array(f32.buffer);
+    const bits32 = v => { f32[0] = v; return u32[0] >>> 0; };
+    const from32 = b => { u32[0] = b >>> 0; return f32[0]; };
+    const toBF16 = v => isNaN(v) ? 0x7fc0 : ((bits32(v) + 0x7fff + ((bits32(v) >>> 16) & 1)) >>> 16) & 0xffff;
+    function toF16(v) {
+      const x = bits32(v), sign = (x >>> 31) << 15, e = (x >>> 23) & 0xff, m = x & 0x7fffff;
+      if (e === 255) return sign | 0x7c00 | (m ? 0x200 : 0);
+      let E = e - 127 + 15;
+      if (E >= 31) return sign | 0x7c00;
+      if (E <= 0) {
+        if (E < -10) return sign;
+        const M = m | 0x800000, sh = 14 - E;
+        let hm = Math.floor(M / 2 ** sh); const rem = M - hm * 2 ** sh, half = 2 ** (sh - 1);
+        if (rem > half || (rem === half && (hm & 1))) hm++;
+        return sign | hm;
+      }
+      let hm = m >>> 13; const rem = m & 0x1fff;
+      if (rem > 0x1000 || (rem === 0x1000 && (hm & 1))) { hm++; if (hm === 0x400) { hm = 0; E++; if (E >= 31) return sign | 0x7c00; } }
+      return sign | (E << 10) | hm;
+    }
+    const FMT = [
+      { name: "FP32", e: 8, m: 23, bits: v => bits32(v) },
+      { name: "BF16", e: 8, m: 7, bits: v => toBF16(v) },
+      { name: "FP16", e: 5, m: 10, bits: v => toF16(v) }
+    ];
+    function decode(f, b) {
+      const n = 1 + f.e + f.m, s = b >>> (n - 1) & 1, E = (b >>> f.m) & ((1 << f.e) - 1), M = b & ((1 << f.m) - 1), bias = (1 << (f.e - 1)) - 1;
+      if (E === (1 << f.e) - 1) return { v: M ? NaN : (s ? -Infinity : Infinity), s, E, M, bias, kind: M ? "nan" : "inf" };
+      if (E === 0) return { v: (s ? -1 : 1) * M / 2 ** f.m * 2 ** (1 - bias), s, E, M, bias, kind: M ? "sub" : "zero" };
+      return { v: (s ? -1 : 1) * (1 + M / 2 ** f.m) * 2 ** (E - bias), s, E, M, bias, kind: "norm" };
+    }
+    const nice = v => !isFinite(v) ? (v > 0 ? "inf" : "-inf") : v === 0 ? "0" : String(Number(v.toPrecision(10)));
+    function draw() {
+      V.clear(g);
+      const v = Number(val);
+      if (val.trim() === "" || isNaN(v)) { out.innerHTML = "请输入一个数，比如 0.1、1e-5 或 123456。"; return; }
+      const x0 = 120, bw = 22;
+      FMT.forEach((f, r) => {
+        const y = 30 + r * 104, b = f.bits(v), n = 1 + f.e + f.m, d = decode(f, b);
+        V.text(g, 16, y + 13, f.name, "sm b", "start");
+        V.text(g, 16, y + 31, `1 + ${f.e} + ${f.m}`, "xs mute mono", "start");
+        V.range(n).forEach(i => {
+          const bit = (n - 1 - i >= 31 ? Math.floor(b / 2 ** 31) : b >>> (n - 1 - i)) & 1;
+          const part = i === 0 ? 7 : i <= f.e ? 1 : 2;
+          const rc = V.s("rect", { x: x0 + i * bw, y, width: bw - 3, height: 26, rx: 3, cls: "v-fill-" + part }, g);
+          rc.style.opacity = bit ? 0.85 : 0.13;
+          V.text(g, x0 + i * bw + (bw - 3) / 2, y + 13, bit, "xs mono b");
+        });
+        V.text(g, x0 + (bw - 3) / 2, y + 40, "符号", "xs mute");
+        V.text(g, x0 + bw + (f.e * bw - 3) / 2, y + 40, `指数 ${f.e} 位 = ${d.E}`, "xs blue");
+        V.text(g, x0 + (1 + f.e) * bw + (f.m * bw - 3) / 2, y + 40, `尾数 ${f.m} 位`, "xs hl");
+        let formula;
+        if (d.kind === "norm") formula = `= ${d.s ? "−" : "+"}1.${"尾数"} × 2${SUP(d.E - d.bias)} = ${d.s ? "−" : ""}${(1 + d.M / 2 ** f.m).toPrecision(8)} × 2${SUP(d.E - d.bias)}`;
+        else if (d.kind === "sub") formula = `指数全 0：次正规数 = 0.尾数 × 2${SUP(1 - d.bias)}，有效位变少`;
+        else if (d.kind === "zero") formula = v === 0 ? "零" : `太小，<b>下溢成 0</b>`;
+        else formula = d.kind === "inf" ? "指数全 1、尾数全 0：溢出成 inf" : "NaN";
+        const err = isFinite(d.v) && v !== 0 ? Math.abs(d.v - v) / Math.abs(v) : null;
+        V.text(g, x0, y + 64, `存下来的值 ${nice(d.v)}`, "sm b mono", "start");
+        V.text(g, x0 + 300, y + 64, d.kind === "norm" ? formula.replace("1.尾数", "1.尾数").split("= ").slice(-1)[0].replace(/^/, "= ") : formula.replace(/<\/?b>/g, ""), "xs mono" + (d.kind === "inf" || (d.kind === "zero" && v !== 0) ? " bad" : d.kind === "sub" ? " hl" : ""), "start");
+        V.text(g, 880, y + 64, err === null ? "" : `相对误差 ${err === 0 ? "0" : err.toExponential(1)}`, "xs mute mono", "end");
+      });
+      const h = decode(FMT[2], toF16(v)), b = decode(FMT[1], toBF16(v));
+      out.innerHTML = `输入 ${val}。` + (h.kind === "inf" ? "超过 65504，<b class='bad'>FP16 溢出成 inf</b>；BF16 的指数和 FP32 一样有 8 位，存得下。" :
+        h.kind === "zero" && v !== 0 ? "比 FP16 最小的次正规数的一半还小，<b class='bad'>FP16 里变成 0</b>；BF16 存得下，只是不太准。" :
+        h.kind === "sub" ? "在 FP16 里是次正规数：指数已经到底，只能靠尾数前面补 0 表示，有效位数变少。" :
+        `三种格式都存得下，差别在尾数：FP32 有 23 位，FP16 有 10 位，BF16 只有 7 位，相对误差依次变大。`);
+    }
+    draw();
+  })();
+
+  /* ---------- 5b. 累加误差 ---------- */
+  (function () {
+    const host = V.$("#viz-accum"), A = D.float_formats.accum;
+    const xs = A[0].map((_, i) => (i + 1) * 250);
+    const C = V.chart(host, { w: 780, h: 280, x: { min: 0, max: 10000, ticks: [0, 2000, 4000, 6000, 8000, 10000], label: "累加次数", name: "累加次数" },
+      y: { min: 0, max: 1.05, ticks: [0, 0.25, 0.5, 0.75, 1], label: "和", tipFmt: v => v.toFixed(6) } });
+    C.update([
+      { name: "FP32", slot: 1, pts: xs.map((x, i) => [x, A[0][i]]) },
+      { name: "FP16", slot: 2, pts: xs.map((x, i) => [x, A[1][i]]) },
+      { name: "BF16", slot: 3, pts: xs.map((x, i) => [x, A[2][i]]) },
+      { name: "正确答案", slot: 8, dash: true, width: 1.2, pts: [[0, 0], [10000, 1]] }
+    ]);
+  })();
+
+  /* ---------- 6a. 梯度与 FP16 的范围 ---------- */
+  (function () {
+    const host = V.$("#viz-range"), G = D.float_formats.grad;
+    const row = top0(V.controls(host));
+    let k = 0;
+    V.slider(row, "损失乘以 2^k，k =", 0, 24, k, 1, v => { k = v; draw(); }, v => v + (v ? `（× ${(2 ** v).toLocaleString()}）` : "（不缩放）"));
+    const svg = V.svg(host, 900, 310), g = V.g(svg), out = V.stepText(host);
+    const N = G.hist.reduce((a, b) => a + b, 0), lo = G.lo, mx = Math.max(...G.hist);
+    const L0 = -46, L1 = 24, x0 = 50, x1 = 880, X = v => x0 + (v - L0) / (L1 - L0) * (x1 - x0), by = 250, bh = 170;
+    const ZONES = [[L0, -25, "bad", "变成 0"], [-25, -14, "yellow", "次正规数"], [-14, 16, "ok", "FP16 正规数"], [16, L1, "bad", "溢出 inf"]];
+    function draw() {
+      V.clear(g);
+      ZONES.forEach(([a, b, cls, lab]) => {
+        V.s("rect", { x: X(a), y: 40, width: X(b) - X(a), height: by - 40, cls: "v-box " + cls, style: "stroke:none" }, g);
+        V.text(g, (X(a) + X(b)) / 2, 54, lab, "xs b");
+      });
+      G.hist.forEach((c, i) => {
+        if (!c) return;
+        const a = lo + i + k, h = Math.max(1, c / mx * bh);
+        V.s("rect", { x: X(a) + 1, y: by - h, width: X(a + 1) - X(a) - 2, height: h, rx: 2, cls: "v-fill-1" }, g);
+      });
+      V.s("line", { x1: x0, x2: x1, y1: by, y2: by, cls: "v-axis" }, g);
+      for (let t = -40; t <= 20; t += 8) { V.s("line", { x1: X(t), x2: X(t), y1: by, y2: by + 5, cls: "v-axis" }, g); V.text(g, X(t), by + 18, "2" + SUP(t), "xs mono mute"); }
+      [[-24, "最小次正规数 2⁻²⁴"], [-14, "最小正规数 2⁻¹⁴"], [16, "65504 ≈ 2¹⁶"]].forEach(([t, s], i) => V.text(g, X(t), by + 36 + (i === 1 ? 14 : 0), s, "xs mute"));
+      let z = 0, s = 0, o = 0;
+      G.hist.forEach((c, i) => { const a = lo + i + k; if (a + 1 <= -25) z += c; else if (a >= -25 && a + 1 <= -14) s += c; if (a >= 16) o += c; });
+      out.innerHTML = `${N.toLocaleString()} 个梯度元素，乘以 2${SUP(k)} 后转成 FP16：变成 0 的 <b>${pct(z / N)}</b>，落进次正规数的 ${pct(s / N)}，溢出的 ${pct(o / N)}。` +
+        (o > 0 ? "<b class='bad'>缩放太大，最大的梯度溢出成 inf 了</b>：GradScaler 遇到这种情况会跳过这一步并把系数减半。" : k === 0 ? "不缩放时，最小的那一截梯度在 FP16 里消失了。" : "");
+    }
+    draw();
+  })();
+
+  /* ---------- 6b. 混合精度的一步 ---------- */
+  (function () {
+    const host = V.$("#viz-ampflow");
+    const svg = V.svg(host, 900, 300), g = V.g(svg);
+    const N = [
+      { id: 0, x: 20, y: 40, w: 160, t: "主权重", d: "FP32" },
+      { id: 1, x: 240, y: 40, w: 160, t: "16 位副本", d: "FP16" },
+      { id: 2, x: 460, y: 40, w: 200, t: "前向", d: "FP16 + FP32" },
+      { id: 3, x: 720, y: 40, w: 160, t: "损失 L", d: "FP32" },
+      { id: 4, x: 720, y: 190, w: 160, t: "L × S", d: "FP32" },
+      { id: 5, x: 460, y: 190, w: 200, t: "反向：梯度 × S", d: "FP16" },
+      { id: 6, x: 240, y: 190, w: 160, t: "÷ S，查 inf", d: "FP32" },
+      { id: 7, x: 20, y: 190, w: 160, t: "更新或跳过", d: "FP32" }
+    ];
+    const ON = [[0], [1], [2], [3, 4], [5], [6], [7, 0]];
+    const steps = [
+      { text: "<b>主权重</b>：参数一直以 FP32 保存，AdamW 的两份状态也是 FP32。更新量哪怕只有权重的万分之一，加到 FP32 上也不会被舍入掉。" },
+      { text: "<b>16 位副本</b>：进入 <code>autocast</code> 后，线性层、矩阵乘法把权重和输入转成 FP16 再算；同一次前向里，权重的 FP16 副本会缓存起来重复使用。" },
+      { text: "<b>前向</b>：矩阵乘法用 FP16，跑在张量核心上；softmax、LayerNorm、交叉熵这些对精度敏感的运算，autocast 自动改用 FP32。" },
+      { text: "<b>损失 × S</b>：GradScaler 把损失乘以 S（初始 65536 = 2¹⁶）。由链式法则，之后的每个梯度也都被放大 S 倍。" },
+      { text: "<b>反向</b>：各层的梯度按 FP16 计算，最后累加进 FP32 参数的 <code>.grad</code>。一个真实大小为 2 × 10⁻⁸ 的梯度，在 FP16 里会变成 0（比 2⁻²⁵ ≈ 2.98 × 10⁻⁸ 还小）；放大 65536 倍后是 1.31 × 10⁻³，FP16 存得下。" },
+      { text: "<b>unscale</b>：<code>scaler.unscale_(opt)</code> 把梯度除以 S，还原成真实大小（1.31 × 10⁻³ ÷ 65536 ≈ 2 × 10⁻⁸，在 FP32 里没问题），同时检查有没有 inf 或 NaN。梯度裁剪要放在这一步之后。" },
+      { text: "<b>更新或跳过</b>：没有 inf 就用还原后的梯度更新 FP32 主权重；有 inf 就跳过这一步，并把 S 减半。连续 2000 步没出问题，S 翻倍。然后回到第一步。" }
+    ];
+    function node(n, on) {
+      V.box(g, n.x, n.y, n.w, 64, { cls: on ? "hl" : "", label: n.t });
+      const fp32 = n.d === "FP32", both = n.d.includes("+");
+      const tw = both ? 96 : 44, tx = n.x + n.w / 2 - tw / 2;
+      V.s("rect", { x: tx, y: n.y + 72, width: tw, height: 18, rx: 9, cls: fp32 ? "v-fill-1" : both ? "v-fill-7" : "v-fill-2" }, g).style.opacity = 0.85;
+      V.text(g, n.x + n.w / 2, n.y + 81, n.d, "xs b", "middle", { style: "fill:#fff" });
+    }
+    V.stepper(host, {
+      steps, render(st, i) {
+        V.clear(g);
+        const on = ON[i];
+        V.arrow(g, 182, 72, 238, 72, { cls: on.includes(1) ? "hl" : "" });
+        V.arrow(g, 402, 72, 458, 72, { cls: on.includes(2) ? "hl" : "" });
+        V.arrow(g, 662, 72, 718, 72, { cls: on.includes(3) ? "hl" : "" });
+        V.arrow(g, 800, 134, 800, 188, { cls: on.includes(4) ? "hl" : "" });
+        V.text(g, 808, 161, "× S", "sm b" + (on.includes(4) ? " hl" : ""), "start");
+        V.arrow(g, 718, 222, 662, 222, { cls: on.includes(5) ? "hl" : "" });
+        V.arrow(g, 458, 222, 402, 222, { cls: on.includes(6) ? "hl" : "" });
+        V.arrow(g, 238, 222, 182, 222, { cls: on.includes(7) ? "hl" : "" });
+        V.arrow(g, 100, 188, 100, 134, { cls: i === 6 ? "hl" : "", dash: true });
+        N.forEach(n => node(n, on.includes(n.id)));
+        if (i === 4) V.text(g, 560, 290, "2 × 10⁻⁸ × 65536 = 1.31 × 10⁻³", "xs b mono hl");
+        if (i === 5) V.text(g, 320, 290, "1.31 × 10⁻³ ÷ 65536 ≈ 2 × 10⁻⁸", "xs b mono hl");
+      }
+    });
+  })();
+
+  /* ---------- 6c. 四种精度训练 ---------- */
+  (function () {
+    const host = V.$("#viz-amp"), R = D.amp_train.runs, SLOT = [1, 2, 8, 3];
+    const row = top0(V.controls(host));
+    let mode = "loss";
+    V.seg(row, [["loss", "训练损失"], ["diff", "与 FP32 之差"], ["cost", "速度与显存"]], mode, v => { mode = v; build(); });
+    const box = V.h("div"); host.appendChild(box);
+    const out = V.stepText(host);
+    const steps = R[0].loss.map((_, i) => (i + 1) * 20);
+    function build() {
+      box.innerHTML = "";
+      if (mode === "cost") return cost();
+      const ser = R.map((r, j) => ({ name: r.name, slot: SLOT[j], dash: j === 2, pts: steps.map((s, i) => [s, mode === "loss" ? r.loss[i] : +(r.loss[i] - R[0].loss[i]).toFixed(4)]) }));
+      const use = mode === "loss" ? ser : ser.slice(1);
+      const all = use.flatMap(s => s.pts.map(p => p[1]));
+      const lo = Math.floor(Math.min(...all) * 50) / 50, hi = Math.ceil(Math.max(...all) * 50) / 50;
+      const C = V.chart(box, { w: 780, h: 300, margin: { r: 40 }, endLabels: false,
+        x: { min: 20, max: 400, ticks: [20, 100, 200, 300, 400], label: "训练步数", name: "第几步" },
+        y: mode === "loss" ? { min: 3.7, max: 6.0, ticks: [4, 4.5, 5, 5.5, 6], label: "训练损失", tipFmt: v => v.toFixed(4) }
+          : { min: lo, max: hi, label: "减去 FP32 的损失", tipFmt: v => (v > 0 ? "+" : "") + v.toFixed(4) } });
+      C.update(use);
+      if (mode === "diff") V.s("line", { x1: C.fx(20), x2: C.fx(400), y1: C.fy(0), y2: C.fy(0), cls: "v-line thin" }, C.gData);
+      out.innerHTML = mode === "loss" ? "四条曲线几乎重合。损失不是单调下降，因为每 20 步记录的是那一步那一个批次的损失。"
+        : "以 FP32 为 0 看差别：FP16 + GradScaler 和 BF16 围着 0 上下摆动，FP16 不缩放的那条大多在 0 上面，学得慢一些。";
+    }
+    function cost() {
+      const svg = V.svg(box, 900, 260), g = V.g(svg);
+      const cols = [["每步用时（ms）", "ms", 260], ["显存峰值（MB）", "peak", 960], ["验证损失", "val", 4.4]];
+      R.forEach((r, j) => V.text(g, 20, 66 + j * 46, r.name, "sm b", "start"));
+      cols.forEach(([t, key, max], c) => {
+        const x0 = 190 + c * 240, W = 170;
+        V.text(g, x0, 30, t, "sm b", "start");
+        R.forEach((r, j) => {
+          const y = 54 + j * 46, v = r[key], w = key === "val" ? (v - 3.9) / (max - 3.9) * W : v / max * W;
+          V.s("rect", { x: x0, y, width: w, height: 24, rx: 4, cls: "v-fill-" + SLOT[j] }, g).style.opacity = 0.8;
+          V.text(g, x0 + w + 6, y + 12, key === "val" ? v.toFixed(3) : key === "ms" ? v.toFixed(1) : String(v), "sm mono b", "start");
+        });
+      });
+      V.text(g, 670, 245, "验证损失的条形从 3.9 开始画", "xs mute", "start");
+      const b = R[0];
+      out.innerHTML = R.slice(1).map(r => `${r.name}：快 <b>${(b.ms / r.ms).toFixed(2)}</b> 倍，显存峰值是 FP32 的 ${Math.round(r.peak / b.peak * 100)}%`).join("；") + "。";
+    }
+    build();
+  })();
+
+  /* ---------- 7. 激活检查点 ---------- */
+  (function () {
+    const host = V.$("#viz-ckpt");
+    const row = top0(V.controls(host));
+    let mode = "ckpt";
+    const svg = V.svg(host, 900, 330), g = V.g(svg);
+    const L = 6, A = 100, Hh = 6.3;
+    const PH = ["开始"].concat(V.range(L).map(i => `前向：块 ${i + 1}`), V.range(L).map(i => `反向：块 ${L - i}`));
+    function state(m, p) {      // 返回每块的 {h, a, temp} 和总量
+      const s = V.range(L).map(() => ({ h: false, a: false, temp: false, cur: false }));
+      if (p >= 1 && p <= L) {
+        const i = p - 1;
+        for (let j = 0; j <= i; j++) { if (m === "plain") s[j].a = true; else s[j].h = true; }
+        if (m === "ckpt") { s[i].a = true; s[i].temp = true; }
+        s[i].cur = true;
+      } else if (p > L) {
+        const i = 2 * L - p;
+        for (let j = 0; j <= i; j++) { if (m === "plain") s[j].a = true; else s[j].h = true; }
+        if (m === "ckpt") { s[i].a = true; s[i].temp = true; }
+        s[i].cur = true;
+      }
+      const tot = s.reduce((t, b) => t + (b.a ? A : 0) + (b.h ? Hh : 0), 0);
+      return { s, tot };
+    }
+    const curve = m => PH.map((_, p) => state(m, p).tot);
+    const steps = PH.map((t, p) => ({ text: "" }));
+    let out;
+    const sp = V.stepper(host, {
+      steps, auto: 900, noText: true,
+      extra: r => V.seg(r, [["plain", "普通训练"], ["ckpt", "激活检查点"]], mode, v => { mode = v; sp.go(sp.index); }),
+      render(st, p) {
+        V.clear(g);
+        const { s, tot } = state(mode, p), fy = 230 / 620, base = 290;
+        V.text(g, 20, 24, PH[p], "sm b", "start");
+        s.forEach((b, i) => {
+          const x = 40 + i * 66;
+          V.s("rect", { x, y: base - 620 * fy, width: 50, height: 620 * fy, cls: "v-box region" }, g).style.opacity = 0.4;
+          let y = base;
+          if (b.h) { const h = Hh * fy; V.s("rect", { x, y: y - h, width: 50, height: Math.max(h, 2), cls: "v-fill-1" }, g); y -= Math.max(h, 2); }
+          if (b.a) { const h = A * fy; const r = V.s("rect", { x, y: y - h, width: 50, height: h, cls: "v-fill-2" }, g); r.style.opacity = b.temp ? 0.45 : 0.85; if (b.temp) r.setAttribute("stroke-dasharray", "4 3"); }
+          V.text(g, x + 25, base + 16, "块 " + (i + 1), "xs" + (b.cur ? " b hl" : ""));
+        });
+        V.text(g, 40, 300 + 22, "蓝：块的输入（6.3 MB）  橙：块内部的激活值（约 100 MB），虚线框 = 临时算出来、用完就扔", "xs mute", "start");
+        // 右边：总量曲线
+        const cx = 480, cw = 390, ch = 220, cy = 260, mxv = 620;
+        const X = q => cx + q / (PH.length - 1) * cw, Y = v => cy - v / mxv * ch;
+        V.s("line", { x1: cx, x2: cx + cw, y1: cy, y2: cy, cls: "v-axis" }, g);
+        V.s("line", { x1: cx, x2: cx, y1: cy - ch, y2: cy, cls: "v-axis" }, g);
+        [0, 200, 400, 600].forEach(v => { V.s("line", { x1: cx, x2: cx + cw, y1: Y(v), y2: Y(v), cls: "v-grid" }, g); V.text(g, cx - 6, Y(v), v, "xs mute mono", "end"); });
+        V.text(g, cx + cw / 2, cy + 18, "前向 →｜← 反向", "xs mute");
+        V.text(g, cx, cy - ch - 12, "激活值总量（MB，示意）", "xs mute", "start");
+        ["plain", "ckpt"].forEach(m => {
+          const c = curve(m), on = m === mode;
+          const d = c.map((v, q) => (q ? "L" : "M") + X(q).toFixed(1) + "," + Y(v).toFixed(1)).join(" ");
+          const path = V.s("path", { d, cls: "v-line " + (m === "plain" ? "v-stroke-2" : "v-stroke-1"), "stroke-width": on ? 2.6 : 1.4 }, g);
+          if (!on) path.style.opacity = 0.35;
+          const pk = Math.max(...c);
+          V.text(g, cx + cw + 4, Y(c[L]) , (m === "plain" ? "普通" : "检查点"), "xs b", "start");
+          if (on) V.text(g, X(c.indexOf(pk)), Y(pk) - 10, "峰值 " + pk.toFixed(0), "xs b", "middle", HALO);
+        });
+        V.s("circle", { cx: X(p), cy: Y(tot), r: 5, cls: mode === "plain" ? "v-fill-2" : "v-fill-1", stroke: "var(--surface)", "stroke-width": 2 }, g);
+        out.innerHTML = (mode === "plain"
+          ? (p === 0 ? "普通训练：前向时每个块都把反向要用的中间结果存下来。" : p <= L ? `块 ${p} 的激活值存下来，一直留到反向用到它为止。现在共 ${tot.toFixed(0)} MB。` : `反向从最后一块开始，用完块 ${2 * L - p} 的激活值就释放。现在共 ${tot.toFixed(0)} MB。`)
+          : (p === 0 ? "激活检查点：前向时只留每个块的输入。" : p <= L ? `块 ${p} 照常前向，内部的中间结果算完就扔，只留下它的输入（6.3 MB）。现在共 ${tot.toFixed(1)} MB。` : `反向到块 ${2 * L - p}：从保存的输入重新做一遍这个块的前向，得到激活值，算完梯度再扔掉。多花一次前向的计算。现在共 ${tot.toFixed(1)} MB。`));
+      }
+    });
+    out = V.stepText(host);
+  })();
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,632 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 章 关系模型与 SQL · 数据库系统 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="06" data-chapter="1">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">数据库系统 · 第 1 章</p>
+  <h1>关系模型与 SQL</h1>
+  <p class="lead">把数据存进文件很容易，难的是之后的一切：怎样快速找到想要的记录？怎样保证没人写进一个 101 分？两个程序同时修改怎么办？写到一半断电了怎么办？数据库管理系统把这些问题统一解决掉，留给使用者的只是一个简洁的模型——<b>关系</b>，也就是一张张表——和一门<b>声明式</b>的语言 SQL：你只说要什么，不说怎么拿。</p>
+  <p class="question"><b>核心问题</b>怎样用一种声明式的语言，从一堆表里问出想要的答案？</p>
+  <div class="chips"><span class="chip">约 150 分钟</span><span class="chip">8 节</span><span class="chip">交互：文件与数据库 · 关系的术语 · SELECT 执行顺序 · 七种连接 · 分组聚合 · 三值逻辑 · 集合运算 · 相关子查询 · 约束检查 · SQL 注入</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>为什么需要数据库</h2>
+<div class="key">用文件保存数据，程序要自己负责查找、校验、并发和崩溃恢复，而且每个程序都要重写一遍。<b>数据库管理系统</b>（DBMS）把这些通用的难题集中解决：数据按统一的<b>模型</b>组织，用<b>查询语言</b>访问，由系统保证<b>完整性</b>、<b>并发安全</b>和<b>持久性</b>。应用程序和数据的物理存储方式也因此解耦——这叫<b>数据独立性</b>。</div>
+<div class="viz" id="viz-why">
+  <p class="viz-title">同一个需求：文件 + 自己写代码，还是数据库</p>
+  <p class="viz-hint">成绩保存在 grades.csv 里。切换四种常见的需求。</p>
+</div>
+<p>1970 年，IBM 的 Edgar Codd 提出了<b>关系模型</b>：把所有数据都表示成表，用基于集合论的运算来查询。在此之前的层次模型和网状模型要求程序员顺着指针一步步“导航”到数据；关系模型让人只描述结果应当满足的条件，具体怎样找由系统决定。这个“说什么而不说怎么做”的思想，正是此后半个世纪关系数据库长盛不衰的原因，也是第 4 章查询优化能够存在的前提。</p>
+</section>
+
+<section class="sec">
+<h2>关系模型：表、行、列、键</h2>
+<div class="key">一个<b>关系</b>就是一张表，表的结构叫<b>模式</b>（表名 + 各列的名字和类型），表中当前存放的数据叫<b>实例</b>。每一行是一个<b>元组</b>，每一列是一个<b>属性</b>，属性的取值范围叫<b>域</b>。能唯一标识一行的最小属性组叫<b>候选键</b>，选定其中一个作为<b>主键</b>；一张表中引用另一张表主键的列叫<b>外键</b>，表与表之间的联系全靠它。</div>
+<div class="viz" id="viz-model">
+  <p class="viz-title">一个选课数据库</p>
+  <p class="viz-hint">点击术语，看它在表中指的是什么。主键在模式中以下划线标出。</p>
+</div>
+<p>严格地说，关系是元组的<b>集合</b>：没有重复的行，行之间也没有顺序。SQL 的表在这两点上都放宽了：允许重复行（所以需要 <code>DISTINCT</code>），而查询结果的顺序<b>只有</b>在写了 <code>ORDER BY</code> 时才有保证——即使某次运行看起来是按主键排好的，那也只是巧合。</p>
+<pre data-lang="sql" data-title="建表：模式写在 CREATE TABLE 里">
+CREATE TABLE students (
+  id    INTEGER PRIMARY KEY,
+  name  TEXT NOT NULL,
+  major TEXT
+);
+CREATE TABLE enrollments (
+  student_id  INTEGER NOT NULL REFERENCES students(id),
+  course_code TEXT    NOT NULL REFERENCES courses(code),
+  score       INTEGER CHECK (score BETWEEN 0 AND 100),
+  PRIMARY KEY (student_id, course_code)        -- 复合主键：同一个学生同一门课只有一条
+);
+</pre>
+</section>
+
+<section class="sec">
+<h2>SELECT 的逻辑执行顺序</h2>
+<div class="key">SQL 子句的<b>书写顺序</b>是 SELECT → FROM → WHERE → GROUP BY → HAVING → ORDER BY → LIMIT，但它们的<b>逻辑执行顺序</b>是 FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT。每一步都接收上一步产生的表，产生一张新表。记住这个顺序，就能解释大部分“为什么这里不能用这个列名”的困惑。</div>
+<div class="viz" id="viz-order">
+  <p class="viz-title">一条查询的七个步骤</p>
+  <p class="viz-hint">单步执行，观察每一步之后的中间结果。左侧高亮的是当前步骤对应的子句。</p>
+</div>
+<p>由此可以推出几条规则：WHERE 在分组之前执行，所以不能在 WHERE 里用聚合函数（要用 HAVING）；SELECT 在 WHERE 之后执行，所以 WHERE 里不能用 SELECT 中定义的别名，而 ORDER BY 可以；分组之后每组只剩一行，所以 SELECT 中只能出现分组列和聚合函数。“逻辑顺序”描述的是结果应当<b>等价于</b>按这个顺序计算——数据库实际执行时会大幅调整（第 4 章），但结果不会变。</p>
+<pre data-lang="python" data-title="filter_sort.py：排序要写全，结果才确定">
+rows = db.execute('''
+  SELECT name, score FROM grades WHERE score >= ?
+  ORDER BY score DESC, id ASC LIMIT 2
+''', (60,)).fetchall()
+assert rows == [('Mei', 95), ('Bo', 95)]   # 两人同分时按 id 决定先后
+</pre>
+</section>
+
+<section class="sec">
+<h2>连接：把表拼起来</h2>
+<div class="key">规范的表设计会把数据拆到多张表里（第 2 章），查询时再用<b>连接</b>（JOIN）拼起来。概念上，连接先做两张表的<b>笛卡尔积</b>（每一行和每一行配对），再按连接条件筛选。<b>内连接</b>只保留匹配的行对；<b>外连接</b>还会保留某一侧没有匹配的行，另一侧的列填 NULL。</div>
+<div class="viz" id="viz-join">
+  <p class="viz-title">七种连接方式</p>
+  <p class="viz-hint">grades 中有一行的 student_id = 4，在 students 里不存在（假设这里没有外键约束）。绿色是匹配上的行，橙色是没有匹配但被外连接保留的行，划掉的是被丢弃的行。</p>
+</div>
+<p><b>半连接</b>（EXISTS / IN）和<b>反连接</b>（NOT EXISTS）不是独立的 JOIN 关键字，但优化器内部把它们当作连接处理：半连接只关心“有没有匹配”，每个左侧行最多输出一次，不会像内连接那样因为多次匹配而重复。“找出没有选课的学生”这类问题，用反连接表达最清楚。</p>
+</section>
+
+<section class="sec">
+<h2>分组与聚合</h2>
+<div class="key"><b>GROUP BY</b> 把分组列取值相同的行归为一组，每组输出一行；<b>聚合函数</b>（COUNT、SUM、AVG、MAX、MIN）把一组中的多个值压缩成一个。<b>HAVING</b> 在分组之后按聚合结果过滤组，WHERE 则是在分组之前过滤行。聚合函数会<b>忽略 NULL</b>，只有 <code>COUNT(*)</code> 数的是行数。</div>
+<div class="viz" id="viz-group">
+  <p class="viz-title">分组、聚合与 HAVING</p>
+  <p class="viz-hint">Bo 的 SQL 缺考，成绩是 NULL。切换分组方式、聚合函数和 HAVING 条件。</p>
+</div>
+<p>分组统计是数据分析最常用的操作，也是检查数据质量的利器。<code>split_leakage.py</code> 用一条 <code>GROUP BY entity_id HAVING COUNT(DISTINCT split) &gt; 1</code> 找出同一个实体被同时分到训练集和测试集的情况——这是机器学习实验中常见的数据泄漏。</p>
+</section>
+
+<section class="sec">
+<h2>NULL 与三值逻辑</h2>
+<div class="key"><b>NULL</b> 表示“值未知或不存在”，它不是 0，也不是空字符串。任何值与 NULL 比较（包括 <code>NULL = NULL</code>）结果都是第三个真值 <b>UNKNOWN</b>。WHERE 只保留条件为 TRUE 的行，UNKNOWN 和 FALSE 一样被过滤掉。判断是否为 NULL 必须用 <code>IS NULL</code>。</div>
+<table>
+  <thead><tr><th>p</th><th>q</th><th>p AND q</th><th>p OR q</th><th>NOT p</th></tr></thead>
+  <tbody>
+    <tr><td>TRUE</td><td>UNKNOWN</td><td>UNKNOWN</td><td>TRUE</td><td>FALSE</td></tr>
+    <tr><td>FALSE</td><td>UNKNOWN</td><td>FALSE</td><td>UNKNOWN</td><td>TRUE</td></tr>
+    <tr><td>UNKNOWN</td><td>UNKNOWN</td><td>UNKNOWN</td><td>UNKNOWN</td><td>UNKNOWN</td></tr>
+  </tbody>
+</table>
+<p>记忆方法：把 UNKNOWN 想成“可能真也可能假”。<code>FALSE AND ?</code> 无论 ? 是什么都是 FALSE，<code>TRUE OR ?</code> 无论 ? 是什么都是 TRUE；其余情况答案取决于 ?，所以是 UNKNOWN。</p>
+<div class="viz" id="viz-null">
+  <p class="viz-title">WHERE 条件计算器</p>
+  <p class="viz-hint">表 grades 有三行，Bo 的成绩是 NULL。选择一个条件，看每一行算出的真值，以及最终留下哪些行。</p>
+</div>
+<p>NULL 还会出现在许多意想不到的地方：外连接为没有匹配的一侧填入 NULL；聚合空集时 <code>SUM</code>、<code>AVG</code>、<code>MAX</code> 返回 NULL（而 <code>COUNT</code> 返回 0）；<code>GROUP BY</code> 和 <code>DISTINCT</code> 又把所有 NULL 当作同一组。设计表时，能用 <code>NOT NULL</code> 约束排除的地方就排除掉，能少掉很多麻烦。</p>
+</section>
+
+<section class="sec">
+<h2>子查询与集合运算</h2>
+<div class="key">查询的结果本身也是一张表，所以可以嵌套：出现在 FROM 中的子查询相当于一张临时表；出现在 WHERE 中的子查询用 <code>IN</code>、<code>EXISTS</code> 或比较运算符连接；返回单个值的<b>标量子查询</b>可以出现在任何需要一个值的地方。结构相同的两个查询结果还可以做<b>集合运算</b>：UNION（并）、INTERSECT（交）、EXCEPT（差）。</div>
+<div class="viz" id="viz-set">
+  <p class="viz-title">集合运算</p>
+  <p class="viz-hint">A = 选了 Python 的学生，B = 选了 SQL 的学生。注意 UNION 会去重，UNION ALL 不会。</p>
+</div>
+<p>引用了外层查询列的子查询叫<b>相关子查询</b>。按照语义，外层的每一行都要把子查询重新算一遍：</p>
+<div class="viz" id="viz-corr">
+  <p class="viz-title">相关子查询：高于本课平均分的成绩</p>
+  <p class="viz-hint">单步执行。橙色是外层当前处理的行，蓝色是子查询为它扫描的行。</p>
+</div>
+<p>按字面执行，相关子查询的代价是“外层行数 × 子查询代价”。好在优化器通常会把它改写成先分组算出每门课的平均分、再与原表连接的形式，只需扫描两遍。这正是声明式语言的好处：你写的是语义，执行方式由系统挑选。</p>
+</section>
+
+<section class="sec">
+<h2>修改数据与约束</h2>
+<div class="key"><code>INSERT</code>、<code>UPDATE</code>、<code>DELETE</code> 修改数据，<b>约束</b>保证修改之后的数据仍然合法：<code>NOT NULL</code>、<code>UNIQUE</code>、<code>PRIMARY KEY</code>、<code>CHECK</code> 和 <code>FOREIGN KEY</code>（参照完整性）。违反约束的语句会被<b>整条拒绝</b>——一条 UPDATE 改了 100 行，只要其中一行违反约束，100 行都不生效。</div>
+<div class="viz" id="viz-cons">
+  <p class="viz-title">约束检查</p>
+  <p class="viz-hint">依次点击下面的语句，观察哪些被接受、哪些被拒绝、为什么。可以切换外键的删除策略。</p>
+</div>
+<p>约束是数据库的最后一道防线：应用代码里的校验可能有漏洞、可能被绕过、可能有多个程序各写各的，而约束对所有写入一视同仁。另一道必须守住的防线是<b>参数绑定</b>：永远不要把用户输入拼接进 SQL 字符串。</p>
+<div class="viz" id="viz-inject">
+  <p class="viz-title">SQL 注入</p>
+  <p class="viz-hint">在输入框里输入要查询的名字，试试 <code>Lin</code>、<code>Lin' OR '1'='1</code>、<code>x'; DROP TABLE students; --</code>。</p>
+</div>
+<p>参数绑定时，SQL 文本和数据分两次交给数据库：先编译带占位符 <code>?</code> 的语句，再把参数作为纯数据传入，所以参数中的引号永远不会被当作 SQL 语法。<code>safe_updates.py</code> 演示了这一点：用 <code>"Lin' OR 1=1 --"</code> 作为参数查询，结果是空集——数据库确实在找一个名字就叫这串字符的学生。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>为什么用数据库</b>统一解决查询、完整性、并发和持久性，并让应用与物理存储解耦。</div>
+  <div><b>关系模型</b>表（关系）、行（元组）、列（属性）；主键唯一标识一行，外键连接表与表。</div>
+  <div><b>执行顺序</b>FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT。</div>
+  <div><b>连接</b>内连接只要匹配；左 / 右 / 全外连接保留不匹配的行并填 NULL；半连接与反连接只问“有没有”。</div>
+  <div><b>分组聚合</b>每组一行；WHERE 过滤行、HAVING 过滤组；聚合忽略 NULL，COUNT(*) 除外。</div>
+  <div><b>NULL</b>比较得 UNKNOWN，WHERE 只留 TRUE；用 IS NULL 判断；小心 NOT IN 遇到 NULL。</div>
+  <div><b>子查询</b>结果也是表，可以嵌套；相关子查询语义上逐行求值，优化器常改写成连接。</div>
+  <div><b>约束与安全</b>违反约束的语句整条拒绝；用参数绑定，永远不要拼接 SQL。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>对表 <code>grades(name, course, score)</code>，写一条查询：列出每门课的选课人数和最高分，只保留选课人数不少于 2 的课程，按最高分从高到低排列。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="sql">SELECT course, COUNT(*) AS n, MAX(score) AS best
+FROM grades
+GROUP BY course
+HAVING COUNT(*) >= 2
+ORDER BY best DESC;</pre>按课程分组后每组一行；“人数不少于 2”是对组的条件，必须写在 HAVING 中；ORDER BY 在 SELECT 之后执行，所以可以使用别名 best。</div></details></li>
+  <li><p>下面的查询为什么会报错？怎样改？<code>SELECT name, score * 1.1 AS adjusted FROM grades WHERE adjusted &gt; 90;</code><span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>WHERE 在 SELECT 之前执行，此时别名 adjusted 还不存在。改法一：在 WHERE 中重复表达式 <code>WHERE score * 1.1 &gt; 90</code>；改法二：用子查询先算出列，<code>SELECT * FROM (SELECT name, score * 1.1 AS adjusted FROM grades) AS t WHERE adjusted &gt; 90</code>。</div></details></li>
+  <li><p>表 grades 中 score 列的值为 80、100、NULL。<code>COUNT(*)</code>、<code>COUNT(score)</code>、<code>AVG(score)</code> 分别是多少？如果业务上缺考应当按 0 分计算，平均分应该怎么写？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>分别是 3、2、90.0：COUNT(*) 数行，COUNT(score) 和 AVG 都忽略 NULL，AVG = (80 + 100) / 2（<code>null_semantics.py</code>）。按 0 分计算要先把 NULL 换成 0：<code>AVG(COALESCE(score, 0))</code> = 60。注意这两种平均分回答的是不同的问题，选哪个是业务决定，不是技术问题。</div></details></li>
+  <li><p>想列出所有学生和他们 85 分以上的成绩（没有的也要列出），有人写了 <code>SELECT s.name, g.score FROM students s LEFT JOIN grades g ON s.id = g.student_id WHERE g.score &gt; 85</code>。结果有什么问题？怎样改？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>左连接为没有成绩的学生填入 NULL，但随后 WHERE 中的 <code>g.score &gt; 85</code> 对 NULL 得到 UNKNOWN，这些行被过滤掉了；高分以外的行也被过滤，结果等同于内连接。应该把条件放进 ON：<code>LEFT JOIN grades g ON s.id = g.student_id AND g.score &gt; 85</code>。ON 决定“哪些行算匹配”，WHERE 决定“连接后保留哪些行”，对外连接而言两者不同。</div></details></li>
+  <li><p>查询 <code>SELECT name FROM students WHERE id NOT IN (SELECT student_id FROM grades)</code> 本来用得好好的，某天 grades 中混进了一行 student_id 为 NULL 的数据，查询突然返回空集。解释原因，并改写成不受影响的形式。<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div><code>x NOT IN (a, b, NULL)</code> 等价于 <code>x &lt;&gt; a AND x &lt;&gt; b AND x &lt;&gt; NULL</code>。最后一项永远是 UNKNOWN，所以整个条件不可能为 TRUE，所有行都被过滤掉。改用反连接：<pre data-lang="sql">SELECT name FROM students AS s
+WHERE NOT EXISTS (SELECT 1 FROM grades AS g WHERE g.student_id = s.id);</pre>EXISTS 只问子查询有没有返回行，不涉及与 NULL 的比较（<code>joins_subquery.py</code>）。更根本的修复是给 grades.student_id 加上 NOT NULL 约束。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/first_database.py">first_database.py</a> <span class="muted">— 用 Python 自带的 sqlite3 建表、插入、查询</span></li>
+  <li><a href="代码示例/database_constraints.py">database_constraints.py</a> <span class="muted">— NOT NULL、CHECK 与外键拒绝非法数据</span></li>
+  <li><a href="代码示例/filter_sort.py">filter_sort.py</a> <span class="muted">— WHERE、ORDER BY 与 LIMIT；排序键要写全</span></li>
+  <li><a href="代码示例/null_semantics.py">null_semantics.py</a> <span class="muted">— COUNT(*)、COUNT(列)、AVG 与 = NULL、IS NULL</span></li>
+  <li><a href="代码示例/group_aggregate.py">group_aggregate.py</a> <span class="muted">— GROUP BY 与 HAVING</span></li>
+  <li><a href="代码示例/joins_subquery.py">joins_subquery.py</a> <span class="muted">— LEFT JOIN 计数与 NOT EXISTS 反连接</span></li>
+  <li><a href="代码示例/safe_updates.py">safe_updates.py</a> <span class="muted">— 参数绑定、UPDATE 与 DELETE</span></li>
+  <li><a href="代码示例/split_leakage.py">split_leakage.py</a> <span class="muted">— 用 GROUP BY + HAVING 检查训练 / 测试数据泄漏</span></li>
+  <li><b>延伸</b> <span class="muted">— E. F. Codd, <i>A Relational Model of Data for Large Shared Data Banks</i>（1970）；SQLite 官方文档的 “SQL As Understood By SQLite”；SQLBolt 或 PostgreSQL 教程中的交互练习。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 206,
+    nodes: [
+      { s: 1, x: 100, y: 62, t: "为什么需要数据库", w: 170 },
+      { s: 2, x: 300, y: 62, t: "关系模型", w: 170, cls: "accent" },
+      { s: 3, x: 520, y: 62, t: "SELECT 的执行顺序", w: 170, cls: "accent" },
+      { s: 4, x: 740, y: 62, t: "连接", w: 170 },
+      { s: 8, x: 100, y: 150, t: "修改数据与约束", w: 170 },
+      { s: 6, x: 300, y: 150, t: "NULL 与三值逻辑", w: 170 },
+      { s: 5, x: 520, y: 150, t: "分组与聚合", w: 170 },
+      { s: 7, x: 740, y: 150, t: "子查询与集合运算", w: 170 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 3, b: 5 }, { a: 4, b: 7 }, { a: 5, b: 6 }, { a: 2, b: 8 }]
+  });
+
+  /* 1.1 文件 vs 数据库 */
+  (function () {
+    const host = V.$("#viz-why");
+    const row = V.controls(host);
+    const [L, R] = V.grid2(host);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const C = {
+      query: ["找出平均分不低于 80 的课程", `import csv
+from collections import defaultdict
+total, count = defaultdict(int), defaultdict(int)
+with open("grades.csv") as f:
+    for name, course, score in csv.reader(f):
+        total[course] += int(score)
+        count[course] += 1
+for c in sorted(total):
+    if total[c] / count[c] >= 80:
+        print(c)`, `SELECT course FROM grades
+GROUP BY course
+HAVING AVG(score) >= 80
+ORDER BY course;`, "文件方案要自己写遍历、分组、计算的过程，数据量大了还得自己想办法加速；SQL 只描述结果，系统会根据数据量和索引选择执行方式（第 4 章）。"],
+      check: ["防止写入非法成绩", `def add(name, course, score):
+    # 每个写文件的程序都得记得检查……
+    if not 0 <= score <= 100:
+        raise ValueError(score)
+    with open("grades.csv", "a") as f:
+        f.write(f"{name},{course},{score}\\n")
+# 另一个同事的脚本忘了检查，写进了 101`, `CREATE TABLE grades (
+  name   TEXT NOT NULL,
+  course TEXT NOT NULL,
+  score  INTEGER CHECK (score BETWEEN 0 AND 100)
+);
+-- 任何程序写入 101 都会被拒绝`, "校验逻辑分散在各个程序里，只要有一个忘了检查，脏数据就进来了；约束定义在数据库里，对所有写入一律生效。"],
+      conc: ["两个程序同时给 Lin 加 5 分", `# 程序 A 和程序 B 同时运行：
+rows = read_all("grades.csv")   # 都读到 80
+rows["Lin"] += 5                # 都算出 85
+write_all("grades.csv", rows)   # 后写的覆盖先写的
+# 结果是 85，而不是 90：一次更新丢失了`, `UPDATE grades SET score = score + 5
+WHERE name = 'Lin';
+-- 两个事务并发执行，数据库保证
+-- 结果等同于依次执行：90`, "文件没有并发控制，“读—改—写”交错执行会丢失更新；数据库的并发控制保证并发执行的结果等同于某种串行顺序（第 5 章）。"],
+      crash: ["转账写到一半断电", `balances = read_all("accounts.csv")
+balances["A"] -= 30
+write_all("accounts.csv", balances)
+# ← 在这里断电
+balances["B"] += 30
+write_all("accounts.csv", balances)
+# 30 元凭空消失；文件还可能只写了一半`, `BEGIN;
+UPDATE accounts SET balance = balance - 30 WHERE id = 'A';
+UPDATE accounts SET balance = balance + 30 WHERE id = 'B';
+COMMIT;
+-- 崩溃后重启：要么两步都生效，要么都不生效`, "事务把多步修改变成一个不可分割的整体，日志保证提交的修改在崩溃后不会丢失、未提交的修改会被撤销（第 5、6 章）。"]
+    };
+    let k = "query";
+    V.seg(row, [["query", "查询"], ["check", "数据校验"], ["conc", "并发修改"], ["crash", "崩溃"]], k, v => { k = v; draw(); });
+    function draw() {
+      const c = C[k];
+      V.clear(L); V.clear(R);
+      L.appendChild(V.h("p", { class: "viz-title", style: "margin:0 0 6px;font-size:13.5px" }, "文件 + Python：" + c[0]));
+      V.codeView(L, c[1], "python");
+      R.appendChild(V.h("p", { class: "viz-title", style: "margin:0 0 6px;font-size:13.5px" }, "数据库"));
+      V.codeView(R, c[2], "sql");
+      out.textContent = c[3];
+    }
+    draw();
+  })();
+
+  /* 1.2 关系模型术语 */
+  (function () {
+    const host = V.$("#viz-model");
+    const row = V.controls(host);
+    const box = V.h("div", {}); host.appendChild(box);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const STU = [[1, "Lin", "CS"], [2, "Mei", "Math"], [3, "Bo", "CS"]];
+    const CRS = [["CS101", "Python 编程", 3], ["CS205", "数据库", 2], ["MA110", "线性代数", 4]];
+    const ENR = [[1, "CS101", 80], [1, "CS205", 90], [2, "CS101", 95], [3, "MA110", null]];
+    const T = {
+      rel: { txt: "<b>关系</b>就是一整张表。这个数据库由三个关系组成：students、courses 和 enrollments。", f: { s: () => "new" } },
+      tup: { txt: "<b>元组</b>是表中的一行，描述一个实体或一个事实：这一行说的是“学号 2 的学生叫 Mei，主修数学”。", f: { s: (i) => i === 1 ? "hl" : "" } },
+      att: { txt: "<b>属性</b>是表中的一列，有名字和类型。所有行在同一列上描述的是同一种性质。", f: { sc: j => j === 1 ? "hl" : "" } },
+      dom: { txt: "<b>域</b>是属性允许的取值集合。score 的域是 0–100 的整数（由 CHECK 约束保证），NULL 表示这门课还没有成绩。", f: { ec: j => j === 2 ? "hl" : "" } },
+      pk: { txt: "<b>主键</b>唯一标识表中的一行，不允许重复、不允许为 NULL。enrollments 的主键是 (student_id, course_code) 两列的组合：同一学生可以选多门课，同一门课有多个学生，但同一学生同一门课只有一行。", f: { sc: j => j === 0 ? "hl" : "", cc: j => j === 0 ? "hl" : "", ec: j => j < 2 ? "hl" : "" } },
+      fk: { txt: "<b>外键</b>引用另一张表的主键：enrollments.student_id 的每个值都必须在 students.id 中存在（橙色引用绿色），course_code 同理。外键把三张表连成一个整体，连接查询（第 4 节）就是沿着外键把表拼起来。", f: { sc: j => j === 0 ? "ok" : "", cc: j => j === 0 ? "ok" : "", ec: j => j < 2 ? "hl" : "" } },
+      sch: { txt: "<b>模式</b>（表头和类型，蓝色）很少变化，是表的“形状”；<b>实例</b>（数据行）随时在变。数据库的设计（第 2 章）就是设计模式。", f: { head: () => "new" } }
+    };
+    let k = "tup";
+    V.seg(row, [["rel", "关系"], ["tup", "元组"], ["att", "属性"], ["dom", "域"], ["pk", "主键"], ["fk", "外键"], ["sch", "模式与实例"]], k, v => { k = v; draw(); });
+    function draw() {
+      const f = T[k].f;
+      V.clear(box);
+      const r = V.tableRow(box);
+      const mk = (caption, cols, rows, cfun) => V.table(r, cols, rows, { caption, rowCls: (i) => f.s && cfun === "s" ? f.s(i) : "", cellCls: (i, j) => (f[cfun + "c"] ? f[cfun + "c"](j) : ""), headCls: j => f.head ? f.head(j) : (f[cfun + "c"] ? f[cfun + "c"](j) : "") });
+      mk("students(<u>id</u>, name, major)", ["id", "name", "major"], STU, "s");
+      mk("courses(<u>code</u>, title, credits)", ["code", "title", "credits"], CRS, "c");
+      mk("enrollments(<u>student_id</u>, <u>course_code</u>, score)", ["student_id", "course_code", "score"], ENR, "e");
+      if (f.s && k === "rel") r.querySelectorAll("table").forEach(t => t.querySelectorAll("tbody tr").forEach(tr => tr.className = "r-new"));
+      out.innerHTML = T[k].txt;
+    }
+    draw();
+  })();
+
+  /* 1.3 SELECT 执行顺序 */
+  (function () {
+    const host = V.$("#viz-order");
+    const svg = V.svg(host, 790, 52);
+    const [L, R] = V.grid2(host, null, null, "0.9fr 1.1fr");
+    const code = V.codeView(L, `SELECT course, COUNT(*) AS n, AVG(score) AS avg_score
+FROM grades
+WHERE score >= 60
+GROUP BY course
+HAVING COUNT(*) >= 2
+ORDER BY avg_score DESC
+LIMIT 1;`, "sql");
+    const res = V.h("div", {}); R.appendChild(res);
+    const G = [["Lin", "Python", 80], ["Lin", "SQL", 90], ["Mei", "Python", 95], ["Mei", "SQL", 55], ["Bo", "Python", 70], ["Bo", "C", 85], ["Yu", "SQL", 75], ["Yu", "C", 40]];
+    const ORDER = [["FROM", 2], ["WHERE", 3], ["GROUP BY", 4], ["HAVING", 5], ["SELECT", 1], ["ORDER BY", 6], ["LIMIT", 7]];
+    const groups = ["Python", "SQL", "C"].map(c => [c, G.filter(r => r[1] === c && r[2] >= 60)]);
+    const avg = rows => (rows.reduce((a, r) => a + r[2], 0) / rows.length);
+    const fmt = x => (Math.round(x * 100) / 100).toString();
+    const steps = [
+      { text: "① <b>FROM grades</b>：先确定数据来源，得到 grades 的全部 8 行。如果 FROM 中有多张表和 JOIN，连接也在这一步完成。" },
+      { text: "② <b>WHERE score &gt;= 60</b>：逐行判断条件，丢掉不及格的 2 行，剩 6 行。此时还没有分组，所以这里不能用 COUNT、AVG。" },
+      { text: "③ <b>GROUP BY course</b>：按 course 的值把 6 行分成 3 组。之后每组只会产出一行。" },
+      { text: "④ <b>HAVING COUNT(*) &gt;= 2</b>：按组过滤。C 组只有 1 行，被淘汰。" },
+      { text: "⑤ <b>SELECT</b>：为每个剩下的组计算输出列——分组列 course 和聚合值。别名 n、avg_score 在这一步才诞生。" },
+      { text: "⑥ <b>ORDER BY avg_score DESC</b>：按平均分降序排列。ORDER BY 在 SELECT 之后，所以能用别名 avg_score。" },
+      { text: "⑦ <b>LIMIT 1</b>：只取第一行。最终结果：平均分最高、且至少有 2 人及格的课程是 SQL。" }
+    ];
+    V.stepper(host, { steps, auto: 1800, render(S, i) {
+      V.clear(svg);
+      ORDER.forEach(([t], k) => V.box(svg, 8 + k * 112, 8, 102, 34, { label: ["①", "②", "③", "④", "⑤", "⑥", "⑦"][k] + " " + t, cls: k === i ? "hl" : k < i ? "ok" : "fill", labelCls: "sm b" }));
+      code.hl(ORDER[i][1]);
+      V.clear(res);
+      const r = V.tableRow(res);
+      if (i <= 1) V.table(r, ["name", "course", "score"], G, { caption: i === 0 ? "grades（8 行）" : "WHERE 之后（6 行）", rowCls: (k, x) => i === 1 && x[2] < 60 ? "dim" : "" });
+      else if (i <= 3) groups.forEach(([c, rows]) => V.table(r, ["name", "score"], rows.map(x => [x[0], x[2]]), { caption: c + " 组" + (i === 3 ? (rows.length >= 2 ? "：COUNT = " + rows.length + " ✓" : "：COUNT = 1 ✗") : ""), rowCls: () => i === 3 && rows.length < 2 ? "dim" : "" }));
+      else {
+        let out = groups.filter(g => g[1].length >= 2).map(([c, rows]) => [c, rows.length, fmt(avg(rows))]);
+        if (i >= 5) out.sort((a, b) => b[2] - a[2]);
+        V.table(r, ["course", "n", "avg_score"], out, { caption: ["SELECT 之后", "ORDER BY 之后", "LIMIT 之后：最终结果"][i - 4], rowCls: k => i === 6 ? (k === 0 ? "ok" : "dim") : i === 4 ? "new" : "", headCls: j => i === 4 && j > 0 ? "new" : "" });
+      }
+    } });
+  })();
+
+  /* 1.4 连接 */
+  (function () {
+    const host = V.$("#viz-join");
+    const row = V.controls(host);
+    const sqlBox = V.h("div", { style: "margin:6px 0" }); host.appendChild(sqlBox);
+    const box = V.h("div", {}); host.appendChild(box);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const S = [[1, "Lin"], [2, "Mei"], [3, "Bo"]], G = [[1, 80], [1, 90], [2, 95], [4, 70]];
+    const J = {
+      inner: ["SELECT * FROM students s\n  JOIN grades g ON s.id = g.student_id;", "内连接只输出匹配上的行对。Lin 有两条成绩，所以出现两次；Bo 没有成绩、student_id = 4 的成绩没有对应学生，都被丢弃。"],
+      left: ["SELECT * FROM students s\n  LEFT JOIN grades g ON s.id = g.student_id;", "左外连接保留左表的每一行。Bo 没有匹配，右侧的列填 NULL。“列出所有学生及其成绩（没有的也要列出）”就用它。"],
+      right: ["SELECT * FROM students s\n  RIGHT JOIN grades g ON s.id = g.student_id;", "右外连接保留右表的每一行：student_id = 4 的成绩没有对应学生，左侧的列填 NULL。它等价于把两张表交换位置后做左连接，实际中很少用。"],
+      full: ["SELECT * FROM students s\n  FULL JOIN grades g ON s.id = g.student_id;", "全外连接两边都保留：匹配的行对 + 左边没匹配的 + 右边没匹配的。常用于对账：找出两份数据中只出现在一边的记录。"],
+      cross: ["SELECT * FROM students s CROSS JOIN grades g;", "交叉连接就是笛卡尔积，3 × 4 = 12 行，每一行和每一行配对，没有条件。其他连接在概念上都是“先做笛卡尔积，再按条件筛选”。忘了写连接条件，就会意外得到它。"],
+      semi: ["SELECT * FROM students s\n  WHERE EXISTS (SELECT 1 FROM grades g\n                WHERE g.student_id = s.id);", "半连接：只输出左表中<b>存在</b>匹配的行，每行最多一次。Lin 虽然有两条成绩，也只出现一次——这是它和内连接的区别。"],
+      anti: ["SELECT * FROM students s\n  WHERE NOT EXISTS (SELECT 1 FROM grades g\n                    WHERE g.student_id = s.id);", "反连接：只输出左表中<b>没有</b>匹配的行。结果是没有任何成绩的 Bo（<code>joins_subquery.py</code>）。"]
+    };
+    let k = "inner";
+    V.seg(row, [["inner", "INNER"], ["left", "LEFT"], ["right", "RIGHT"], ["full", "FULL"], ["cross", "CROSS"], ["semi", "半连接"], ["anti", "反连接"]], k, v => { k = v; draw(); });
+    function draw() {
+      V.clear(sqlBox); V.codeView(sqlBox, J[k][0], "sql");
+      V.clear(box);
+      const r = V.tableRow(box);
+      const sm = s => G.some(g => g[0] === s[0]), gm = g => S.some(s => s[0] === g[0]);
+      const keepL = ["left", "full", "anti"].includes(k), keepR = ["right", "full"].includes(k);
+      V.table(r, ["id", "name"], S, { caption: "students s", rowCls: (i, s) => k === "cross" ? "" : sm(s) ? (k === "anti" ? "dim" : "ok") : keepL ? "hl" : "dim" });
+      V.table(r, ["student_id", "score"], G, { caption: "grades g", rowCls: (i, g) => k === "cross" ? "" : ["semi", "anti"].includes(k) ? "" : gm(g) ? "ok" : keepR ? "hl" : "dim" });
+      let res = [], cls = [];
+      if (k === "cross") S.forEach(s => G.forEach(g => { res.push([s[0], s[1], g[0], g[1]]); cls.push(s[0] === g[0] ? "ok" : ""); }));
+      else if (k === "semi" || k === "anti") S.filter(s => k === "semi" ? sm(s) : !sm(s)).forEach(s => { res.push([s[0], s[1]]); cls.push(k === "semi" ? "ok" : "hl"); });
+      else {
+        S.forEach(s => { const ms = G.filter(g => g[0] === s[0]); ms.forEach(g => { res.push([s[0], s[1], g[0], g[1]]); cls.push("ok"); }); if (!ms.length && keepL) { res.push([s[0], s[1], null, null]); cls.push("hl"); } });
+        if (keepR) G.filter(g => !gm(g)).forEach(g => { res.push([null, null, g[0], g[1]]); cls.push("hl"); });
+      }
+      V.table(r, k === "semi" || k === "anti" ? ["s.id", "s.name"] : ["s.id", "s.name", "g.student_id", "g.score"], res, { caption: "结果（" + res.length + " 行）", rowCls: i => cls[i] });
+      out.innerHTML = J[k][1] + (k === "cross" ? " 绿色的 3 行满足 s.id = g.student_id，正是内连接的结果。" : "");
+    }
+    draw();
+  })();
+
+  /* 1.5 分组与聚合 */
+  (function () {
+    const host = V.$("#viz-group");
+    const row = V.controls(host);
+    const row2 = V.controls(host);
+    const sqlBox = V.h("div", { style: "margin:6px 0" }); host.appendChild(sqlBox);
+    const box = V.h("div", {}); host.appendChild(box);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const D = [["Lin", "Python", 80], ["Lin", "SQL", 90], ["Mei", "Python", 95], ["Mei", "SQL", 70], ["Bo", "Python", 60], ["Bo", "SQL", null]];
+    let by = "course", agg = "avg", hav = "none";
+    V.seg(row, [["course", "GROUP BY course"], ["name", "GROUP BY name"], ["none", "不分组"]], by, v => { by = v; draw(); });
+    V.seg(row2, [["cnt", "COUNT(*)"], ["cntc", "COUNT(score)"], ["sum", "SUM(score)"], ["avg", "AVG(score)"], ["max", "MAX(score)"]], agg, v => { agg = v; draw(); });
+    V.seg(row2, [["none", "无 HAVING"], ["h1", "加上 HAVING"]], hav, v => { hav = v; draw(); });
+    const AG = { cnt: ["COUNT(*)", r => r.length], cntc: ["COUNT(score)", r => r.filter(x => x[2] != null).length], sum: ["SUM(score)", r => { const v = r.filter(x => x[2] != null); return v.length ? v.reduce((a, x) => a + x[2], 0) : null; }], avg: ["AVG(score)", r => { const v = r.filter(x => x[2] != null); return v.length ? Math.round(v.reduce((a, x) => a + x[2], 0) / v.length * 100) / 100 : null; }], max: ["MAX(score)", r => { const v = r.filter(x => x[2] != null); return v.length ? Math.max(...v.map(x => x[2])) : null; }] };
+    function draw() {
+      const [an, af] = AG[agg], TH = { cnt: 2, cntc: 2, sum: 150, avg: 80, max: 90 }[agg];
+      const keys = by === "none" ? ["（全部）"] : [...new Set(D.map(r => by === "course" ? r[1] : r[0]))];
+      const groups = keys.map(key => [key, by === "none" ? D : D.filter(r => (by === "course" ? r[1] : r[0]) === key)]);
+      V.clear(sqlBox);
+      V.codeView(sqlBox, (by === "none" ? "SELECT " : "SELECT " + by + ", ") + an + " FROM grades" + (by === "none" ? "" : "\nGROUP BY " + by) + (hav === "h1" ? "\nHAVING " + an + " >= " + TH : "") + ";", "sql");
+      V.clear(box);
+      const r = V.tableRow(box);
+      const res = [];
+      groups.forEach(([key, rows]) => {
+        const v = af(rows), pass = hav === "none" || (v != null && v >= TH);
+        V.table(r, ["name", "course", "score"], rows, { caption: by === "none" ? "整张表是一组" : key + " 组", rowCls: () => pass ? "" : "dim", cellCls: (i, j, c) => j === 2 && c === null && agg !== "cnt" ? "hl" : "" });
+        res.push([key, v, pass]);
+      });
+      const kept = res.filter(x => x[2]);
+      V.table(r, by === "none" ? [an] : [by, an], kept.map(x => by === "none" ? [x[1]] : [x[0], x[1]]), { caption: "结果（" + kept.length + " 行）", rowCls: () => "new" });
+      const nullNote = { cnt: "COUNT(*) 数的是行数，NULL 所在的行也算。", cntc: "COUNT(score) 只数非 NULL 的值，所以 Bo 那一行（橙色）不算。", sum: "SUM 忽略 NULL（橙色）。", avg: by === "course" ? "AVG 忽略 NULL（橙色）：SQL 组的平均分是 (90 + 70) / 2 = 80，分母只算有成绩的行，而不是除以 3。" : by === "name" ? "AVG 忽略 NULL（橙色）：Bo 组只有一个有效值 60，平均分就是 60，而不是 (60 + 0) / 2 = 30。" : "AVG 忽略 NULL（橙色）：5 个有效成绩的平均，分母是 5 而不是 6。", max: "MAX 忽略 NULL（橙色）。" }[agg];
+      out.innerHTML = nullNote + (hav === "h1" ? ` HAVING 在分组之后按组过滤，${res.length - kept.length} 个组被淘汰（划掉的组）。` : "") + (by === "none" ? " 不写 GROUP BY 时整张表是一组，结果恰好一行——即使表是空的也是一行。" : "");
+    }
+    draw();
+  })();
+
+  /* 1.6 三值逻辑 */
+  (function () {
+    const host = V.$("#viz-null");
+    const row = V.controls(host);
+    const box = V.h("div", {}); host.appendChild(box);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const T = true, F = false, U = null;
+    const not = a => a === U ? U : !a, and = (a, b) => a === F || b === F ? F : a === U || b === U ? U : T, or = (a, b) => a === T || b === T ? T : a === U || b === U ? U : F;
+    const cmp = (a, b, f) => a == null || b == null ? U : f(a, b);
+    const E = {
+      gt: ["score > 90", s => cmp(s, 90, (a, b) => a > b), "比较遇到 NULL 得 UNKNOWN，Bo 被过滤。"],
+      eqn: ["score = NULL", s => U, "任何值与 NULL 用 = 比较都得 UNKNOWN，连 NULL = NULL 也是。这个条件永远选不出任何行——这是最常见的 NULL 错误。"],
+      isn: ["score IS NULL", s => s === null, "IS NULL 是专门判断 NULL 的谓词，只会返回 TRUE 或 FALSE。"],
+      ne: ["score <> 100", s => cmp(s, 100, (a, b) => a !== b), "直觉上 Bo 的成绩“不是 100”，但数据库不知道 NULL 是什么，所以不能断言它不等于 100。"],
+      not: ["NOT (score > 90)", s => not(cmp(s, 90, (a, b) => a > b)), "NOT UNKNOWN 还是 UNKNOWN。所以 WHERE c 和 WHERE NOT c 的结果合起来不一定是整张表。"],
+      taut: ["score > 90 OR score <= 90", s => or(cmp(s, 90, (a, b) => a > b), cmp(s, 90, (a, b) => a <= b)), "看起来是永真式，但对 NULL 是 UNKNOWN OR UNKNOWN = UNKNOWN，Bo 依然被过滤。"],
+      inn: ["score IN (80, NULL)", s => or(cmp(s, 80, (a, b) => a === b), U), "IN 等价于一串 OR：score = 80 OR score = NULL。Lin 因为第一项为 TRUE 而入选；Mei 的结果是 FALSE OR UNKNOWN = UNKNOWN。"],
+      nin: ["score NOT IN (80, NULL)", s => and(cmp(s, 80, (a, b) => a !== b), U), "NOT IN 等价于一串 AND：score <> 80 AND score <> NULL。最后一项永远是 UNKNOWN，整个条件不可能为 TRUE——只要列表里有一个 NULL，NOT IN 就什么也选不出来。"],
+      coal: ["COALESCE(score, 0) >= 60", s => (s == null ? 0 : s) >= 60, "COALESCE 返回第一个非 NULL 的参数，把 NULL 当作 0 处理。这是业务决定：缺考算 0 分。"]
+    };
+    let k = "gt";
+    V.select(row, "WHERE ", Object.keys(E).map(x => [x, E[x][0]]), k, v => { k = v; draw(); });
+    const ROWS = [["Lin", 80], ["Mei", 100], ["Bo", null]];
+    const name = v => v === T ? "TRUE" : v === F ? "FALSE" : "UNKNOWN";
+    function draw() {
+      const e = E[k];
+      V.clear(box);
+      const r = V.tableRow(box);
+      const vals = ROWS.map(x => e[1](x[1]));
+      V.table(r, ["name", "score", e[0], "保留？"], ROWS.map((x, i) => [x[0], x[1], name(vals[i]), vals[i] === T ? "✓" : "✗"]), { caption: "逐行计算", cellCls: (i, j) => j === 2 ? (vals[i] === T ? "ok" : vals[i] === F ? "bad" : "hl") : "", rowCls: i => vals[i] === T ? "" : "" });
+      const kept = ROWS.filter((x, i) => vals[i] === T);
+      V.table(r, ["name", "score"], kept, { caption: "结果（" + kept.length + " 行）", rowCls: () => "new" });
+      out.innerHTML = e[2];
+    }
+    draw();
+  })();
+
+  /* 1.7 集合运算 */
+  (function () {
+    const host = V.$("#viz-set");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 230);
+    const box = V.h("div", {}); host.appendChild(box);
+    const A = ["Lin", "Mei", "Bo"], B = ["Lin", "Mei", "Yu"];
+    let op = "union";
+    V.seg(row, [["union", "UNION"], ["all", "UNION ALL"], ["inter", "INTERSECT"], ["exA", "A EXCEPT B"], ["exB", "B EXCEPT A"]], op, v => { op = v; draw(); });
+    const id = "cl" + Math.random().toString(36).slice(2, 7);
+    function draw() {
+      V.clear(svg);
+      const defs = svg.querySelector("defs");
+      if (!svg.querySelector("#" + id + "a")) { const c1 = V.s("clipPath", { id: id + "a" }, defs); V.s("circle", { cx: 300, cy: 120, r: 95 }, c1); const c2 = V.s("clipPath", { id: id + "b" }, defs); V.s("circle", { cx: 430, cy: 120, r: 95 }, c2); }
+      const fill = "fill:var(--info-soft);stroke:none", blank = "fill:var(--surface);stroke:none";
+      const inA = op !== "exB", inB = op === "union" || op === "all" || op === "exB", lens = op !== "exA" && op !== "exB";
+      if (inA && op !== "inter") V.s("circle", { cx: 300, cy: 120, r: 95, style: fill }, svg);
+      if (inB && op !== "inter") V.s("circle", { cx: 430, cy: 120, r: 95, style: fill }, svg);
+      const g = V.s("g", { "clip-path": `url(#${id}a)` }, svg);
+      V.s("circle", { cx: 430, cy: 120, r: 95, style: lens ? fill : blank }, g);
+      V.s("circle", { cx: 300, cy: 120, r: 95, style: "fill:none;stroke:var(--border-strong);stroke-width:2" }, svg);
+      V.s("circle", { cx: 430, cy: 120, r: 95, style: "fill:none;stroke:var(--border-strong);stroke-width:2" }, svg);
+      V.text(svg, 240, 16, "A：选了 Python", "sm b"); V.text(svg, 490, 16, "B：选了 SQL", "sm b");
+      const on = (reg) => ({ a: inA && op !== "inter", b: inB && op !== "inter", ab: lens })[reg];
+      [["Bo", 255, 120, "a"], ["Lin", 365, 105, "ab"], ["Mei", 365, 140, "ab"], ["Yu", 475, 120, "b"]].forEach(([n, x, y, reg]) => V.text(svg, x, y, n, on(reg) ? "b" : "mute"));
+      V.clear(box);
+      const r = V.tableRow(box);
+      const SQL = { union: "UNION", all: "UNION ALL", inter: "INTERSECT", exA: "EXCEPT", exB: "EXCEPT" }[op];
+      const q1 = "SELECT name FROM grades WHERE course = '" + (op === "exB" ? "SQL" : "Python") + "'", q2 = "SELECT name FROM grades WHERE course = '" + (op === "exB" ? "Python" : "SQL") + "'";
+      const cv = V.h("div", { style: "min-width:420px" }); r.appendChild(cv);
+      V.codeView(cv, q1 + "\n" + SQL + "\n" + q2 + ";", "sql");
+      const res = op === "union" ? ["Lin", "Mei", "Bo", "Yu"] : op === "all" ? A.concat(B) : op === "inter" ? A.filter(x => B.includes(x)) : op === "exA" ? A.filter(x => !B.includes(x)) : B.filter(x => !A.includes(x));
+      V.table(r, ["name"], res.map(x => [x]), { caption: "结果（" + res.length + " 行）", rowCls: (i) => op === "all" && i >= 3 && A.includes(res[i]) && i !== 5 ? "hl" : "" });
+    }
+    draw();
+  })();
+
+  /* 1.7b 相关子查询 */
+  (function () {
+    const host = V.$("#viz-corr");
+    const cv = V.h("div", { style: "margin-bottom:8px" }); host.appendChild(cv);
+    V.codeView(cv, `SELECT name, course, score FROM grades AS g
+WHERE score > (SELECT AVG(score) FROM grades
+               WHERE course = g.course);   -- 引用了外层的 g.course`, "sql");
+    const box = V.h("div", {}); host.appendChild(box);
+    const D = [["Lin", "Python", 80], ["Lin", "SQL", 90], ["Mei", "Python", 95], ["Mei", "SQL", 70], ["Bo", "Python", 60], ["Bo", "SQL", 85]];
+    const avg = c => { const v = D.filter(r => r[1] === c).map(r => r[2]); return v.reduce((a, b) => a + b, 0) / v.length; };
+    const f1 = x => (Math.round(x * 10) / 10).toFixed(1);
+    const steps = D.map((r, i) => ({ text: `外层第 ${i + 1} 行：${r[0]} 的 ${r[1]}（${r[2]} 分）。子查询以 g.course = '${r[1]}' 运行，扫描整张表中 ${r[1]} 的 3 行，算出平均分 ${f1(avg(r[1]))}。${r[2]} ${r[2] > avg(r[1]) ? "&gt;" : "≤"} ${f1(avg(r[1]))}，${r[2] > avg(r[1]) ? "<b>保留</b>" : "丢弃"}。` }));
+    steps.push({ text: "全部处理完毕：子查询一共执行了 6 次，每次扫描整张表。结果是 4 行。数据库实际执行时通常会先算出每门课的平均分（只算 2 次），再与 grades 连接。" });
+    V.stepper(host, { steps, auto: 1600, render(S, i) {
+      V.clear(box);
+      const r = V.tableRow(box);
+      const done = Math.min(i, D.length - 1), cur = i < D.length ? D[i] : null;
+      V.table(r, ["name", "course", "score", "子查询结果", "保留？"], D.map((x, k) => k < i || (k === i && cur) ? [x[0], x[1], x[2], f1(avg(x[1])), x[2] > avg(x[1]) ? "✓" : "✗"] : [x[0], x[1], x[2], "", ""]), { caption: "外层查询 grades AS g", rowCls: k => cur && k === i ? "hl" : k < i ? (D[k][2] > avg(D[k][1]) ? "ok" : "dim") : "" });
+      if (cur) V.table(r, ["name", "course", "score"], D.filter(x => x[1] === cur[1]), { caption: "子查询扫描的行（course = '" + cur[1] + "'）", rowCls: () => "new" });
+      else V.table(r, ["name", "course", "score"], D.filter(x => x[2] > avg(x[1])), { caption: "最终结果", rowCls: () => "ok" });
+    } });
+  })();
+
+  /* 1.8 约束 */
+  (function () {
+    const host = V.$("#viz-cons");
+    const cv = V.h("div", { style: "margin-bottom:8px" }); host.appendChild(cv);
+    V.codeView(cv, `CREATE TABLE grades (
+  student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE RESTRICT,
+  course     TEXT    NOT NULL,
+  score      INTEGER NOT NULL CHECK (score BETWEEN 0 AND 100),
+  UNIQUE (student_id, course)
+);`, "sql");
+    const row0 = V.controls(host);
+    const btns = V.h("div", { style: "display:flex;flex-wrap:wrap;gap:6px;margin:6px 0" }); host.appendChild(btns);
+    const msg = V.h("div", { class: "viz-out", style: "margin:6px 0" }); host.appendChild(msg);
+    const box = V.h("div", {}); host.appendChild(box);
+    let S, G, mode = "restrict", hlS = -1, hlG = [];
+    const reset = () => { S = [[1, "Lin"], [2, "Mei"], [3, "Bo"]]; G = [[1, "Python", 80], [2, "Python", 95]]; hlS = -1; hlG = []; };
+    V.seg(row0, [["restrict", "ON DELETE RESTRICT"], ["cascade", "ON DELETE CASCADE"]], mode, v => { mode = v; redrawCode(); });
+    V.button(row0, "⟲ 重置数据", () => { reset(); msg.innerHTML = "数据已重置。"; draw(); });
+    function redrawCode() { V.clear(cv); V.codeView(cv, `CREATE TABLE grades (
+  student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE ${mode.toUpperCase()},
+  course     TEXT    NOT NULL,
+  score      INTEGER NOT NULL CHECK (score BETWEEN 0 AND 100),
+  UNIQUE (student_id, course)
+);`, "sql"); }
+    const ins = (sid, c, sc) => () => {
+      const sql = `INSERT INTO grades VALUES (${sid}, '${c}', ${sc == null ? "NULL" : sc});`;
+      let err = null;
+      if (sc == null) err = "NOT NULL 约束：score 不允许为 NULL。";
+      else if (sc < 0 || sc > 100) err = `CHECK 约束：${sc} 不在 0–100 之间。`;
+      else if (!S.some(s => s[0] === sid)) err = `外键约束：students 中没有 id = ${sid} 的学生。`;
+      else if (G.some(g => g[0] === sid && g[1] === c)) err = `UNIQUE 约束：学生 ${sid} 的 ${c} 成绩已经存在。`;
+      if (err) { hlG = []; hlS = -1; msg.innerHTML = `<code>${sql}</code><br><b>✗ 拒绝</b>：${err}`; }
+      else { G.push([sid, c, sc]); hlG = [G.length - 1]; hlS = -1; msg.innerHTML = `<code>${sql}</code><br><b>✓ 接受</b>：新行（蓝色）满足全部约束。再点一次试试？`; }
+      draw();
+    };
+    const del = sid => () => {
+      const sql = `DELETE FROM students WHERE id = ${sid};`;
+      const refs = G.filter(g => g[0] === sid);
+      if (!S.some(s => s[0] === sid)) { msg.innerHTML = `<code>${sql}</code><br>没有匹配的行，删除了 0 行。`; hlG = []; }
+      else if (refs.length && mode === "restrict") { msg.innerHTML = `<code>${sql}</code><br><b>✗ 拒绝</b>：外键约束（RESTRICT）：grades 中还有 ${refs.length} 行引用这个学生。删掉学生会留下“孤儿”成绩。`; hlG = G.map((g, i) => g[0] === sid ? i : -1).filter(i => i >= 0); }
+      else { S = S.filter(s => s[0] !== sid); G = G.filter(g => g[0] !== sid); hlG = []; msg.innerHTML = `<code>${sql}</code><br><b>✓ 接受</b>：` + (refs.length ? `CASCADE：同时级联删除了 grades 中引用它的 ${refs.length} 行。` : "没有成绩引用这个学生，可以直接删除。"); }
+      hlS = -1; draw();
+    };
+    const upd = () => {
+      const sql = "UPDATE grades SET score = score + 5 WHERE course = 'Python';";
+      const tgt = G.map((g, i) => g[1] === "Python" ? i : -1).filter(i => i >= 0);
+      const bad = tgt.filter(i => G[i][2] + 5 > 100);
+      if (bad.length) { hlG = bad; msg.innerHTML = `<code>${sql}</code><br><b>✗ 拒绝</b>：CHECK 约束：有 ${bad.length} 行加分后超过 100（红色）。<b>整条语句</b>都不生效，其他行的加分也被撤销。`; }
+      else { tgt.forEach(i => G[i][2] += 5); hlG = tgt; msg.innerHTML = `<code>${sql}</code><br><b>✓ 接受</b>：${tgt.length} 行被修改（蓝色）。多点几次，看看什么时候被拒绝。`; }
+      draw();
+    };
+    [["INSERT (1, 'SQL', 88)", ins(1, "SQL", 88)], ["INSERT (1, 'Python', 70)", ins(1, "Python", 70)], ["INSERT (9, 'SQL', 70)", ins(9, "SQL", 70)], ["INSERT (2, 'SQL', 101)", ins(2, "SQL", 101)], ["INSERT (3, 'SQL', NULL)", ins(3, "SQL", null)], ["UPDATE Python 成绩 +5", upd], ["DELETE 学生 2", del(2)], ["DELETE 学生 3", del(3)]].forEach(([t, f]) => V.button(btns, t, f));
+    function draw() {
+      V.clear(box);
+      const r = V.tableRow(box);
+      V.table(r, ["id", "name"], S, { caption: "students" });
+      const isErr = msg.innerHTML.includes("✗");
+      V.table(r, ["student_id", "course", "score"], G, { caption: "grades", rowCls: i => hlG.includes(i) ? (isErr ? "bad" : "new") : "" });
+    }
+    reset(); msg.innerHTML = "点击上面的语句执行。"; draw();
+  })();
+
+  /* 1.8b SQL 注入 */
+  (function () {
+    const host = V.$("#viz-inject");
+    const row = V.controls(host);
+    const [L, R] = V.grid2(host);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const STU = [[1, "Lin"], [2, "Mei"], [3, "Bo"]];
+    let s = "Lin' OR '1'='1";
+    V.input(row, "名字", s, v => { s = v; draw(); }, { style: "width:300px;font-family:var(--mono)" });
+    const esc = x => x.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    function draw() {
+      V.clear(L); V.clear(R);
+      L.appendChild(V.h("p", { class: "viz-title", style: "margin:0 0 6px;font-size:13.5px" }, "✗ 字符串拼接"));
+      const p1 = V.h("pre", { class: "viz-out mono", style: "white-space:pre-wrap;margin:0 0 8px" }); L.appendChild(p1);
+      p1.innerHTML = `sql = "SELECT * FROM students WHERE name = '" + name + "'"\n\nSELECT * FROM students\n  WHERE name = '<mark>${esc(s)}</mark>'`;
+      L.insertBefore(V.h("p", { class: "muted", style: "margin:0 0 4px;font-size:13px" }, "拼接后交给数据库的 SQL 文本："), p1);
+      R.appendChild(V.h("p", { class: "viz-title", style: "margin:0 0 6px;font-size:13.5px" }, "✓ 参数绑定"));
+      const p2 = V.h("pre", { class: "viz-out mono", style: "white-space:pre-wrap;margin:0 0 8px" }); R.appendChild(p2);
+      p2.innerHTML = `db.execute("SELECT * FROM students WHERE name = ?",\n           (name,))\n\nSELECT * FROM students\n  WHERE name = ?      -- ? = <mark>${esc(s)}</mark>`;
+      R.insertBefore(V.h("p", { class: "muted", style: "margin:0 0 4px;font-size:13px" }, "语句和参数分开传入，参数只是数据："), p2);
+      let res1, note;
+      const q = s.indexOf("'");
+      if (q < 0) { res1 = STU.filter(x => x[1] === s); note = "输入里没有引号，拼接出的 SQL 恰好就是本意。"; }
+      else {
+        const rest = s.slice(q + 1);
+        if (/;\s*drop\s+table/i.test(rest)) { res1 = null; note = "第一个引号提前结束了字符串，<code>; DROP TABLE students; --</code> 成了第二条 SQL 语句，<code>--</code> 把剩下的引号注释掉。如果驱动允许一次执行多条语句，students 表就被删掉了。"; }
+        else if (/or\s+('?)(\w+)\1\s*=\s*\1\2/i.test(rest) || /or\s+1\s*=\s*1/i.test(rest)) { res1 = STU; note = "第一个引号提前结束了字符串，<code>OR '1'='1'</code> 成了 SQL 条件的一部分，对每一行都为真，于是返回了所有学生。如果这是登录查询，攻击者无需密码就能登录。"; }
+        else { res1 = undefined; note = "输入里的引号破坏了 SQL 的语法，数据库会报语法错误——这本身就暴露了注入点。"; }
+      }
+      const r1 = V.tableRow(L);
+      if (res1 === null) r1.appendChild(V.h("p", { class: "muted", style: "margin:0" }, "（students 表被删除）"));
+      else if (res1 === undefined) r1.appendChild(V.h("p", { class: "muted", style: "margin:0" }, "（语法错误）"));
+      else V.table(r1, ["id", "name"], res1, { caption: "结果（" + res1.length + " 行）", rowCls: () => q >= 0 ? "bad" : "" });
+      const res2 = STU.filter(x => x[1] === s);
+      V.table(V.tableRow(R), ["id", "name"], res2, { caption: "结果（" + res2.length + " 行）", empty: "（没有叫这个名字的学生）" });
+      out.innerHTML = note + (q >= 0 ? " 参数绑定则把整个输入当作一个字符串值，数据库在找一个名字恰好是这串字符的学生，什么也找不到。" : "");
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

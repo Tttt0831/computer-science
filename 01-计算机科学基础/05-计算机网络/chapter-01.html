@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 章 网络全景与分层 · 计算机网络 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="05" data-chapter="1">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">计算机网络 · 第 1 章</p>
+  <h1>网络全景与分层</h1>
+  <p class="lead">在深入任何一个协议之前，先从高处看一眼整张网：它由哪些设备组成，数据以什么形式在其中流动，一个包从发出到到达要花多少时间、这些时间花在了哪里。最后看网络最重要的设计思想——<b>分层</b>，以及它在一次真实的网页访问中是怎样运作的。</p>
+  <p class="question"><b>核心问题</b>你发出的一个请求，怎样穿越半个地球到达服务器？</p>
+  <div class="chips"><span class="chip">约 100 分钟</span><span class="chip">7 节</span><span class="chip">交互：网络组成 · 存储转发 · 四种时延 · 排队 · 带宽时延积 · 协议栈 · 封装 · 网页访问时间线</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>网络由什么组成</h2>
+<div class="key">互联网是“网络的网络”。处在边缘的是<b>端系统</b>（主机）：你的电脑、手机，以及数据中心里的服务器；它们通过<b>接入网</b>（家里的 Wi-Fi 和光纤、手机的基站）连到<b>网络核心</b>——由运营商（ISP）的<b>路由器</b>和高速链路织成的网状结构。所有设备按照<b>协议</b>交流：协议规定了消息的格式、顺序，以及收到消息后该做什么。</div>
+<div class="viz" id="viz-parts">
+  <p class="viz-title">从你的手机到数据中心</p>
+  <p class="viz-hint">点击任一设备，查看它在网络中的角色。</p>
+</div>
+<p>端系统运行应用程序，是数据的起点和终点；路由器只负责转发，不关心数据的内容。这种“边缘智能、核心简单”的分工是互联网能够快速演化的原因之一：发明一个新应用只需要在两端装上软件，不需要改动网络核心。</p>
+</section>
+
+<section class="sec">
+<h2>分组交换</h2>
+<div class="key">打电话的传统网络用<b>电路交换</b>：通话前沿途预留一条固定带宽的线路，独占到挂断为止。互联网用<b>分组交换</b>：数据被切成一个个<b>分组</b>（包），每个包带着目的地址独立转发，链路由所有用户共享，谁有数据谁用。路由器采用<b>存储转发</b>：必须完整收到一个包，才能开始把它发往下一段链路。</div>
+<div class="viz" id="viz-pkt">
+  <p class="viz-title">把一条消息切成多少个分组？</p>
+  <p class="viz-hint">一条消息经过 3 段链路（中间 2 个路由器）。整条消息在一段链路上发送需要 1 秒。拖动滑块改变切分的数量。</p>
+</div>
+<p>切成小包后，各段链路可以像流水线一样同时工作（「计算机组成原理」第 4 章的流水线是同一个道理）。分组交换的另一个好处是<b>统计复用</b>：上网的流量是突发的，大多数时候你并没有在收发数据。一条 1 Mbps 的链路，如果按电路交换给每个用户预留 100 kbps，只能服务 10 人；而如果每个用户只有 10% 的时间在活动，用分组交换可以让 35 个用户共享，同时活跃超过 10 人的概率不到万分之四。代价是：当太多包同时到达，它们就得<b>排队</b>，甚至被丢弃。</p>
+</section>
+
+<section class="sec">
+<h2>时延的四个来源</h2>
+<div class="key">一个包经过一个路由器要花的时间由四部分组成：<b>处理时延</b>（检查首部、决定转发方向，微秒级）；<b>排队时延</b>（等待前面的包发送完，取决于拥挤程度，从零到毫秒级不等）；<b>传输时延</b> = 包长 / 链路带宽（把所有比特推上链路要多久）；<b>传播时延</b> = 距离 / 信号速度（比特在介质中跑过去要多久，光纤中约为光速的 2/3，每 1000 km 约 5 ms）。</div>
+<div class="viz" id="viz-delay">
+  <p class="viz-title">一跳的时延分解</p>
+  <p class="viz-hint">调整参数或选择一个场景，看哪种时延占主导。</p>
+</div>
+<p>传输时延和传播时延最容易混淆：前者只与<b>包有多长、链路有多“宽”</b>有关，后者只与<b>链路有多“长”</b>有关。打个比方，车队过收费站：每辆车交费的时间是传输时延，车从一个收费站开到下一个的时间是传播时延。跨洋访问时，再大的带宽也消除不了几十毫秒的传播时延——这是光速决定的下限，所以大型网站要把服务器部署到离用户近的地方（CDN）。</p>
+<div class="viz" id="viz-queue">
+  <p class="viz-title">链路越忙，排队越久</p>
+  <p class="viz-hint">横轴是链路利用率（流量强度 ρ = 到达速率 / 链路容量）。纵轴是平均排队时延，以发送一个包所需的时间为单位（M/M/1 排队模型）。</p>
+</div>
+<p>利用率从 50% 升到 90%，排队时延涨 9 倍；接近 100% 时趋于无穷。而且路由器的缓冲区有限，队列满了新到的包只能被<b>丢弃</b>。这就是运营商通常让链路利用率保持在较低水平的原因，也是第 3 章拥塞控制要解决的问题。</p>
+</section>
+
+<section class="sec">
+<h2>吞吐量与带宽时延积</h2>
+<div class="key"><b>吞吐量</b>是实际每秒送达的数据量，一条路径的吞吐量受限于其中最慢的一段（<b>瓶颈链路</b>）。还要注意单位：网络带宽用<b>比特</b>每秒（Mbps），文件大小用<b>字节</b>，100 Mbps 的宽带理想下载速度是 12.5 MB/s。<b>带宽时延积</b>（BDP）= 带宽 × 往返时间（RTT），是“管道”中同时能容纳的数据量：发送方必须有这么多数据在途、尚未被确认，才能把链路填满。</div>
+<div class="viz" id="viz-bdp">
+  <p class="viz-title">把管道填满</p>
+  <p class="viz-hint">发送方最多允许“窗口”大小的数据在途未确认。调整带宽、RTT 与窗口，看能达到多大吞吐量。</p>
+</div>
+<p>这解释了一个常见现象：千兆网络下载跨国服务器的文件，速度却只有几十 Mbps——不是带宽不够，而是窗口小于带宽时延积，管道总有一段是空的。TCP 的窗口缩放选项允许窗口超过 64 KB，现代系统还会根据测得的 RTT 自动调整缓冲区（第 3 章）。<code>bandwidth_delay.py</code> 计算了 10 MB/s、RTT 100 ms 时的带宽时延积（1 MB）以及 200 KB 窗口能达到的上限（2 MB/s）。</p>
+</section>
+
+<section class="sec">
+<h2>分层：每层只管一件事</h2>
+<div class="key">网络通信要解决的问题太多：找到对方、可靠传输、在一段线路上发出比特……互联网把它们分成五层，每层只负责一件事，并且只使用下一层提供的服务：<b>应用层</b>（应用之间交换什么消息）、<b>传输层</b>（把数据交给对方的哪个进程，是否可靠）、<b>网络层</b>（怎样从源主机一跳跳到达目的主机）、<b>链路层</b>（怎样在一段链路上把帧交给下一台设备）、<b>物理层</b>（怎样把比特变成电信号、光或无线电）。</div>
+<div class="viz" id="viz-stack">
+  <p class="viz-title">主机、路由器、交换机各实现了哪几层</p>
+  <p class="viz-hint">点击任一层查看说明。橙色折线是一个包经过的路径：在路由器那里只上升到网络层。</p>
+</div>
+<p>分层的好处是各层可以独立演化：从 Wi-Fi 换成 5G 只改变链路层和物理层，浏览器完全不受影响；HTTP/3 换掉了传输层的 TCP，底下的 IP 网络照常转发。代价是每层都要加自己的首部，有些优化需要跨层的信息（例如 NAT 和防火墙会查看传输层的端口号，“违反”了分层）。</p>
+</section>
+
+<section class="sec">
+<h2>封装与解封装</h2>
+<div class="key">发送时，数据自上而下经过每一层，每层在前面加上自己的<b>首部</b>（有的还加尾部），这叫<b>封装</b>：应用层的报文 → 传输层的<b>报文段</b> → 网络层的<b>数据报</b> → 链路层的<b>帧</b>。接收方自下而上逐层剥去首部，把里面的内容交给上一层，这叫<b>解封装</b>。中途的路由器只解封装到网络层：读 IP 首部决定下一跳，然后换上新的链路层首部继续发送。</div>
+<div class="viz" id="viz-encap">
+  <p class="viz-title">一个 HTTP 请求的封装之旅</p>
+  <p class="viz-hint">单步观察每一层加上或剥去的首部，以及首部里的关键字段。</p>
+</div>
+<p>每层首部里都有一个字段说明“上一层是谁”：以太网首部的类型字段（0x0800 表示 IP），IP 首部的协议字段（6 表示 TCP，17 表示 UDP），TCP 首部的端口号（443 表示 HTTPS 服务）。接收方正是靠这些字段，一层层把数据交到正确的地方——这叫<b>多路分解</b>。</p>
+</section>
+
+<section class="sec">
+<h2>一次网页访问的全过程</h2>
+<div class="key">在浏览器中打开 https://example.com，第一个字节到达之前至少要经过：<b>DNS 查询</b>（把域名变成 IP 地址）、<b>TCP 三次握手</b>（建立连接）、<b>TLS 握手</b>（协商加密密钥）、<b>HTTP 请求与响应</b>。每一步都至少需要一个往返（RTT），所以访问远方服务器时，RTT 而不是带宽往往决定了页面打开有多快。</div>
+<div class="viz" id="viz-visit">
+  <p class="viz-title">打开一个网页的时间线</p>
+  <p class="viz-hint">纵轴向下为时间。假设到 DNS 解析器的 RTT 为 20 ms，到网站服务器的 RTT 为 40 ms。单步观察每个阶段。</p>
+</div>
+<p>后面的章节会逐一展开这条时间线上的每一步：第 2 章讲 DNS 和 HTTP，第 3 章讲 TCP 握手与可靠传输，第 4、5 章讲这些包在路上是怎样被转发的，第 6 章讲 TLS。浏览器开发者工具 Network 面板中每个请求的 “Timing” 一栏，就是这张时间线的真实版本：DNS Lookup、Initial connection、SSL、Waiting (TTFB)、Content Download。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>组成</b>端系统在边缘，路由器在核心；接入网把两者连起来；一切靠协议约定。</div>
+  <div><b>分组交换</b>数据切成包、共享链路、存储转发；统计复用高效，代价是排队与丢包。</div>
+  <div><b>四种时延</b>处理、排队、传输（包长 / 带宽）、传播（距离 / 光速）。</div>
+  <div><b>排队</b>利用率趋近 100% 时排队时延趋于无穷，缓冲区满则丢包。</div>
+  <div><b>吞吐量与 BDP</b>瓶颈决定吞吐；比特 ≠ 字节；窗口不小于带宽 × RTT 才能填满管道。</div>
+  <div><b>分层</b>应用、传输、网络、链路、物理；路由器只到网络层。</div>
+  <div><b>封装</b>逐层加首部，接收方逐层剥去；首部字段指明上一层协议。</div>
+  <div><b>网页访问</b>DNS、TCP、TLS、HTTP 各需至少一个 RTT；RTT 常比带宽更关键。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>一个 1500 字节的包，经过一条 10 Mbps、长 1000 km 的光纤链路（信号速度 2 × 10<sup>8</sup> m/s）。传输时延和传播时延各是多少？如果带宽提高到 1 Gbps 呢？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>传输时延 = 1500 × 8 / 10<sup>7</sup> = 1.2 ms；传播时延 = 10<sup>6</sup> / (2 × 10<sup>8</sup>) = 5 ms。带宽提到 1 Gbps 后，传输时延降为 12 μs，传播时延仍是 5 ms——带宽解决不了距离。</div></details></li>
+  <li><p>家里宽带标称 100 Mbps，下载一个 1 GB 的文件理想情况下要多久？实际为什么通常更慢？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>100 Mbps = 12.5 MB/s，1 GB ≈ 1000 MB，约需 80 秒（按 1 GB = 1024 MB 约 82 秒）。实际更慢的原因：各层首部开销（约 3%–5%）、瓶颈可能在服务器端或中间链路、多人共享带宽、TCP 慢启动与丢包后的降速、窗口小于带宽时延积等。（参见 <code>transfer_budget.py</code>：区分比特与字节。）</div></details></li>
+  <li><p>两台机器之间带宽 1 Gbps，RTT 80 ms。带宽时延积是多少？如果接收窗口固定为 64 KB，最大吞吐量是多少？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>BDP = 10<sup>9</sup> × 0.08 / 8 = 10 MB。64 KB 窗口时，每个 RTT 最多发 64 KB：吞吐量 ≤ 65536 × 8 / 0.08 ≈ 6.5 Mbps，只用到带宽的 0.65%。窗口至少要 10 MB 才能跑满。</div></details></li>
+  <li><p>一条 10 Mb 的消息经过 3 段 10 Mbps 的链路（存储转发）。整条发送需要多久？切成 10 个 1 Mb 的分组呢？（忽略传播、处理和排队时延与首部）<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>整条发送：每段 1 s，必须完整收到才能转发，共 3 s。切成 10 个分组：第一个分组 0.1 s × 3 = 0.3 s 到达，之后每 0.1 s 到达一个，共 0.3 + 9 × 0.1 = 1.2 s。一般地，N 个分组、M 段链路的总时间为 (N + M − 1) × 单个分组的传输时延。</div></details></li>
+  <li><p>续上题：实际上每个分组都要加 h 位首部。消息总长 L 位，切成 N 个分组，经过 M 段速率为 R 的链路。写出总时间关于 N 的表达式。N 越大越好吗？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>每个分组长 L/N + h，总时间 T(N) = (N + M − 1)(L/N + h) / R = [L + (M−1)h + N·h + (M−1)L/N] / R。其中 N·h 一项随 N 增大（首部越来越多），(M−1)L/N 一项随 N 减小（流水线越来越充分），所以存在最优的 N：对 N 求导令其为零，h − (M−1)L/N² = 0，得 N* = √((M−1)L/h)。分组太大，流水线效果差；太小，首部开销占比过高。这也是以太网把最大帧长定在 1500 字节左右的权衡之一。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/transfer_budget.py">transfer_budget.py</a> <span class="muted">— 比特与字节：100 Mbps 链路的理想下载速度</span></li>
+  <li><a href="代码示例/bandwidth_delay.py">bandwidth_delay.py</a> <span class="muted">— 带宽时延积，以及窗口对吞吐量的上限</span></li>
+  <li><b>延伸</b> <span class="muted">— 《计算机网络：自顶向下方法》第 1 章；在命令行运行 <code>ping</code> 与 <code>traceroute</code>（Windows 上是 <code>tracert</code>）观察到不同网站的 RTT 和经过的路由器。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 210,
+    groups: [{ x: 8, y: 10, w: 420, h: 190, label: "网络的结构与性能" }, { x: 440, y: 10, w: 412, h: 190, label: "分层的设计" }],
+    nodes: [
+      { s: 1, x: 100, y: 62, t: "网络组成", w: 150 },
+      { s: 2, x: 100, y: 150, t: "分组交换", w: 150 },
+      { s: 3, x: 300, y: 62, t: "四种时延", w: 170, cls: "accent" },
+      { s: 4, x: 300, y: 150, t: "吞吐量与 BDP", w: 170 },
+      { s: 5, x: 540, y: 62, t: "分层", w: 160, cls: "accent" },
+      { s: 6, x: 540, y: 150, t: "封装与解封装", w: 160 },
+      { s: 7, x: 750, y: 106, t: "一次网页访问", w: 170 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 5, b: 6 }, { a: 6, b: 7 }, { a: 5, b: 7 }]
+  });
+
+  /* 1.1 网络组成 */
+  (function () {
+    const host = V.$("#viz-parts");
+    const out = V.h("div", { class: "viz-out" });
+    const info = {
+      laptop: "<b>笔记本电脑（端系统）</b>：运行浏览器等应用程序，是数据的起点和终点。它有一块网卡和一个 IP 地址，通过 Wi-Fi 连到家用路由器。",
+      phone: "<b>手机（端系统）</b>：通过蜂窝网络（4G / 5G）的基站接入，同一部手机切换到 Wi-Fi 时 IP 地址会改变。",
+      home: "<b>家用路由器</b>：其实是三合一设备——Wi-Fi 接入点 + 交换机 + 路由器（带 NAT，第 4 章）。它把家里的设备连起来，并通过光纤连到运营商。",
+      bs: "<b>基站</b>：蜂窝接入网的入口，把无线信号转成有线网络中的数据，再送进运营商的核心网。",
+      r: "<b>运营商的路由器</b>：网络核心的节点，每秒转发数以亿计的包。它只看每个包的目的 IP 地址，查转发表决定从哪个端口发出（第 4 章），不关心包里装的是什么。",
+      lb: "<b>负载均衡器</b>：数据中心的入口，把海量请求分发给后面成百上千台服务器（第 6 章）。",
+      srv: "<b>服务器（端系统）</b>：运行网站、API、数据库等服务。数据中心内部同样是一张由交换机和路由器组成的网络。"
+    };
+    const show = id => { out.innerHTML = info[id]; ["laptop", "phone", "home", "bs", "r1", "r2", "r3", "r4", "lb", "s1", "s2"].forEach(k => D.set(k, k === id || (id === "r" && k[0] === "r" && k.length === 2) || (id === "srv" && k[0] === "s" && k.length === 2) ? "hl" : null)); };
+    const D = V.diagram(host, { w: 790, h: 270,
+      groups: [{ x: 10, y: 10, w: 220, h: 250, label: "网络边缘：家庭与手机" }, { x: 245, y: 10, w: 300, h: 250, label: "网络核心：运营商" }, { x: 560, y: 10, w: 220, h: 250, label: "网络边缘：数据中心" }],
+      nodes: [
+        { id: "laptop", x: 65, y: 80, w: 90, label: "笔记本", sub: "Wi-Fi 接入", onclick: () => show("laptop") },
+        { id: "phone", x: 65, y: 200, w: 90, label: "手机", sub: "蜂窝接入", onclick: () => show("phone") },
+        { id: "home", x: 175, y: 80, w: 90, label: "家用路由器", labelCls: "b xs", onclick: () => show("home") },
+        { id: "bs", x: 175, y: 200, w: 90, label: "基站", onclick: () => show("bs") },
+        { id: "r1", x: 300, y: 80, shape: "circle", r: 22, label: "R", onclick: () => show("r") },
+        { id: "r2", x: 400, y: 60, shape: "circle", r: 22, label: "R", onclick: () => show("r") },
+        { id: "r3", x: 330, y: 200, shape: "circle", r: 22, label: "R", onclick: () => show("r") },
+        { id: "r4", x: 490, y: 140, shape: "circle", r: 22, label: "R", onclick: () => show("r") },
+        { id: "lb", x: 620, y: 140, w: 90, label: "负载均衡", onclick: () => show("lb") },
+        { id: "s1", x: 730, y: 80, w: 80, label: "服务器", onclick: () => show("srv") },
+        { id: "s2", x: 730, y: 200, w: 80, label: "服务器", onclick: () => show("srv") }
+      ],
+      edges: [["laptop", "home"], ["phone", "bs"], ["home", "r1", "光纤"], ["bs", "r3"], ["r1", "r2"], ["r1", "r3"], ["r2", "r4"], ["r3", "r4"], ["r1", "r4"], ["r4", "lb"], ["lb", "s1"], ["lb", "s2"]].map(([a, b, l]) => ({ a, b, line: true, label: l, labelCls: "xs" }))
+    });
+    host.appendChild(out);
+    out.innerHTML = "点击任一设备。";
+  })();
+
+  /* 1.2 存储转发 */
+  (function () {
+    const host = V.$("#viz-pkt");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 190);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let N = 1;
+    V.slider(row, "分组数", 1, 10, N, 1, v => { N = v; draw(); });
+    const x0 = 140, sc = 600 / 3;
+    function draw() {
+      V.clear(svg);
+      for (let t = 0; t <= 3; t += 0.5) { V.line(svg, x0 + t * sc, 22, x0 + t * sc, 150, "v-grid"); V.text(svg, x0 + t * sc, 12, t + " s", "xs mono mute"); }
+      ["链路 1：主机 → R1", "链路 2：R1 → R2", "链路 3：R2 → 服务器"].forEach((n, l) => {
+        V.text(svg, x0 - 10, 44 + l * 40, n, "xs b", "end");
+        for (let i = 0; i < N; i++) {
+          const a = (i + l) / N, b = a + 1 / N;
+          V.rect(svg, x0 + a * sc + 1, 30 + l * 40, sc / N - 2, 28, i % 2 ? "violet" : "info", 3);
+          if (N <= 6) V.text(svg, x0 + (a + b) / 2 * sc, 44 + l * 40, "包 " + (i + 1), "xs b");
+        }
+      });
+      const T = (N + 2) / N;
+      V.line(svg, x0 + T * sc, 22, x0 + T * sc, 160, "hl");
+      V.text(svg, x0 + T * sc, 172, "全部到达：" + +T.toFixed(2) + " s", "xs b");
+      out.innerHTML = N === 1 ? "不切分（相当于整条消息存储转发）：每个路由器都要等整条消息到齐才能转发，三段链路依次工作，共 <b>3 秒</b>，任一时刻只有一段链路在忙。" :
+        `切成 ${N} 个分组：总时间 = (${N} + 3 − 1) × ${(1 / N).toFixed(2)} s = <b>${T.toFixed(2)} 秒</b>。第一个分组到达第一个路由器后就可以转发，三段链路同时工作。`;
+    }
+    draw();
+  })();
+
+  /* 1.3 时延分解 */
+  (function () {
+    const host = V.$("#viz-delay");
+    const row = V.controls(host);
+    const row2 = V.controls(host);
+    const svg = V.svg(host, 790, 140);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let L = 1500, Re = 2, De = 3, rho = 0.5; // 带宽 10^Re Mbps；距离 10^De km
+    const sL = V.slider(row, "包长", 64, 1500, L, 1, v => { L = v; draw(); }, v => v + " B");
+    const sR = V.slider(row, "带宽", 0, 4, Re, 0.5, v => { Re = v; draw(); }, v => fmtBw(10 ** v));
+    const sD = V.slider(row2, "距离", 0, 4.6, De, 0.2, v => { De = v; draw(); }, v => Math.round(10 ** v).toLocaleString() + " km");
+    const sQ = V.slider(row2, "链路利用率", 0, 0.95, rho, 0.05, v => { rho = v; draw(); }, v => Math.round(v * 100) + "%");
+    const set = (el, v) => { el.value = v; el.dispatchEvent(new Event("input")); };
+    const row3 = V.controls(host); host.insertBefore(row3, svg);
+    [["数据中心内部", 1500, 4, 0, 0.3], ["同城的服务器", 1500, 2, 1.7, 0.5], ["跨太平洋光纤", 1500, 3, 4, 0.5], ["拥挤的家庭上行链路", 1500, 1, 1.5, 0.9], ["地球同步卫星", 1500, 1.5, 4.55, 0.3]].forEach(([n, l, r, d, q]) => V.button(row3, n, () => { set(sL, l); set(sR, r); set(sD, d); set(sQ, q); }));
+    function fmtBw(m) { return m >= 1000 ? +(m / 1000).toPrecision(3) + " Gbps" : +m.toPrecision(3) + " Mbps"; }
+    function fmtT(s) { return s >= 1 ? +s.toPrecision(3) + " s" : s >= 1e-3 ? +(s * 1e3).toPrecision(3) + " ms" : +(s * 1e6).toPrecision(3) + " μs"; }
+    function draw() {
+      V.clear(svg);
+      const R = 10 ** Re * 1e6, d = 10 ** De * 1000;
+      const trans = L * 8 / R, prop = d / 2e8, proc = 2e-6, queue = rho / (1 - rho) * (1500 * 8 / R);
+      const parts = [["处理", proc, "fill"], ["排队", queue, "yellow"], ["传输", trans, "info"], ["传播", prop, "violet"]];
+      const tot = parts.reduce((a, p) => a + p[1], 0);
+      let x = 40;
+      parts.forEach(([n, v, c]) => {
+        const w = v / tot * 710;
+        V.rect(svg, x, 20, Math.max(w, 0.5), 44, c, 0);
+        if (w > 60) { V.text(svg, x + w / 2, 36, n, "xs b"); V.text(svg, x + w / 2, 52, fmtT(v), "xs"); }
+        x += w;
+      });
+      parts.forEach(([n, v, c], i) => { V.rect(svg, 40 + i * 180, 86, 14, 14, c, 3); V.text(svg, 60 + i * 180, 93, n + " " + fmtT(v) + "（" + (v / tot * 100).toFixed(v / tot < 0.01 ? 2 : 0) + "%）", "xs", "start"); });
+      V.text(svg, 395, 124, "一跳总时延 " + fmtT(tot), "sm b");
+      const big = parts.slice().sort((a, b) => b[1] - a[1])[0][0];
+      out.innerHTML = `传输时延 = ${L} B × 8 / ${fmtBw(10 ** Re)} = ${fmtT(trans)}；传播时延 = ${Math.round(10 ** De).toLocaleString()} km ÷ (2×10<sup>8</sup> m/s) = ${fmtT(prop)}；排队时延按 ${Math.round(rho * 100)}% 利用率估算。此时<b>${big}时延</b>占主导。`;
+    }
+    draw();
+  })();
+
+  /* 1.3 排队曲线 */
+  (function () {
+    const host = V.$("#viz-queue");
+    const row = V.controls(host);
+    let rho = 0.7;
+    const opts = { w: 760, h: 270, x: { min: 0, max: 1, label: "链路利用率 ρ", name: "利用率", fmt: v => Math.round(v * 100) + "%", ticks: [0, 0.2, 0.4, 0.6, 0.8, 1] }, y: { min: 0, max: 20, label: "平均排队时延（包）", fmt: v => v, tipFmt: v => v.toFixed(1) + " 个包的时间" }, vlines: [] };
+    V.slider(row, "利用率", 0, 0.98, rho, 0.01, v => { rho = v; upd(); }, v => Math.round(v * 100) + "%");
+    const ch = V.chart(host, opts);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function upd() {
+      opts.vlines = [{ x: rho, cls: "hl", label: Math.round(rho * 100) + "%" }];
+      const f = r => r / (1 - r);
+      ch.update([{ name: "排队时延", slot: 1, pts: V.sample(f, 0, 0.952, 120), marks: [[rho, Math.min(f(rho), 20.3)]] }]);
+      out.innerHTML = `利用率 ${Math.round(rho * 100)}% 时，一个包平均要等前面约 <b>${f(rho).toFixed(1)}</b> 个包发送完。` + (rho > 0.9 ? "已经进入急剧上升区：流量再小幅增加，时延就会成倍增长。" : "");
+    }
+    upd();
+  })();
+
+  /* 1.4 带宽时延积 */
+  (function () {
+    const host = V.$("#viz-bdp");
+    const row = V.controls(host);
+    const row2 = V.controls(host);
+    const svg = V.svg(host, 790, 170);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let bwE = 2, rtt = 100, wE = 16; // 带宽 10^bwE Mbps；窗口 2^wE 字节
+    V.slider(row, "带宽", 0, 4, bwE, 0.5, v => { bwE = v; draw(); }, v => { const m = 10 ** v; return m >= 1000 ? +(m / 1000).toPrecision(3) + " Gbps" : +m.toPrecision(3) + " Mbps"; });
+    V.slider(row, "RTT", 1, 300, rtt, 1, v => { rtt = v; draw(); }, v => v + " ms");
+    V.slider(row2, "窗口", 12, 26, wE, 1, v => { wE = v; draw(); }, v => fmtB(2 ** v));
+    function fmtB(b) { return b >= 1048576 ? +(b / 1048576).toPrecision(3) + " MB" : +(b / 1024).toPrecision(3) + " KB"; }
+    function fmtR(bps) { return bps >= 1e9 ? +(bps / 1e9).toPrecision(3) + " Gbps" : bps >= 1e6 ? +(bps / 1e6).toPrecision(3) + " Mbps" : +(bps / 1e3).toPrecision(3) + " kbps"; }
+    function draw() {
+      V.clear(svg);
+      const bw = 10 ** bwE * 1e6, R = rtt / 1000, W = 2 ** wE;
+      const bdp = bw * R / 8, thr = Math.min(bw, W * 8 / R), fill = Math.min(1, W / bdp);
+      V.box(svg, 10, 50, 90, 60, { label: "发送方", cls: "fill", labelCls: "b sm" });
+      V.box(svg, 690, 50, 90, 60, { label: "接收方", cls: "fill", labelCls: "b sm" });
+      // 管道：去程与回程各占一半，管道容量 = BDP
+      V.rect(svg, 110, 50, 570, 60, "ghost", 30);
+      const n = 24, cw = 570 / n, on = Math.round(fill * n);
+      for (let i = 0; i < n; i++) V.rect(svg, 114 + i * cw, 60, cw - 4, 40, i < on ? "info" : "", 6);
+      V.text(svg, 395, 34, "管道容量 = 带宽时延积 = " + fmtB(bdp), "sm b");
+      V.text(svg, 395, 128, "在途未确认的数据：" + fmtB(Math.min(W, bdp)) + (W > bdp ? "（窗口 " + fmtB(W) + "，超出部分只能排队等待）" : "（窗口用完，必须等确认回来）"), "xs");
+      V.text(svg, 395, 152, "吞吐量 = min(带宽, 窗口 / RTT) = " + fmtR(thr) + "，链路利用率 " + (thr / bw * 100).toPrecision(3) + "%", "sm b");
+      out.innerHTML = W >= bdp ? "窗口不小于带宽时延积，管道始终是满的，吞吐量达到链路带宽。" : `窗口只有带宽时延积的 ${(W / bdp * 100).toPrecision(2)}%：发送方发完一个窗口后就要停下来，等约一个 RTT 收到确认才能继续，管道大部分时间是空的。`;
+    }
+    draw();
+  })();
+
+  /* 1.5 协议栈 */
+  (function () {
+    const host = V.$("#viz-stack");
+    const svg = V.svg(host, 790, 300);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const L = [
+      ["应用层", "报文（message）", "HTTP、DNS、SSH、SMTP", "应用程序（浏览器、服务器进程）", "决定应用之间交换什么消息、消息的格式与含义。"],
+      ["传输层", "报文段（segment）", "TCP、UDP、QUIC", "操作系统内核", "把数据交给对方主机上的正确进程（端口）；TCP 还负责可靠、按序、流量与拥塞控制。"],
+      ["网络层", "数据报 / 包（datagram）", "IP、ICMP", "内核 + 沿途每一台路由器", "给每台主机一个全局地址，选择路径，一跳一跳把包从源主机送到目的主机。尽力而为，不保证可靠。"],
+      ["链路层", "帧（frame）", "以太网、Wi-Fi", "网卡与驱动、交换机", "在一段链路上把帧交给直接相连的下一台设备（用 MAC 地址），检测传输差错。"],
+      ["物理层", "比特（bit）", "光纤、双绞线、无线电", "网卡、光模块", "把比特变成电压、光脉冲或无线电波，在介质上传送。"]
+    ];
+    let sel = 2;
+    const cols = [[20, "你的电脑", 5], [300, "路由器", 3], [580, "服务器", 5]];
+    const yOf = i => 30 + i * 50;
+    function draw() {
+      V.clear(svg);
+      cols.forEach(([x, name, n]) => {
+        V.text(svg, x + 95, 14, name, "sm b");
+        for (let i = 5 - n; i < 5; i++) {
+          const r = V.rect(svg, x, yOf(i), 190, 40, i === sel ? "hl" : n === 3 ? "violet" : "info", 6);
+          V.text(svg, x + 95, yOf(i) + 20, L[i][0], "sm b");
+          r.style.cursor = "pointer"; r.addEventListener("click", () => { sel = i; draw(); });
+        }
+        if (n === 3) V.text(svg, x + 95, yOf(0) + 30, "（不处理传输层与应用层）", "xs mute");
+      });
+      // 路径
+      const p = [[40, yOf(0) + 20], [40, yOf(4) + 46], [320, yOf(4) + 46], [320, yOf(2) + 8], [470, yOf(2) + 8], [470, yOf(4) + 46], [750, yOf(4) + 46], [750, yOf(0) + 20]];
+      const d = "M" + p.map(q => q.join(",")).join(" L");
+      V.path(svg, d, "hl dash").setAttribute("fill", "none");
+      V.text(svg, 255, yOf(4) + 56, "链路", "xs mute"); V.text(svg, 535, yOf(4) + 56, "链路", "xs mute");
+      const l = L[sel];
+      out.innerHTML = `<b>${l[0]}</b>：${l[4]}<br>数据单位：${l[1]}　代表协议：${l[2]}　由谁实现：${l[3]}`;
+    }
+    draw();
+  })();
+
+  /* 1.6 封装 */
+  (function () {
+    const host = V.$("#viz-encap");
+    const svg = V.svg(host, 790, 210);
+    const H = {
+      eth: ["以太网首部 14 B", "violet", "目的 MAC：路由器的网卡\n源 MAC：你的网卡\n类型：0x0800（IPv4）"],
+      eth2: ["以太网首部 14 B", "violet", "目的 MAC：下一跳的网卡\n源 MAC：路由器出口网卡\n类型：0x0800（IPv4）"],
+      ip: ["IP 首部 20 B", "yellow", "源 IP：192.168.1.23\n目的 IP：93.184.215.14\n协议：6（TCP）　TTL：64"],
+      ip2: ["IP 首部 20 B", "yellow", "源 / 目的 IP 不变\nTTL：64 → 63\n（首部校验和随之重算）"],
+      tcp: ["TCP 首部 20 B", "ok", "源端口：52814\n目的端口：443\n序号、确认号、窗口……"],
+      app: ["HTTP 请求 78 B", "info", "GET / HTTP/1.1\nHost: example.com\n……"],
+      fcs: ["尾部 4 B", "violet", "帧校验序列 CRC"]
+    };
+    const steps = [
+      { blocks: ["app"], at: "发送方 · 应用层", text: "浏览器生成 HTTP 请求报文，通过套接字交给操作系统。（实际上 HTTPS 的内容会先被 TLS 加密，这里省略。）" },
+      { blocks: ["tcp", "app"], at: "发送方 · 传输层", hl: "tcp", text: "TCP 加上 20 字节首部：源端口和目的端口（443 表示 HTTPS 服务）用来找到对方的进程，序号和确认号用于可靠传输。现在它是一个<b>报文段</b>。" },
+      { blocks: ["ip", "tcp", "app"], at: "发送方 · 网络层", hl: "ip", text: "IP 加上 20 字节首部：源和目的 IP 地址决定这个<b>数据报</b>要去哪台主机；协议字段 6 表示里面装的是 TCP。" },
+      { blocks: ["eth", "ip", "tcp", "app", "fcs"], at: "发送方 · 链路层", hl: "eth", text: "以太网加上首部和尾部，成为一个<b>帧</b>：目的 MAC 地址是<b>下一跳</b>（家用路由器）而不是最终的服务器；尾部的 CRC 用来检测比特错误（第 5 章）。然后网卡把它变成信号发出去。" },
+      { blocks: ["ip", "tcp", "app"], at: "路由器 · 网络层", hl: "ip", text: "路由器收到帧，校验 CRC 后剥去以太网首部和尾部，只看 IP 首部：根据目的 IP 查转发表决定下一跳，TTL 减一。它不会去读 TCP 和 HTTP 的内容。" },
+      { blocks: ["eth2", "ip2", "tcp", "app", "fcs"], at: "路由器 · 链路层", hl: "eth2", text: "路由器为下一段链路重新封装：换上新的以太网首部（源和目的 MAC 都变了），IP 地址保持不变。每经过一跳，链路层首部都会被替换。" },
+      { blocks: ["tcp", "app"], at: "服务器 · 网络层 → 传输层", hl: "tcp", text: "经过若干跳后到达服务器。网卡和内核逐层剥去以太网、IP 首部，根据目的端口 443 把报文段交给监听该端口的服务器进程的套接字。" },
+      { blocks: ["app"], at: "服务器 · 应用层", text: "服务器程序从套接字读到原始的 HTTP 请求。线路上传输的帧共 78 + 20 + 20 + 18 = 136 字节，其中 58 字节是各层首部与尾部。" }
+    ];
+    V.stepper(host, { steps, auto: 1800, render(S) {
+      V.clear(svg);
+      V.text(svg, 395, 14, S.at, "sm b");
+      const wOf = k => k === "app" ? 230 : k === "fcs" ? 70 : 120;
+      const tot = S.blocks.reduce((a, k) => a + wOf(k), 0);
+      let x = 395 - tot / 2;
+      S.blocks.forEach(k => {
+        const [n, c, f] = H[k], w = wOf(k), hot = S.hl === k;
+        V.rect(svg, x, 30, w - 3, 46, hot ? "hl" : c, 5);
+        V.text(svg, x + w / 2, 53, n, "xs b");
+        if (hot || (!S.hl && k === "app")) V.line(svg, x + w / 2, 78, x + w / 2, 96, "hl");
+        x += w;
+      });
+      const cur = H[S.hl || "app"];
+      V.rect(svg, 245, 98, 300, 76, "", 8);
+      V.text(svg, 395, 114, cur[0].replace(/ \d+ B/, "") + " 的内容", "xs b mute");
+      V.text(svg, 395, 146, cur[2], "xs");
+      V.text(svg, 395, 196, "共 " + S.blocks.reduce((a, k) => a + (+H[k][0].match(/(\d+) B/)[1]), 0) + " 字节", "xs mute");
+    } });
+  })();
+
+  /* 1.7 网页访问时间线 */
+  (function () {
+    const host = V.$("#viz-visit");
+    const svg = V.svg(host, 790, 520);
+    const lanes = [{ x: 140, name: "浏览器", w: 110 }, { x: 330, name: "DNS 解析器", w: 110 }, { x: 640, name: "网站服务器", w: 110 }];
+    const k = 3; // 每毫秒的像素
+    const t0 = 60;
+    const T = ms => t0 + ms * k;
+    const M = [
+      { a: 0, b: 1, t0: 0, t1: 10, label: "example.com 的地址？", ph: 0 },
+      { a: 1, b: 0, t0: 10, t1: 20, label: "93.184.215.14", ph: 0 },
+      { a: 0, b: 2, t0: 20, t1: 40, label: "SYN", ph: 1 },
+      { a: 2, b: 0, t0: 40, t1: 60, label: "SYN-ACK", ph: 1 },
+      { a: 0, b: 2, t0: 60, t1: 80, label: "ACK + ClientHello", ph: 2 },
+      { a: 2, b: 0, t0: 80, t1: 100, label: "ServerHello、证书、Finished", ph: 2 },
+      { a: 0, b: 2, t0: 100, t1: 120, label: "Finished + GET /", ph: 3 },
+      { a: 2, b: 0, t0: 120, t1: 140, label: "200 OK + HTML", ph: 3 }
+    ];
+    const P = [["DNS", 0, 20, "约 20 ms：问运营商的 DNS 解析器（若它有缓存）。缓存未命中时还要再去问其他 DNS 服务器（第 2 章），可能要几十到几百毫秒。"],
+      ["TCP 握手", 20, 60, "1 个 RTT（40 ms）：SYN、SYN-ACK 之后连接建立。第三个包 ACK 可以和后续数据一起发出。"],
+      ["TLS 握手", 60, 100, "1 个 RTT：交换密钥参数、验证服务器证书（第 6 章）。旧的 TLS 1.2 需要 2 个 RTT。"],
+      ["HTTP", 100, 140, "1 个 RTT 后收到第一个字节（TTFB 约 140 ms，未计服务器处理时间）。浏览器解析 HTML 后，再并行请求 CSS、JS、图片等资源，复用同一连接。"]];
+    const steps = P.map((p, i) => ({ ph: i, text: `<b>${p[0]}</b>：${p[3]}` }));
+    steps.push({ ph: 4, text: "合计：DNS 20 ms + TCP 40 ms + TLS 40 ms + HTTP 40 ms ≈ <b>140 ms</b> 才看到第一个字节，其中真正传输数据的时间很少，几乎都花在往返等待上。HTTP/3（基于 QUIC）把传输层握手和 TLS 握手合并为 1 个 RTT，再次访问时甚至可以 0 RTT 发送请求。" });
+    V.stepper(host, { steps, auto: 2200, render(S) {
+      V.clear(svg);
+      V.seq(svg, { lanes, top: 8, bottom: T(150), msgs: M.filter(m => m.ph <= S.ph).map(m => ({ a: m.a, b: m.b, t0: T(m.t0), t1: T(m.t1), label: m.label, cls: m.ph === S.ph ? "hl" : "acc", labelCls: m.ph === S.ph ? "b" : "" })) });
+      P.forEach(([n, a, b], i) => {
+        if (i > S.ph && S.ph < 4) return;
+        V.rect(svg, 706, T(a) + 1, 10, (b - a) * k - 2, i === S.ph ? "hl" : "fill", 2);
+        V.text(svg, 722, T((a + b) / 2), n, "xs b", "start");
+      });
+      for (let ms = 0; ms <= 140; ms += 10) V.text(svg, 60, T(ms), ms + " ms", "xs mono mute", "end");
+    } });
+  })();
+});
+</script>
+</body>
+</html>

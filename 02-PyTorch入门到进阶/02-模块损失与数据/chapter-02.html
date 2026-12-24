@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 2 章 损失函数与优化器 · 模块、损失与数据 · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="02" data-chapter="2">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">模块、损失与数据 · 第 2 章</p>
+  <h1>损失函数与优化器</h1>
+  <p class="lead">训练由两个选择决定：用什么<b>损失函数</b>衡量“差多少”，用什么<b>优化器</b>决定“怎么改”。损失函数要和任务匹配：回归用均方误差，分类用交叉熵。优化器从最朴素的梯度下降出发，加上动量、再给每个参数配上自己的步长，就到了今天最常用的 Adam。</p>
+  <p class="question"><b>核心问题</b>怎样把“好不好”变成一个可以优化的数？参数又该怎样更新？</p>
+  <div class="chips"><span class="chip">约 90 分钟</span><span class="chip">7 节</span><span class="chip">交互：离群点与损失 · softmax · 交叉熵曲线 · 优化器轨迹 · 学习率调度</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>回归：均方误差</h2>
+<div class="key">预测一个连续的数（运费、房价、温度）叫<b>回归</b>，最常用的损失是均方误差 <span class="math">MSE = mean((ŷ − y)²)</span>，在 PyTorch 里是 <code>nn.MSELoss()</code>。平方让大的误差受到格外重的惩罚，这是优点也是缺点：一个录错的离群点就能把整条直线拽歪。</div>
+<div class="viz" id="viz-outlier">
+  <p class="viz-title">第 1 章的运费数据，混进一条录错的记录</p>
+  <p class="viz-hint">多了一条“3 kg、40 元”的记录（红点）。三条直线分别是用 MSE、L1 损失拟合的结果，以及去掉这个点后的 MSE 结果。数据来自 loss_regression.py。</p>
+</div>
+<pre data-lang="out" data-title="loss_regression.py 的输出">
+MSE    运费 ≈  5.19 + 5.34 × 重量
+L1     运费 ≈  5.92 + 4.00 × 重量
+Huber  运费 ≈  6.18 + 3.89 × 重量
+无离群点 MSE  运费 ≈  6.12 + 3.85 × 重量
+</pre>
+<p>一个点就让 MSE 的斜率从 3.85 变成了 5.34。<b>L1 损失</b> <span class="math">mean(|ŷ − y|)</span> 对误差只按线性惩罚，离群点的影响小得多；<b>Huber 损失</b>在误差小于 δ 时用平方、大于 δ 时用线性，兼顾两者。</p>
+<div class="viz" id="viz-lossfn">
+  <p class="viz-title">三种回归损失：单个样本的损失随误差怎样变化</p>
+  <p class="viz-hint">横轴是误差 ŷ − y。误差为 4 时，MSE 的惩罚是 16，L1 只有 4。</p>
+</div>
+</section>
+
+<section class="sec">
+<h2>分类：从 logits 到概率</h2>
+<div class="key">分类模型的最后一层输出每个类别一个原始得分，叫 <b>logits</b>，可以是任意实数。<b>softmax</b> 把它们变成概率：<span class="math">pᵢ = e<sup>zᵢ</sup> / Σⱼ e<sup>zⱼ</sup></span>。指数保证每个值为正，除以总和保证加起来为 1；得分越高，概率越大，而且差距被指数放大。</div>
+<div class="viz" id="viz-softmax">
+  <p class="viz-title">拖动 logits，看概率怎样变化</p>
+  <p class="viz-hint">三个类别：猫、狗、鸟。试试“全部 +2”：概率完全不变，因为 softmax 只看得分之间的差。</p>
+</div>
+<pre data-lang="out" data-title="softmax_ce.py 的输出（节选）">
+softmax: [0.659, 0.242, 0.099] 和 = 1.0
+所有 logits 加 100 后: [0.659, 0.242, 0.099]
+按定义算 softmax([1000, 0]): [nan, 0.0] | torch.softmax: [1.0, 0.0]
+</pre>
+<p>最后一行说明为什么不要自己按定义写 softmax：<span class="math">e¹⁰⁰⁰</span> 超出了 float32 的范围，变成无穷大，无穷大除以无穷大得到 nan。<code>torch.softmax</code> 利用“减去同一个数概率不变”，先把所有 logits 减去最大值再算指数，就不会溢出。</p>
+</section>
+
+<section class="sec">
+<h2>交叉熵</h2>
+<div class="key">分类的损失是<b>交叉熵</b>：<span class="math">L = −log p<sub>y</sub></span>，即正确类别的概率取负对数。正确类别的概率为 1 时损失为 0；概率越接近 0，损失越大，而且趋于无穷。它惩罚的是“自信地答错”。</div>
+<div class="viz" id="viz-ce">
+  <p class="viz-title">−log p：正确类别的概率越低，损失越大</p>
+  <p class="viz-hint">拖动滑块改变模型给正确类别的概率。</p>
+</div>
+<pre data-lang="out" data-title="softmax_ce.py 的输出（节选）">
+正确类别是 0：交叉熵 = -log(0.659) = 0.417
+正确类别是 1：交叉熵 = -log(0.242) = 1.417
+正确类别是 2：交叉熵 = -log(0.099) = 2.317
+CrossEntropyLoss = 0.3069 | 手算 = 0.3069
+初始损失 = 2.304 | ln(10) = 2.303
+错误地先做 softmax： 0.738
+</pre>
+<p><code>nn.CrossEntropyLoss</code> 的输入是 <b>logits</b>（形状 <code>(B, C)</code>）和<b>整数标签</b>（形状 <code>(B,)</code>），内部自己做 log_softmax，数值更稳定。倒数第二行是一个很有用的检查：一个刚初始化、什么都没学的 10 分类模型，对每类给出约 0.1 的概率，初始损失应该接近 <span class="math">ln 10 ≈ 2.303</span>。如果你的初始损失是 50，说明初始化或数据有问题。</p>
+<div class="warn">最常见的错误是先对模型输出做 softmax，再交给 <code>CrossEntropyLoss</code>：相当于做了两次 softmax。程序不报错，但损失（上面的 0.738，正确值是 0.307）和梯度都不对，模型学得很慢。模型的 forward 直接返回 logits；只有在需要展示概率时才调用 softmax。二分类时可以输出一个数，用 <code>nn.BCEWithLogitsLoss</code>。</div>
+</section>
+
+<section class="sec">
+<h2>优化器做的一步</h2>
+<div class="key">阶段 01 手写的“更新 + 清零”交给优化器：创建时把 <code>model.parameters()</code> 交给它，之后每一步 <code>zero_grad()</code> 清零、<code>backward()</code> 求梯度、<code>step()</code> 按规则更新所有参数。最简单的规则就是梯度下降 <span class="math">θ ← θ − lr · g</span>，PyTorch 里叫 <code>torch.optim.SGD</code>。</div>
+<div class="code-pair">
+<pre data-lang="py" data-title="阶段 01 的写法">
+loss.backward()
+with torch.no_grad():
+    w -= lr * w.grad
+    b -= lr * b.grad
+w.grad = None
+b.grad = None
+</pre>
+<pre data-lang="py" data-title="用优化器">
+opt = torch.optim.SGD(model.parameters(), lr=0.1)
+# 每一步：
+opt.zero_grad()      # 清零（默认设为 None）
+loss.backward()      # 求梯度
+opt.step()           # 更新所有参数
+</pre>
+</div>
+<p>换一种优化器只要改一行：<code>torch.optim.Adam(model.parameters(), lr=1e-3)</code>。优化器只认它创建时拿到的参数；有些优化器（动量、Adam）还为每个参数保存额外的<b>状态</b>，所以它们也有 <code>state_dict()</code>，中断后恢复训练时要和模型一起保存（阶段 03 第 3 章）。</p>
+<p>SGD 的名字来自“随机梯度下降”（stochastic gradient descent）：每一步只用一小批样本算梯度，而不是全部数据。下一章的 DataLoader 负责分批。</p>
+</section>
+
+<section class="sec">
+<h2>动量</h2>
+<div class="key">损失曲面常常像一条<b>狭长的山谷</b>：横向很陡，纵向很缓。梯度下降在陡的方向上来回震荡，在缓的方向上又走得很慢；学习率调大会在陡的方向发散，调小又更慢。<b>动量</b>把过去的梯度累积成“速度”：来回震荡的分量正负抵消，方向一致的分量越积越大。</div>
+<div class="viz" id="viz-mom">
+  <p class="viz-title">在狭长山谷 f(x, y) = 0.5x² + 25y² 上找最低点</p>
+  <p class="viz-hint">从 (−4.5, 1) 出发，最低点在 (0, 0)。灰色是 SGD（lr = 0.035）作为参照。浏览器里按 PyTorch 同样的公式实时计算。</p>
+</div>
+<p>PyTorch 的动量写法是 <span class="math">v ← μv + g，θ ← θ − lr · v</span>，μ 通常取 0.9。上面的图里 SGD 已经用到了不发散的最大学习率附近（0.041 就发散），也要 130 步；动量 0.8 只用 46 步。动量也不是越大越好：μ = 0.9 时“惯性”太大，冲过谷底又绕回来，用了 80 步。这正是阶段 01 第 3 章“忘了清零”的钟摆，只是这次有了摩擦（μ &lt; 1）。</p>
+<pre data-lang="out" data-title="optim_compare.py 的输出（节选）">
+SGD        lr=0.035  损失降到 0.001 以下用了 130 步
+SGD        lr=0.041  没有收敛：沿 y 方向发散
+动量 0.8   lr=0.02   损失降到 0.001 以下用了 46 步
+动量 0.9   lr=0.02   损失降到 0.001 以下用了 80 步
+</pre>
+</section>
+
+<section class="sec">
+<h2>Adam：每个参数自己的步长</h2>
+<div class="key">SGD 所有参数共用一个学习率，梯度大的参数步子也大。<b>Adam</b> 为每个参数分别记录梯度的滑动平均 m（相当于动量）和梯度平方的滑动平均 v，更新量是 <span class="math">lr · m / (√v + ε)</span>：除以梯度的典型大小，相当于给每个参数做了归一化，步长主要由 lr 决定。</div>
+<div class="viz" id="viz-adam">
+  <p class="viz-title">同一条山谷，Adam 怎样走</p>
+  <p class="viz-hint">切换优化器、调节学习率。注意 Adam 一开始在两个方向上每步走的距离一样：两个方向的梯度差 11 倍，步长却相同。</p>
+</div>
+<pre data-lang="out" data-title="optim_compare.py 的输出（节选）">
+Adam       lr=0.3    损失降到 0.001 以下用了 85 步
+SGD  lr=0.035 梯度 = (-4.5, 50.0)  第一步位移 = (+0.1575, -1.7500)
+Adam lr=0.3   梯度 = (-4.5, 50.0)  第一步位移 = (+0.3000, -0.3000)
+</pre>
+<p>第一步最能说明区别：SGD 的位移正比于梯度，y 方向一步跨了 1.75，直接冲过谷底；Adam 两个方向都只走 lr = 0.3。在这个二维小问题上 Adam 并不比调好的动量快，但它的优势在于<b>省心</b>：真实网络里不同层、不同参数的梯度尺度可以差几个数量级，Adam 用一个学习率就能让它们都正常更新。<code>lr=1e-3</code> 是一个对大多数问题都能用的起点；训练 Transformer 常用它的变体 <b>AdamW</b>（阶段 03 讲权重衰减时再说）。</p>
+<table>
+  <thead><tr><th>优化器</th><th>每个参数额外保存</th><th>常用学习率</th><th>适合</th></tr></thead>
+  <tbody>
+    <tr><td>SGD</td><td>无</td><td>0.01 – 0.1</td><td>理解原理；极简场景</td></tr>
+    <tr><td>SGD + 动量</td><td>1 份（速度）</td><td>0.01 – 0.1，μ = 0.9</td><td>CNN 图像分类（调好后泛化常更好）</td></tr>
+    <tr><td>Adam / AdamW</td><td>2 份（m 和 v）</td><td>1e-4 – 1e-3</td><td>默认首选；Transformer 几乎都用 AdamW</td></tr>
+  </tbody>
+</table>
+<p>“额外保存”会占显存：用 Adam 训练时，除了参数本身和梯度，还要再存两份同样大小的状态。阶段 05 算显存账时会用到这一点。</p>
+</section>
+
+<section class="sec">
+<h2>学习率调度</h2>
+<div class="key">训练初期参数离最优很远，可以迈大步；后期接近最优，步子大了会在附近来回跳。<b>学习率调度器</b>按 epoch（或 step）调整学习率。最常用的是<b>余弦退火</b>：从初始值沿半个余弦周期平滑降到接近 0；训练大模型时前面再加几个 epoch 的<b>预热</b>，从很小的学习率线性升上去，避免一开始梯度很乱时走得太猛。</div>
+<div class="viz" id="viz-sched">
+  <p class="viz-title">三种调度器：100 个 epoch，初始学习率 0.1</p>
+  <p class="viz-hint">曲线由 lr_schedules.py 实际调用 PyTorch 调度器得到。</p>
+</div>
+<pre data-lang="py" data-title="lr_schedules.py（节选）">
+opt = torch.optim.SGD(model.parameters(), lr=0.1)
+sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=100)
+for epoch in range(100):
+    train_one_epoch(model, opt)     # 里面每一步调用 opt.step()
+    sched.step()                    # 每个 epoch 结束调整一次学习率
+</pre>
+<div class="warn">调度器的 <code>step()</code> 要在优化器的 <code>step()</code> 之后调用；按 epoch 调度的就每个 epoch 调一次，按 step 调度的（比如 OneCycleLR、Transformer 的预热）就每一步调一次。调错了，学习率会提前降到 0 或者完全不变，训练只是“变慢了”，不会报错。</div>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>回归损失</b>MSE 重罚大误差、怕离群点；L1、Huber 更稳健。</div>
+  <div><b>softmax</b>logits → 概率；只看得分之差；库函数会减去最大值防溢出。</div>
+  <div><b>交叉熵</b>−log p<sub>正确</sub>；CrossEntropyLoss 吃 logits 和整数标签；初始约 ln C。</div>
+  <div><b>优化器</b>zero_grad → backward → step；换优化器只改一行。</div>
+  <div><b>动量</b>累积速度，抵消震荡、加速一致方向；μ 太大会绕圈。</div>
+  <div><b>Adam</b>每个参数按梯度大小归一化；默认首选，lr 从 1e-3 开始。</div>
+  <div><b>调度</b>先大后小；余弦退火 + 预热最常用；注意调用位置。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>一个 5 分类模型对某个样本输出 logits <code>[1, 1, 1, 1, 1]</code>，正确类别是 2。softmax 概率和交叉熵分别是多少？如果 logits 是 <code>[0, 0, 10, 0, 0]</code> 呢？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>全相等时每类概率 0.2，交叉熵 −log 0.2 = ln 5 ≈ 1.609。第二种情况正确类别概率 <span class="math">e¹⁰/(e¹⁰ + 4) ≈ 0.99982</span>，交叉熵约 0.00018。</div></details></li>
+  <li><p>为什么分类不直接用“准确率”当损失来优化？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>准确率只取决于 argmax，参数微小变化时它要么不变、要么突然跳一下：几乎处处梯度为 0，梯度下降无从下手。交叉熵是概率的光滑函数，正确类别的概率哪怕只提高一点点，损失也会相应下降，梯度总能指出改进方向。</div></details></li>
+  <li><p>把 <code>optim_compare.py</code> 的 SGD 学习率依次设为 0.039、0.040、0.041，各需要多少步？用沿 y 方向的更新 <span class="math">y ← (1 − 50·lr)·y</span> 解释临界值为什么是 0.04。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>0.039 用 118 步；0.040 时 1 − 50 × 0.04 = −1，y 在 ±1 之间永远来回跳，损失始终不低于 25，不收敛；0.041 时系数是 −1.05，绝对值大于 1，每步放大 5%，发散。所以稳定条件是 <span class="math">|1 − 50·lr| &lt; 1</span>，即 lr &lt; 2/50 = 0.04：<b>最陡的方向决定了学习率的上限</b>，而收敛速度又被最缓的方向拖住，这就是梯度下降怕“狭长山谷”的原因。</div></details></li>
+  <li><p>Adam 的更新里为什么要做偏差修正 <span class="math">m̂ = m / (1 − β₁ᵗ)</span>？如果不修正，第 1 步会怎样？（β₁ = 0.9，β₂ = 0.999）<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>m 和 v 从 0 开始。第 1 步 <span class="math">m = 0.1g</span>、<span class="math">v = 0.001g²</span>，不修正时更新量是 <span class="math">lr · 0.1g / (√0.001·|g|) ≈ 3.16·lr</span>，前几步会偏大。修正后 <span class="math">m̂ = g、v̂ = g²</span>，更新量正好是 lr，这就是 <code>optim_compare.py</code> 里 Adam 第一步位移恰好是 ±0.3 的原因。</div></details></li>
+  <li><p>你的分类模型训练时损失卡在 2.303 一动不动（10 个类别）。根据本章内容，列出至少三个可能的原因。<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>2.303 = ln 10，说明模型对所有样本都给出均匀的概率，根本没在学。可能：① 忘了调用 <code>opt.step()</code> 或 <code>backward()</code>；② 优化器拿到的不是这个模型的参数（比如重新创建了模型却没重建优化器）；③ 学习率太小（如 1e-8）或调度器一开始就把它降到 0；④ 输入数据全是 0 或标签被打乱、与输入无关；⑤ 每一步都清零的位置不对，或者在 <code>no_grad</code> 里做了前向。排查顺序：先确认一个小批次能否被“过拟合”到损失接近 0（阶段 03 第 1 章）。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/loss_regression.py">loss_regression.py</a> <span class="muted">— 带离群点的数据上 MSE、L1、Huber 拟合结果对比</span></li>
+  <li><a href="代码示例/softmax_ce.py">softmax_ce.py</a> <span class="muted">— softmax 平移不变、交叉熵手算、初始损失 ln C、两次 softmax 的错误、溢出</span></li>
+  <li><a href="代码示例/optim_compare.py">optim_compare.py</a> <span class="muted">— SGD、动量、Adam 在狭长山谷上的收敛步数与第一步位移</span></li>
+  <li><a href="代码示例/lr_schedules.py">lr_schedules.py</a> <span class="muted">— StepLR、余弦退火、预热 + 余弦的学习率曲线</span></li>
+  <li><a href="https://distill.pub/2017/momentum/" target="_blank" rel="noopener">Distill：Why Momentum Really Works</a> <span class="muted">— 动量的交互式讲解</span></li>
+  <li><a href="https://arxiv.org/abs/1412.6980" target="_blank" rel="noopener">Kingma &amp; Ba 2014, Adam</a> · <a href="https://pytorch.org/docs/stable/optim.html" target="_blank" rel="noopener">torch.optim 文档</a></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script src="../assets/pt.js"></script>
+<script>
+const LRS = {"StepLR": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.001, 0.0001, 0.0001, 0.0001, 0.0001, 0.0001, 0.0001, 0.0001, 0.0001, 0.0001, 0.0001], "余弦退火": [0.1, 0.09998, 0.0999, 0.09978, 0.09961, 0.09938, 0.09911, 0.0988, 0.09843, 0.09801, 0.09755, 0.09704, 0.09649, 0.09589, 0.09524, 0.09455, 0.09382, 0.09304, 0.09222, 0.09135, 0.09045, 0.08951, 0.08853, 0.08751, 0.08645, 0.08536, 0.08423, 0.08307, 0.08187, 0.08065, 0.07939, 0.0781, 0.07679, 0.07545, 0.07409, 0.0727, 0.07129, 0.06986, 0.06841, 0.06694, 0.06545, 0.06395, 0.06243, 0.06091, 0.05937, 0.05782, 0.05627, 0.05471, 0.05314, 0.05157, 0.05, 0.04843, 0.04686, 0.04529, 0.04373, 0.04218, 0.04063, 0.03909, 0.03757, 0.03605, 0.03455, 0.03306, 0.03159, 0.03014, 0.02871, 0.0273, 0.02591, 0.02455, 0.02321, 0.0219, 0.02061, 0.01935, 0.01813, 0.01693, 0.01577, 0.01464, 0.01355, 0.01249, 0.01147, 0.01049, 0.00955, 0.00865, 0.00778, 0.00696, 0.00618, 0.00545, 0.00476, 0.00411, 0.00351, 0.00296, 0.00245, 0.00199, 0.00157, 0.0012, 0.00089, 0.00062, 0.00039, 0.00022, 0.0001, 2e-05], "预热 + 余弦": [0.02, 0.04, 0.06, 0.08, 0.1, 0.1, 0.09997, 0.09989, 0.09975, 0.09956, 0.09932, 0.09902, 0.09867, 0.09826, 0.0978, 0.09729, 0.09673, 0.09611, 0.09545, 0.09474, 0.09397, 0.09316, 0.0923, 0.0914, 0.09045, 0.08946, 0.08842, 0.08734, 0.08622, 0.08506, 0.08386, 0.08263, 0.08136, 0.08005, 0.07872, 0.07735, 0.07595, 0.07452, 0.07307, 0.07159, 0.07008, 0.06856, 0.06701, 0.06545, 0.06387, 0.06227, 0.06066, 0.05904, 0.05741, 0.05577, 0.05413, 0.05248, 0.05083, 0.04917, 0.04752, 0.04587, 0.04423, 0.04259, 0.04096, 0.03934, 0.03773, 0.03613, 0.03455, 0.03299, 0.03144, 0.02992, 0.02841, 0.02693, 0.02548, 0.02405, 0.02265, 0.02128, 0.01995, 0.01864, 0.01737, 0.01614, 0.01494, 0.01378, 0.01266, 0.01158, 0.01054, 0.00955, 0.0086, 0.0077, 0.00684, 0.00603, 0.00526, 0.00455, 0.00389, 0.00327, 0.00271, 0.0022, 0.00174, 0.00133, 0.00098, 0.00068, 0.00044, 0.00025, 0.00011, 3e-05]};
+V.ready(function () {
+  const top0 = row => { row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0"; return row; };
+
+  V.chapterMap("#map", { w: 860, h: 290,
+    groups: [{ x: 8, y: 10, w: 380, h: 270, label: "损失：差多少" }, { x: 400, y: 10, w: 452, h: 270, label: "优化器：怎么改" }],
+    nodes: [
+      { s: 1, x: 110, y: 70, t: "均方误差", w: 150 },
+      { s: 2, x: 110, y: 160, t: "logits → 概率", w: 160 },
+      { s: 3, x: 290, y: 160, t: "交叉熵", w: 140, cls: "accent" },
+      { s: 4, x: 520, y: 70, t: "优化器做的一步", w: 170, cls: "accent" },
+      { s: 5, x: 520, y: 160, t: "动量", w: 140 },
+      { s: 6, x: 520, y: 245, t: "Adam", w: 140 },
+      { s: 7, x: 740, y: 160, t: "学习率调度", w: 160 }
+    ],
+    edges: [{ a: 2, b: 3 }, { a: 1, b: 4, dash: true }, { a: 3, b: 4, dash: true }, { a: 4, b: 5 }, { a: 5, b: 6 }, { a: 4, b: 7, dash: true }]
+  });
+
+  /* 1 离群点 */
+  (function () {
+    const X = [0.5, 1.0, 1.4, 2.0, 2.3, 2.9, 3.4, 4.0], Y = [8.9, 8.8, 11.8, 13.7, 15.0, 17.5, 18.7, 21.9];
+    const line = (b, w) => [[0, b], [4.5, b + w * 4.5]];
+    const C = V.chart("#viz-outlier", { w: 860, h: 320, x: { min: 0, max: 4.5, label: "重量（kg）", ticks: [0, 1, 2, 3, 4] }, y: { min: 0, max: 45, label: "运费（元）", ticks: [0, 10, 20, 30, 40], tipFmt: v => v.toFixed(2) }, hover: false,
+      series: [{ name: "MSE（含离群点）", slot: 2, pts: line(5.19, 5.34) }, { name: "L1（含离群点）", slot: 1, pts: line(5.92, 4.00) }, { name: "MSE（去掉离群点）", slot: 3, pts: line(6.12, 3.85), dash: true }] });
+    const gd = V.g(C.svg);
+    X.forEach((x, i) => V.s("circle", { cx: C.fx(x), cy: C.fy(Y[i]), r: 5, style: "fill:var(--text-2);stroke:var(--surface);stroke-width:2" }, gd));
+    V.s("circle", { cx: C.fx(3), cy: C.fy(40), r: 6, style: "fill:var(--red);stroke:var(--surface);stroke-width:2" }, gd);
+    V.text(gd, C.fx(3) + 12, C.fy(40), "离群点：3 kg，40 元", "xs b", "start");
+  })();
+  (function () {
+    const r = V.range(161).map(i => -4 + i * 0.05);
+    const hub = e => Math.abs(e) < 1 ? 0.5 * e * e : Math.abs(e) - 0.5;
+    V.chart("#viz-lossfn", { w: 860, h: 280, x: { min: -4, max: 4, label: "误差 ŷ − y", ticks: [-4, -2, 0, 2, 4] }, y: { min: 0, max: 16, label: "损失", ticks: [0, 4, 8, 12, 16], tipFmt: v => v.toFixed(2) },
+      series: [{ name: "MSE：e²", slot: 2, pts: r.map(e => [+e.toFixed(2), e * e]) }, { name: "L1：|e|", slot: 1, pts: r.map(e => [+e.toFixed(2), Math.abs(e)]) }, { name: "Huber（δ=1）", slot: 3, pts: r.map(e => [+e.toFixed(2), hub(e)]) }] });
+  })();
+
+  /* 2 softmax */
+  (function () {
+    const host = V.$("#viz-softmax");
+    const row = top0(V.controls(host));
+    const z = [2.0, 1.0, 0.1], names = ["猫", "狗", "鸟"];
+    const sl = names.map((n, i) => V.slider(row, n, -4, 8, z[i], 0.1, v => { z[i] = +v; draw(); }, v => (+v).toFixed(1)));
+    V.button(row, "全部 +2", () => { for (let i = 0; i < 3; i++) { z[i] = Math.min(8, z[i] + 2); setS(i); } draw(); });
+    V.button(row, "复原", () => { [2, 1, 0.1].forEach((v, i) => { z[i] = v; setS(i); }); draw(); });
+    function setS(i) { sl[i].value = z[i]; sl[i].dispatchEvent(new Event("input")); }
+    const svg = V.svg(host, 860, 240), out = V.stepText(host);
+    function draw() {
+      V.clear(svg); const g = V.g(svg);
+      const m = Math.max(...z), e = z.map(v => Math.exp(v - m)), S = e.reduce((a, b) => a + b, 0), p = e.map(v => v / S);
+      V.text(g, 150, 18, "logits z", "sm b"); V.text(g, 450, 18, "eᶻ（先减去最大值）", "sm b"); V.text(g, 720, 18, "概率 p", "sm b");
+      names.forEach((n, i) => {
+        const y = 40 + i * 66;
+        V.text(g, 30, y + 22, n, "b", "start");
+        // logits 条（以 0 为中心）
+        const zx = 150, sc = 12;
+        V.s("line", { x1: zx, y1: y, x2: zx, y2: y + 44, cls: "v-axis" }, g);
+        V.s("rect", { x: Math.min(zx, zx + z[i] * sc), y: y + 8, width: Math.abs(z[i] * sc), height: 28, rx: 3, style: "fill:var(--violet)" }, g);
+        V.text(g, zx + (z[i] >= 0 ? z[i] * sc + 6 : z[i] * sc - 6), y + 22, z[i].toFixed(1), "sm mono", z[i] >= 0 ? "start" : "end");
+        V.s("rect", { x: 330, y: y + 8, width: Math.max(1, e[i] * 200), height: 28, rx: 3, style: "fill:var(--aqua)" }, g);
+        V.text(g, 336 + e[i] * 200, y + 22, e[i].toFixed(3), "sm mono", "start");
+        V.s("rect", { x: 620, y: y + 8, width: Math.max(1, p[i] * 200), height: 28, rx: 3, style: "fill:var(--blue)" }, g);
+        V.text(g, 626 + p[i] * 200, y + 22, p[i].toFixed(3), "sm mono b", "start");
+      });
+      V.text(g, 540, 228, `÷ 总和 ${S.toFixed(3)}`, "xs mute");
+      const best = p.indexOf(Math.max(...p));
+      out.innerHTML = `概率最高的是 <b>${names[best]}</b>（${(p[best] * 100).toFixed(1)}%）。logits 之差：猫 − 狗 = ${(z[0] - z[1]).toFixed(1)}，概率之比 = e<sup>${(z[0] - z[1]).toFixed(1)}</sup> = ${(p[0] / p[1]).toFixed(2)}。`;
+    }
+    draw();
+  })();
+
+  /* 3 交叉熵 */
+  (function () {
+    const host = V.$("#viz-ce");
+    const row = top0(V.controls(host));
+    let p = 0.659;
+    V.slider(row, "正确类别的概率 p", 0.01, 1, p, 0.001, v => { p = +v; draw(); }, v => (+v).toFixed(3));
+    const C = V.chart(host, { w: 860, h: 280, legend: false, x: { min: 0, max: 1, label: "正确类别的概率 p", ticks: [0, 0.2, 0.4, 0.6, 0.8, 1] }, y: { min: 0, max: 5, label: "−log p", ticks: [0, 1, 2, 3, 4, 5], tipFmt: v => v.toFixed(3) },
+      series: [{ name: "−log p", slot: 1, pts: V.range(200).map(i => { const q = 0.007 + i * 0.005; return [+q.toFixed(3), -Math.log(q)]; }).filter(a => a[0] <= 1) }] });
+    const g = V.g(C.svg), out = V.stepText(host);
+    function draw() {
+      V.clear(g);
+      const L = -Math.log(p);
+      V.s("line", { x1: C.fx(p), y1: C.fy(0), x2: C.fx(p), y2: C.fy(Math.min(L, 5)), cls: "v-line dash" }, g);
+      V.s("circle", { cx: C.fx(p), cy: C.fy(Math.min(L, 5)), r: 6, style: "fill:var(--orange);stroke:var(--surface);stroke-width:2" }, g);
+      V.s("circle", { cx: C.fx(0.1), cy: C.fy(Math.log(10)), r: 4, style: "fill:var(--text-3)" }, g);
+      V.text(g, C.fx(0.1) + 8, C.fy(Math.log(10)) - 10, "p = 0.1：损失 ln 10 ≈ 2.303（10 分类随便猜）", "xs mute", "start");
+      out.innerHTML = `p = ${p.toFixed(3)} 时，交叉熵 = −log ${p.toFixed(3)} = <b>${L.toFixed(3)}</b>。` + (p > 0.9 ? "几乎答对，损失很小，梯度也很小。" : p < 0.05 ? "自信地答错：损失很大，梯度也很大，模型会被狠狠纠正。" : "");
+    }
+    draw();
+  })();
+
+  /* 5/6 优化器轨迹 */
+  const fval = (x, y) => 0.5 * x * x + 25 * y * y;
+  function simulate(kind, lr, mu) {
+    let x = -4.5, y = 1, bx = null, by = null, mx = 0, my = 0, vx = 0, vy = 0;
+    const path = [[x, y]]; let k = null;
+    for (let t = 0; t < 500; t++) {
+      if (fval(x, y) < 1e-3) { k = t; break; }
+      if (!isFinite(x) || Math.abs(y) > 1e6) break;
+      const gx = x, gy = 50 * y;
+      if (kind === "sgd") { x -= lr * gx; y -= lr * gy; }
+      else if (kind === "mom") { bx = bx === null ? gx : mu * bx + gx; by = by === null ? gy : mu * by + gy; x -= lr * bx; y -= lr * by; }
+      else { const b1 = 0.9, b2 = 0.999, n = t + 1; mx = b1 * mx + (1 - b1) * gx; my = b1 * my + (1 - b1) * gy; vx = b2 * vx + (1 - b2) * gx * gx; vy = b2 * vy + (1 - b2) * gy * gy;
+        x -= lr * (mx / (1 - b1 ** n)) / (Math.sqrt(vx / (1 - b2 ** n)) + 1e-8); y -= lr * (my / (1 - b1 ** n)) / (Math.sqrt(vy / (1 - b2 ** n)) + 1e-8); }
+      path.push([x, y]);
+    }
+    return { path, k };
+  }
+  function optViz(sel, init) {
+    const host = V.$(sel);
+    const row = top0(V.controls(host));
+    const st = Object.assign({ kind: "mom", lr: 0.02, mu: 0.8 }, init);
+    V.seg(row, [["sgd", "SGD"], ["mom", "动量"], ["adam", "Adam"]], st.kind, v => { st.kind = v; st.lr = { sgd: 0.035, mom: 0.02, adam: 0.3 }[v]; lrS.value = st.lr; lrS.dispatchEvent(new Event("input")); draw(); });
+    const lrS = V.slider(row, "学习率", 0.005, 0.5, st.lr, 0.005, v => { st.lr = +v; draw(); }, v => (+v).toFixed(3));
+    const muS = V.slider(row, "动量 μ", 0, 0.98, st.mu, 0.01, v => { st.mu = +v; draw(); }, v => (+v).toFixed(2));
+    const W = 880, H = 300, x0 = 40, x1 = W - 20, y0 = 20, y1 = H - 30;
+    const sx = x => x0 + (x + 5) / 10 * (x1 - x0), sy = y => y0 + (1.4 - y) / 2.8 * (y1 - y0);
+    const svg = V.svg(host, W, H), out = V.stepText(host);
+    function draw() {
+      muS.parentNode.style.display = st.kind === "mom" ? "" : "none";
+      V.clear(svg); const g = V.g(svg);
+      V.s("clipPath", { id: sel.slice(1) + "-clip" }, g).appendChild(V.s("rect", { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }));
+      const gc = V.g(g, { "clip-path": `url(${sel}-clip)` });
+      [0.01, 0.1, 0.5, 1.5, 3, 5, 8, 12, 18, 25, 35].forEach(c => {
+        const a = Math.sqrt(2 * c), b = Math.sqrt(c / 25);
+        V.s("ellipse", { cx: sx(0), cy: sy(0), rx: a / 10 * (x1 - x0), ry: b / 2.8 * (y1 - y0), style: "fill:none;stroke:var(--border-strong);stroke-width:1" }, gc);
+      });
+      V.s("rect", { x: x0, y: y0, width: x1 - x0, height: y1 - y0, style: "fill:none;stroke:var(--border)" }, g);
+      V.text(g, sx(0), y1 + 16, "x", "xs mute"); V.text(g, x0 - 12, sy(0), "y", "xs mute");
+      const pathD = pts => pts.map((p, i) => (i ? "L" : "M") + sx(p[0]).toFixed(1) + "," + sy(V.clamp(p[1], -20, 20)).toFixed(1)).join(" ");
+      const base = simulate("sgd", 0.035, 0);
+      V.s("path", { d: pathD(base.path), style: "fill:none;stroke:var(--text-3);stroke-width:1.5;opacity:.7" }, gc);
+      const r = simulate(st.kind, st.lr, st.mu);
+      const col = { sgd: "--orange", mom: "--blue", adam: "--violet" }[st.kind];
+      V.s("path", { d: pathD(r.path), style: `fill:none;stroke:var(${col});stroke-width:2.2;stroke-linejoin:round` }, gc);
+      r.path.slice(0, 60).forEach(p => V.s("circle", { cx: sx(p[0]), cy: sy(V.clamp(p[1], -20, 20)), r: 2.6, style: `fill:var(${col})` }, gc));
+      V.s("circle", { cx: sx(-4.5), cy: sy(1), r: 5, style: "fill:var(--text)" }, g); V.text(g, sx(-4.5) + 8, sy(1) - 8, "起点", "xs b", "start");
+      V.s("circle", { cx: sx(0), cy: sy(0), r: 4, style: "fill:none;stroke:var(--text);stroke-width:1.5" }, g); V.text(g, sx(0), sy(0) + 22, "最低点 (0, 0)", "xs b", "middle", { style: "paint-order:stroke;stroke:var(--surface);stroke-width:4px" });
+      const name = { sgd: "SGD", mom: `动量 μ=${st.mu.toFixed(2)}`, adam: "Adam" }[st.kind];
+      out.innerHTML = r.k !== null ? `<b>${name}</b>，lr = ${st.lr.toFixed(3)}：<b>${r.k}</b> 步把损失降到 0.001 以下（灰色参照 SGD lr=0.035 用了 ${base.k} 步）。`
+        : `<b>${name}</b>，lr = ${st.lr.toFixed(3)}：500 步内没有收敛` + (Math.abs(r.path[r.path.length - 1][1]) > 2 ? "，沿陡峭的 y 方向<b class=\"bad\">发散</b>了。" : "。");
+    }
+    draw();
+  }
+  optViz("#viz-mom", { kind: "mom", lr: 0.02, mu: 0.8 });
+  optViz("#viz-adam", { kind: "adam", lr: 0.3, mu: 0.8 });
+
+  /* 7 调度 */
+  V.chart("#viz-sched", { w: 860, h: 300, x: { min: 0, max: 99, label: "epoch", ticks: [0, 20, 40, 60, 80, 99] }, y: { min: 0, max: 0.105, label: "学习率", ticks: [0, 0.02, 0.04, 0.06, 0.08, 0.1], tipFmt: v => v.toFixed(4) },
+    series: Object.entries(LRS).map(([k, v], i) => ({ name: k, slot: [2, 1, 3][i], pts: v.map((y, j) => [j, y]) })) });
+});
+</script>
+</body>
+</html>

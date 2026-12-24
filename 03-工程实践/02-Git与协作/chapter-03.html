@@ -1,0 +1,788 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 3 章 协作、测试与持续集成 · Git 与协作 · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+<style>
+.diffv { font: 13px/1.6 var(--mono); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface); }
+.diffv div { padding: 0 10px 0 0; white-space: pre; display: flex; }
+.diffv div > span.n { width: 34px; flex: none; text-align: right; padding-right: 10px; color: var(--text-3); user-select: none; }
+.diffv .add { background: var(--ok-soft); } .diffv .del { background: var(--bad-soft); }
+.diffv .hunk { color: var(--blue); background: var(--info-soft); } .diffv .file { font-weight: 700; background: var(--surface-2, var(--bg)); }
+.diffv .add, .diffv .del, .diffv .ctx { cursor: pointer; } .diffv .add:hover, .diffv .ctx:hover, .diffv .del:hover { outline: 1px solid var(--accent); }
+.diffv .found { box-shadow: inset 4px 0 0 var(--hl); } .diffv .miss { box-shadow: inset 4px 0 0 var(--border-strong); }
+.diffv .cmt { display: block; white-space: normal; font-family: var(--sans, inherit); font-size: 13px; margin: 2px 10px 6px 44px; padding: 6px 10px;
+  border: 1px solid var(--hl); border-radius: 8px; background: var(--hl-soft); cursor: default; }
+.covv { font: 13px/1.6 var(--mono); border: 1px solid var(--border); border-radius: 8px; background: var(--surface); padding: 6px 0; }
+.covv div { display: flex; white-space: pre; } .covv span.n { width: 34px; text-align: right; padding-right: 10px; color: var(--text-3); flex: none; }
+.covv .hit { box-shadow: inset 4px 0 0 var(--ok); } .covv .miss { box-shadow: inset 4px 0 0 var(--bad); background: var(--bad-soft); }
+.covv .mut { margin-left: auto; padding: 0 10px; font-size: 12px; }
+.covv .k { color: var(--ok); } .covv .s { color: var(--bad); font-weight: 700; }
+.msgbox { width: 100%; box-sizing: border-box; height: 110px; font: 13.5px/1.55 var(--mono); padding: 8px 10px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--surface); color: var(--text); resize: vertical; margin: 6px 0 8px; }
+.rules { list-style: none; padding: 0; margin: 0; font-size: 14px; } .rules li { padding: 3px 0; }
+.rules .y::before { content: "✓ "; color: var(--ok); font-weight: 700; } .rules .x::before { content: "✗ "; color: var(--bad); font-weight: 700; }
+.rules .x { color: var(--bad); }
+</style>
+</head>
+<body data-page="chapter" data-course="02" data-chapter="3">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">Git 与协作 · 第 3 章</p>
+  <h1>协作、测试与持续集成</h1>
+  <p class="lead">一个人用 Git 是为了不丢东西，一群人用 Git 是为了能放心地同时改。这一章跟着一次改动从开始到合并走一遍：在自己的分支上开发，推送，写清楚提交说明和合并请求，接受代码评审；再用测试和持续集成，让“改了以后有没有弄坏别的东西”变成机器自动回答的问题；最后给版本编号、发布。每一环都配一个能运行的小实验，其中覆盖率统计、变异测试和持续集成都是从零写的。</p>
+  <p class="question"><b>核心问题</b>很多人一起改同一个项目，怎样保证谁的改动都不会把东西弄坏？</p>
+  <div class="chips"><span class="chip">约 100 分钟</span><span class="chip">6 节</span><span class="chip">交互：三个仓库 · 提交说明检查 · 找出评审问题 · 覆盖率与变异 · CI 面板 · 下一个版本号</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>一次改动的一生</h2>
+<div class="key">团队共用一个<b>远程仓库</b>，每个人克隆一份到自己电脑上。本地仓库里的 <code>origin/main</code> 是<b>远程跟踪分支</b>：它记着上次和远程同步时，远程的 main 在哪里。<code>git push</code> 把本地提交送上去，只允许快进；<code>git fetch</code> 把别人的提交取回来，只移动 origin/main；<code>git pull</code> 等于 fetch 再合并（加 --rebase 就是 fetch 再变基）。</div>
+<p>git_remote.sh 在本机上用一个裸仓库（没有工作区的仓库）充当“远程”，alice 和 bob 各克隆一份。bob 先推送了一个提交，alice 不知道，也提交并推送：</p>
+<pre data-lang="out" data-title="git_remote.sh 的输出（第 1 到 3 部分）">1) 两个人各自克隆
+$ git branch -a
+* main
+  remotes/origin/HEAD -&gt; origin/main
+  remotes/origin/main
+$ git log --oneline --decorate
+630258c (HEAD -&gt; main, origin/main, origin/HEAD) 初始版本
+
+2) bob 先改完、先推送
+$ git push
+To ../origin
+   630258c..2a31138  main -&gt; main
+
+3) alice 不知道 bob 推送过，提交以后再推送
+$ git push
+To ../origin
+ ! [rejected]        main -&gt; main (fetch first)
+error: failed to push some refs to '../origin'
+hint: Updates were rejected because the remote contains work that you do not
+hint: have locally. This is usually caused by another repository pushing to
+hint: the same ref. If you want to integrate the remote changes, use
+hint: 'git pull' before pushing again.
+hint: See the 'Note about fast-forwards' in 'git push --help' for details.
+（退出码 1）
+$ git fetch &amp;&amp; git status -sb | head -1
+From ../origin
+   630258c..2a31138  main       -&gt; origin/main
+## main...origin/main [ahead 1, behind 1]
+$ git log --graph --oneline --all
+* 08a6edb 加入早停的耐心值
+| * 2a31138 日志立即刷新
+|/  
+* 630258c 初始版本
+$ git pull --rebase
+Successfully rebased and updated refs/heads/main.
+$ git log --graph --oneline --all
+* 376caaf 加入早停的耐心值
+* 2a31138 日志立即刷新
+* 630258c 初始版本
+$ git push
+To ../origin
+   2a31138..376caaf  main -&gt; main</pre>
+<div class="viz" id="viz-remote">
+  <p class="viz-title">三个仓库</p>
+  <p class="viz-hint">逐步播放上面的过程：远程仓库、alice 的仓库、bob 的仓库各画一行。方框里是指向这个提交的分支，origin/ 开头的是远程跟踪分支；橙色是这一步变了的地方。</p>
+</div>
+<p>alice 的推送被拒绝，是因为远程的 main 已经有了 alice 本地没有的提交 2a31138，直接推送会把它丢掉（不是快进）。fetch 之后，<code>[ahead 1, behind 1]</code> 说明两边各有一个对方没有的提交。<code>git pull --rebase</code> 把 alice 的提交搬到 2a31138 后面，历史又是一条直线，推送就成了快进。</p>
+<pre data-lang="out" data-title="git_remote.sh 的输出（第 4、5 部分）">4) bob 拉取，三边又一样了
+$ git pull
+From ../origin
+   2a31138..376caaf  main       -&gt; origin/main
+Updating 2a31138..376caaf
+Fast-forward
+ config.py | 1 +
+ 1 file changed, 1 insertion(+)
+$ git log --oneline
+376caaf 加入早停的耐心值
+2a31138 日志立即刷新
+630258c 初始版本
+
+5) 在自己的分支上开发，推送后发起合并请求
+$ git push -u origin eval-script
+To ../origin
+ * [new branch]      eval-script -&gt; eval-script
+branch 'eval-script' set up to track 'origin/eval-script'.
+$ git branch -vv
+* eval-script b4bb9df [origin/eval-script] 加入评测脚本
+  main        376caaf [origin/main] 加入早停的耐心值</pre>
+<p>直接往 main 上推送，适合一两个人的小项目。团队里更常见的流程是：从最新的 main 开一个分支，在分支上小步提交，推送这个分支，然后在 GitHub、GitLab 这类平台上发起<b>合并请求</b>（GitHub 叫 pull request），请同事评审，等自动测试通过，再合进 main，删掉分支。这一章剩下的几节，就是这个流程里的每一环。</p>
+<div class="tip"><code>git push -u origin 分支</code> 里的 -u 让本地分支“跟踪”远程分支，以后在这个分支上直接 <code>git push</code>、<code>git pull</code> 就行，<code>git branch -vv</code> 能看到每个分支跟踪的是谁。拉取时习惯用 <code>git pull --rebase</code>，可以避免一堆“Merge branch 'main' of ...”这样没有信息量的合并提交。</div>
+</section>
+
+<section class="sec">
+<h2>写好提交说明与合并请求</h2>
+<div class="key">提交说明是写给以后的人看的，包括半年后的你自己。<b>标题</b>一行，说清做了什么；空一行，<b>正文</b>说明为什么这样改、有什么要注意的。改了什么，diff 里都有；为什么改，只有提交说明里有。</div>
+<table>
+<thead><tr><th>不好的说明</th><th>好一些的说明</th><th>差别</th></tr></thead>
+<tbody>
+<tr><td>修改</td><td>评测脚本：空数据集不再除以零</td><td>看标题就知道改了哪、解决了什么</td></tr>
+<tr><td>更新代码</td><td>数据加载改用多进程，每轮快 40%</td><td>说出效果，评审的人知道该重点看什么</td></tr>
+<tr><td>修复 bug，顺便重构了日志，加了早停</td><td>拆成三个提交</td><td>一个提交只做一件事，出问题时能单独撤销</td></tr>
+</tbody>
+</table>
+<p>规则可以交给机器检查。Git 在一些关键时刻会运行 <code>.git/hooks/</code> 里的<b>钩子</b>脚本，commit-msg 钩子在提交前拿到说明，退出码不是 0 就拒绝这次提交。git_hooks.sh 装上一个用 Python 写的检查：</p>
+<pre data-lang="py" data-title="commit_msg_check.py">def problems(message):
+    lines = [ln for ln in message.splitlines() if not ln.startswith("#")]
+    subject = lines[0].strip() if lines else ""
+    found = []
+    if not subject:
+        found.append("第一行（标题）是空的")
+    elif subject.lower().rstrip(".。") in VAGUE:
+        found.append(f"“{subject}”没有说明改了什么")
+    if width(subject) &gt; 50:
+        found.append(f"标题太长：{width(subject)} 格，最多 50 格（约 25 个汉字）")
+    if subject.endswith((".", "。")):
+        found.append("标题末尾不要句号")
+    if len(lines) &gt; 1 and lines[1].strip():
+        found.append("标题和正文之间要空一行")
+    return found</pre>
+<pre data-lang="out" data-title="git_hooks.sh 的输出">1) 装上钩子：每次提交前，git 先把说明交给它检查
+$ ls .git/hooks | grep -v sample
+commit-msg
+
+2) 不合格的说明被拦下来
+$ git commit -q -m '修改'
+提交说明不合格：“修改”没有说明改了什么
+（退出码 1）
+$ git commit -q -m '修复评测脚本在数据集为空时会除以零导致崩溃的问题。'
+提交说明不合格：标题末尾不要句号
+（退出码 1）
+
+3) 合格的说明：一行简短的标题，空一行，正文说明为什么
+$ git commit -q -F - &lt;&lt;'MSG'
+评测脚本：空数据集不再除以零
+
+空的验证集会让 evaluate() 抛出 ZeroDivisionError，整个训练
+在最后一步崩溃。现在空数据集返回 0.0，并打印一条警告。
+MSG
+$ git log --format="%h %s%n%n%b"
+f3b9acd 评测脚本：空数据集不再除以零
+
+空的验证集会让 evaluate() 抛出 ZeroDivisionError，整个训练
+在最后一步崩溃。现在空数据集返回 0.0，并打印一条警告。</pre>
+<div class="viz" id="viz-msg">
+  <p class="viz-title">提交说明检查</p>
+  <p class="viz-hint">在框里写一条提交说明，下面逐条显示检查结果，规则和 commit_msg_check.py 一样。也可以点上面的例子。</p>
+</div>
+<p>合并请求的描述，是给评审的人的一封短信。一个常用的结构：</p>
+<pre data-lang="out" data-title="合并请求描述的模板">## 解决什么问题
+空的验证集会让 evaluate() 除以零，训练在最后一步崩溃（#42）。
+
+## 怎么解决的
+evaluate() 遇到空数据集返回 0.0 并打印警告；调用方不需要改。
+
+## 怎么验证的
+新增 test_empty_dataset；在空的 val.csv 上手动跑了一遍 eval.py。
+
+## 需要注意
+返回 0.0 会让“最好的检查点”判断偏向别的轮次，已经在日志里标出。</pre>
+<div class="tip">钩子在 .git/hooks 里，不会随仓库一起提交，所以每个人要自己装。团队里通常把检查脚本放进仓库，再用 pre-commit 这类工具统一安装，或者干脆在持续集成里再查一遍。很多项目采用“约定式提交”：标题以 <code>feat:</code>（新功能）、<code>fix:</code>（修复）、<code>docs:</code>（文档）开头，本章最后一节会用它自动算版本号。</div>
+</section>
+
+<section class="sec">
+<h2>代码评审看什么</h2>
+<div class="key">代码评审是在合并之前，请另一个人读一遍改动。先看大的：要解决的问题对不对，方法合不合适，<b>正确性</b>（边界情况、错误处理），有没有<b>测试</b>，有没有<b>安全和配置</b>问题（密钥、写死的路径）；最后才是可读性。缩进、命名风格这类问题交给格式化工具，不要占用评审的注意力。</div>
+<p>review_demo.sh 生成一个合并请求：alice 给评测脚本加了 F1 指标。<code>git diff main...add-f1</code>（三个点）显示的是 add-f1 从分叉点以来的改动，正是合并请求页面上显示的内容。这个改动里埋了几个问题，先自己找一找：</p>
+<div class="viz" id="viz-review">
+  <p class="viz-title">找出评审问题</p>
+  <p class="viz-hint">这是 git diff main...add-f1 的真实输出。点击你认为有问题的行，会显示评审意见。绿色是新加的行，红色是删掉的行。</p>
+</div>
+<p>其中最重要的是 recall 那一行：分母应该是 <code>tp + fn</code>，复制上一行时忘了改，于是 recall 永远等于 precision，F1 看起来很合理，其实是错的。这种错误不会报错，只能靠人读出来，或者靠一个算 F1 的测试抓住。上一行算了 fn 却从来没用过，是一个线索。所以评审时可以直接要求：“请加一个测试，比如 pred = [1, 0, 1]、label = [1, 1, 0]，F1 应该是 0.5”。</p>
+<p>评审意见怎样写，对方才容易接受：指出具体的行，说明为什么有问题，最好给出建议；分清“必须改”和“随便提一句”（很多团队用 nit: 标出无关紧要的小意见）；拿不准的地方用提问的语气。被评审的一方，把评审当作在合并之前免费多了一双眼睛。</p>
+<div class="note" data-label="小的合并请求才评审得好">一项对思科团队约 2500 次代码评审的研究（SmartBear，2006）发现，一次评审的代码超过 400 行左右，评审者发现问题的能力就明显下降；看得太快（每小时超过 500 行）也一样。一个一千行的合并请求，往往只能得到一句“看起来没问题”。把大改动拆成几个能独立合并的小改动，评审才真正起作用。</div>
+</section>
+
+<section class="sec">
+<h2>测试：让正确性可以自动检查</h2>
+<div class="key"><b>测试</b>是能自动重复运行的检查：给定输入，断言输出应该是什么。<b>单元测试</b>检查一个函数，<b>集成测试</b>检查几个部分合在一起，<b>端到端测试</b>检查整个流程。单元测试快、数量多；端到端测试慢、数量少。有了测试，“这次改动有没有弄坏别的东西”就能在几秒钟内得到回答。</div>
+<p>被测的是一个把数据切成小批的函数，训练代码里天天用到：</p>
+<pre data-lang="py" data-title="testing/batching.py">"""把数据切成小批（mini-batch）。第 3 章“测试”一节的被测代码。"""
+
+
+def batches(items, size, drop_last=False):
+    """把 items 按顺序切成每批 size 个；drop_last=True 时丢掉最后不满一批的。"""
+    if size &lt;= 0:
+        raise ValueError("size 必须是正整数")
+    out = []
+    for start in range(0, len(items), size):
+        batch = items[start:start + size]
+        if drop_last and len(batch) &lt; size:
+            break
+        out.append(batch)
+    return out
+
+
+def num_batches(n, size, drop_last=False):
+    """n 个样本能切出几批，不用真的去切。"""
+    if drop_last:
+        return n // size
+    return (n + size - 1) // size</pre>
+<p>同一份代码配了三套测试。第一套只试了一个正好整除的例子；“马虎”的一套把每个分支都调用了一遍，但几乎不检查结果；第二套补上了边界情况，还加了一个<b>性质测试</b>：随机生成 500 组参数，检查无论输入是什么都必须成立的关系。</p>
+<pre data-lang="py" data-title="testing/test_batching_v2.py：性质测试">    def test_properties(self):
+        """性质测试：随机试 500 组参数，检查无论输入是什么都必须成立的关系。"""
+        rng = random.Random(0)
+        for _ in range(500):
+            n, size = rng.randint(0, 40), rng.randint(1, 9)
+            drop = rng.random() &lt; 0.5
+            items = list(range(n))
+            got = batches(items, size, drop)
+            # 两个函数的说法一致
+            self.assertEqual(len(got), num_batches(n, size, drop))
+            # 除了最后一批，每批都是满的
+            self.assertTrue(all(len(b) == size for b in got[:-1]))
+            # 顺序不变、不重复、不遗漏
+            flat = [x for b in got for x in b]
+            self.assertEqual(flat, items[:len(flat)])
+            if not drop:
+                self.assertEqual(flat, items)</pre>
+<p>测试写得够不够，有两种量法。<b>覆盖率</b>统计测试运行时，被测代码里有哪些行被执行过。minicov.py 用 Python 的 <code>sys.settrace</code> 实现：解释器每执行一行就回调一次，记下行号即可。</p>
+<pre data-lang="py" data-title="testing/minicov.py：记下执行过的行">def run_with_trace(target, test_file):
+    """在跟踪下导入并运行测试；返回执行过的行号和测试结果。"""
+    target = os.path.normcase(os.path.abspath(target))
+    hits = set()
+
+    def tracer(frame, event, arg):
+        if os.path.normcase(frame.f_code.co_filename) != target:
+            return None                          # 别的文件里的函数不跟踪
+        if event == "line":
+            hits.add(frame.f_lineno)
+        return tracer
+
+    sys.path.insert(0, os.path.dirname(os.path.abspath(test_file)))
+    sys.settrace(tracer)                 # 先开始跟踪再导入：def 那几行也算执行过
+    try:
+        module = importlib.import_module(os.path.basename(test_file)[:-3])
+        suite = unittest.defaultTestLoader.loadTestsFromModule(module)
+        result = unittest.TextTestRunner(stream=io.StringIO()).run(suite)
+    finally:
+        sys.settrace(None)
+    return hits, result</pre>
+<pre data-lang="out" data-title="testing_demo.sh 的输出（第 1、2 部分）">1) 三套测试都能通过
+$ python -m unittest test_batching_v1 2&gt;&amp;1 | tail -1
+OK
+$ python -m unittest test_batching_lazy 2&gt;&amp;1 | tail -1
+OK
+$ python -m unittest test_batching_v2 2&gt;&amp;1 | tail -1
+OK
+
+2) 行覆盖率
+$ python minicov.py batching.py test_batching_v1.py
+test_batching_v1.py：2 个测试，全部通过
+语句行 14，执行过 11，覆盖率 79%；没执行到的行：[7, 12, 20]
+$ python minicov.py batching.py test_batching_lazy.py
+test_batching_lazy.py：1 个测试，全部通过
+语句行 14，执行过 14，覆盖率 100%；没执行到的行：无
+$ python minicov.py batching.py test_batching_v2.py
+test_batching_v2.py：7 个测试，全部通过
+语句行 14，执行过 14，覆盖率 100%；没执行到的行：无</pre>
+<p>马虎的那套测试覆盖率也是 100%，但它几乎什么都没检查。执行过不等于检查过。第二种量法，<b>变异测试</b>，正是为此设计的：每次把被测代码故意改坏一处，比如把 <code>&lt;</code> 换成 <code>&lt;=</code>、把 <code>+</code> 换成 <code>-</code>，再跑一遍测试。测试失败，叫“杀死”了这个变异；测试照样通过，说明这处错误测试发现不了。mutate.py 用 ast 模块找出所有能改的地方，一次只改一处：</p>
+<pre data-lang="py" data-title="testing/mutate.py：一次改坏一处">class Mutator(ast.NodeTransformer):
+    """数出所有能变的地方；target 为第 k 个时，只把那一处改掉。"""
+
+    def __init__(self, target=-1):
+        self.target, self.count, self.hit = target, 0, None
+
+    def _maybe(self, node, change):
+        if self.count == self.target:
+            before = ast.unparse(node)
+            change(node)
+            self.hit = (node.lineno, before, ast.unparse(node))
+        self.count += 1
+
+    def visit_Compare(self, node):
+        self.generic_visit(node)
+        if type(node.ops[0]) in SWAP:
+            swap = lambda n: n.ops.__setitem__(0, SWAP[type(n.ops[0])]())
+            self._maybe(node, swap)
+        return node
+
+    def visit_BinOp(self, node):
+        self.generic_visit(node)
+        if type(node.op) in SWAP:
+            self._maybe(node, lambda n: setattr(n, "op", SWAP[type(n.op)]()))
+        return node
+
+    def visit_BoolOp(self, node):
+        self.generic_visit(node)
+        self._maybe(node, lambda n: setattr(n, "op", SWAP[type(n.op)]()))
+        return node
+
+    def visit_Constant(self, node):                           # 整数常量加一
+        if type(node.value) is int:
+            self._maybe(node, lambda n: setattr(n, "value", n.value + 1))
+        return node</pre>
+<pre data-lang="out" data-title="testing_demo.sh 的输出（第 3 部分）">3) 变异测试
+$ python mutate.py batching.py test_batching_v1.py
+第  6 行  0  →  1   存活
+第  6 行  size &lt;= 0  →  size &lt; 0   存活
+第  9 行  0  →  1   杀死
+第 10 行  start + size  →  start - size   杀死
+第 11 行  len(batch) &lt; size  →  len(batch) &lt;= size   存活
+第 11 行  drop_last and len(batch) &lt; size  →  drop_last or len(batch) &lt; size   存活
+第 20 行  n // size  →  n / size   存活
+第 21 行  n + size  →  n - size   杀死
+第 21 行  1  →  2   存活
+第 21 行  n + size - 1  →  n + size + 1   杀死
+第 21 行  (n + size - 1) // size  →  (n + size - 1) / size   杀死
+test_batching_v1.py：11 个变异，杀死 5 个，变异得分 45%
+$ python mutate.py batching.py test_batching_lazy.py | tail -1
+test_batching_lazy.py：11 个变异，杀死 3 个，变异得分 27%
+$ python mutate.py batching.py test_batching_v2.py | tail -1
+test_batching_v2.py：11 个变异，杀死 11 个，变异得分 100%</pre>
+<div class="viz" id="viz-tests">
+  <p class="viz-title">覆盖率与变异</p>
+  <p class="viz-hint">选一套测试。左边的竖条：绿色是执行过的行，红色是没执行到的行；右边是这一行上的变异，✓ 是被测试杀死的，✗ 是存活下来的。数据来自上面的实测。</p>
+</div>
+<p>三套测试，覆盖率 79%、100%、100%，变异得分 45%、27%、100%。马虎的那套覆盖率最高，变异得分却最低。一个有意思的细节：<code>size &lt;= 0</code> 改成 <code>size &lt; 0</code> 以后，size = 0 时虽然不再进入 raise，但 <code>range(0, n, 0)</code> 自己也会抛出 ValueError，所以只写 <code>assertRaises(ValueError)</code> 的马虎测试分辨不出来；第二套测试检查了错误信息里有 “size”，才杀死了它。</p>
+<div class="warn">写 mutate.py 时踩到一个坑：一开始变异得分每次运行都不一样。原因是 Python 的 .pyc 缓存靠“修改时间 + 文件大小”判断源文件变没变，同一秒内写出的两个长短相同的变异，第二个会被当成没变，直接用上一个变异的缓存。现在跑测试时加了 <code>-B</code>（不写缓存），两次运行结果完全一致。测试工具本身也需要验证。</div>
+<div class="tip">实际项目里一般用 pytest 写测试（断言直接写 assert，失败时的信息更详细），用 coverage.py 统计覆盖率，用 mutmut 之类的工具做变异测试。本节用标准库从零实现，是为了看清它们在做什么。覆盖率适合用来找“完全没测到”的代码，不要把它当作目标：为了凑数字写出来的，往往就是马虎的那种测试。</div>
+</section>
+
+<section class="sec">
+<h2>持续集成：每次提交都检查一遍</h2>
+<div class="key"><b>持续集成</b>（CI）：每次推送、每个合并请求，都在一个干净的环境里自动运行全部检查，结果显示在合并请求上，不通过就不合并。“干净的环境”保证结果不受谁电脑上多了个文件的影响；更关键的是，合并请求测的是<b>合并以后</b>的代码。</div>
+<p>mini_ci.py 是一个最小的 CI：把指定提交的代码用 <code>git archive</code> 导出到临时目录（只有提交过的文件），依次运行语法检查和单元测试，前一步失败就不再往下跑。</p>
+<pre data-lang="py" data-title="mini_ci.py">def steps(files):
+    """流水线：先检查语法，再跑单元测试。任何一步失败，后面的就不跑了。"""
+    py = [f for f in files if f.endswith(".py")]
+    return [("语法检查", [sys.executable, "-B", "-m", "py_compile", *py]),
+            ("单元测试", [sys.executable, "-B", "-m", "unittest", "-q"])]
+
+def run(rev):
+    """对一个提交跑一遍流水线，返回每一步的结果。"""
+    sha = git("rev-parse", "--short", rev).decode().strip()
+    files = git("ls-tree", "-r", "--name-only", rev).decode().split()
+    results = []
+    with tempfile.TemporaryDirectory() as d:
+        with tarfile.open(fileobj=io.BytesIO(git("archive", rev))) as tar:
+            tar.extractall(d, filter="data")         # 只有提交过的文件
+        for name, cmd in steps(files):
+            t0 = time.perf_counter()
+            r = subprocess.run(cmd, cwd=d, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace")
+            ms = (time.perf_counter() - t0) * 1000
+            lines = (r.stderr or r.stdout).strip().splitlines() or [""]
+            err = next((ln for ln in reversed(lines) if "Error" in ln), lines[-1])
+            results.append({"step": name, "ok": r.returncode == 0, "ms": round(ms),
+                            "error": "" if r.returncode == 0 else err.strip()})
+            if r.returncode:
+                break
+    return sha, results</pre>
+<p>ci_demo.sh 重现上一章练习里说的“语义冲突”：alice 的分支把 config.py 里的 lr 改名为 learning_rate，bob 的分支新加了学习率预热，里面用的还是 config.lr。两个分支各自的测试都通过：</p>
+<pre data-lang="out" data-title="ci_demo.sh 的输出">1) 每个分支单独跑一遍 CI
+$ python ../mini_ci.py main rename warmup quick-fix
+main       7b06803  语法检查 通过  单元测试 通过  → 绿
+rename     2068493  语法检查 通过  单元测试 通过  → 绿
+warmup     7013237  语法检查 通过  单元测试 通过  → 绿
+quick-fix  e7e059e  语法检查 失败  → 红
+                   SyntaxError: '(' was never closed
+
+2) rename 合进 main 以后：warmup 单独测是绿的，和 main 合起来测是红的
+$ git merge -q rename &amp;&amp; python ../mini_ci.py main warmup
+main       2068493  语法检查 通过  单元测试 通过  → 绿
+warmup     7013237  语法检查 通过  单元测试 通过  → 绿
+$ git switch -q -c preview main &amp;&amp; git merge --no-edit warmup
+Merge made by the 'ort' strategy.
+ test_warmup.py | 8 ++++++++
+ warmup.py      | 6 ++++++
+ 2 files changed, 14 insertions(+)
+ create mode 100644 test_warmup.py
+ create mode 100644 warmup.py
+$ python ../mini_ci.py preview
+preview    9dbe6ca  语法检查 通过  单元测试 失败  → 红
+                   AttributeError: module 'config' has no attribute 'lr'
+
+3) bob 跟上 main、改用新名字，再测
+$ git rebase -q main &amp;&amp; grep -n "config\." warmup.py
+5:    """前 total 步，学习率从 0 线性升到 config.lr。"""
+6:    return config.lr * min(1.0, step / total)
+$ git switch -q preview &amp;&amp; git reset -q --hard main &amp;&amp; git merge -q --no-edit warmup
+$ python ../mini_ci.py preview
+preview    97d172b  语法检查 通过  单元测试 通过  → 绿</pre>
+<div class="viz" id="viz-ci">
+  <p class="viz-title">CI 面板</p>
+  <p class="viz-hint">逐步播放上面的四次 CI 运行。每一行是一个提交，每一格是流水线的一步；红色的格子显示出错信息。</p>
+</div>
+<p>rename 合进 main 以后，warmup 分支单独测仍然是绿的，因为它还建立在旧的 main 上。只有把它和最新的 main 合起来测，才暴露出 AttributeError。合并本身没有冲突，三方合并发现不了这个问题，测试发现了。GitHub Actions 对合并请求默认检出的就是这样一个“合并以后”的提交。在真实项目里，CI 的配置是仓库里的一个文件：</p>
+<pre data-lang="sh" data-title="ci.yml（GitHub Actions 的配置示例，本课程不运行它）"># GitHub Actions 的持续集成配置示例：放在仓库的 .github/workflows/ci.yml。
+# 每次推送到 main、每次有合并请求时，在 GitHub 的服务器上执行下面的步骤。
+# （这个文件只是示例，本课程的脚本不会运行它。）
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:          # 合并请求：默认检出的是“合并以后”的代码
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]   # 两个 Python 版本各跑一遍
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: 语法检查
+        run: python -m py_compile $(git ls-files '*.py')
+      - name: 单元测试
+        run: python -m unittest -v</pre>
+<div class="tip">把 CI 设成合并的必要条件（GitHub 的分支保护规则里勾选 required status checks），没通过的合并请求就点不了合并按钮。CI 要快：十分钟以内能出结果，大家才会等它；慢的端到端测试可以只在合并进 main 之后或者每晚跑一次。偶尔无故失败的测试（flaky test）要尽快修掉，否则大家会习惯性地无视红色。</div>
+</section>
+
+<section class="sec">
+<h2>版本号与发布</h2>
+<div class="key"><b>语义化版本</b>（SemVer）写成 主版本号.次版本号.修订号：有<b>不兼容</b>的改动，主版本号加一；加了<b>新功能</b>但兼容，次版本号加一；只<b>修了错误</b>，修订号加一。版本号是给使用者的承诺：从 1.4.2 升到 1.5.0 不会让他的代码坏掉，升到 2.0.0 就要看看更新说明。在 Git 里，一个版本就是一个<b>标签</b>，永久地指向发布时的那个提交。</div>
+<pre data-lang="out" data-title="git_release.sh 的输出">1) 给一个提交打上版本标签
+$ git tag -a v1.0.0 -m '第一个正式版本'
+$ git tag -l &amp;&amp; git describe
+v1.0.0
+v1.0.0
+
+2) 之后又有几个提交
+$ git describe
+v1.0.0-2-g5547d9e
+$ python ../next_version.py
+上一个版本 v1.0.0，之后 2 个提交 → 修订号变化 → v1.0.1
+修复：
+  - 空数据集不再除以零
+其他：
+  - docs: 补充安装说明
+
+3) 加了一个新功能
+$ python ../next_version.py
+上一个版本 v1.0.0，之后 3 个提交 → 次版本号变化 → v1.1.0
+新功能：
+  - 支持早停
+修复：
+  - 空数据集不再除以零
+其他：
+  - docs: 补充安装说明
+$ git tag -a v1.1.0 -m 'v1.1.0' &amp;&amp; git describe
+v1.1.0
+
+4) 一个不兼容的改动
+$ python ../next_version.py
+上一个版本 v1.1.0，之后 2 个提交 → 主版本号变化 → v2.0.0
+不兼容的改动：
+  - 配置文件从 INI 改成 YAML
+修复：
+  - 日志里的时间改用 UTC
+$ git log --oneline --decorate
+2048cfa (HEAD -&gt; main) fix: 日志里的时间改用 UTC
+d23af5e feat!: 配置文件从 INI 改成 YAML
+a1c8d42 (tag: v1.1.0) feat: 支持早停
+5547d9e docs: 补充安装说明
+924cc76 fix: 空数据集不再除以零
+5f9b4bc (tag: v1.0.0) feat: 第一个能用的版本</pre>
+<p><code>git describe</code> 的输出 v1.0.0-2-g5547d9e 表示：最近的标签是 v1.0.0，之后又有 2 个提交，当前提交是 5547d9e（g 代表 git）。把它写进程序的版本信息，任何一个构建出来的文件都能追溯到确切的提交。打标签用 <code>git tag -a</code>（带说明的标签），推送时标签不会自动跟着走，要 <code>git push origin v1.1.0</code> 或 <code>git push --tags</code>。</p>
+<p>如果提交说明遵守了约定式提交，下一个版本号和更新日志都可以自动生成。next_version.py 只看上一个标签以来的提交标题：</p>
+<pre data-lang="py" data-title="next_version.py">def bump(version, subjects):
+    """不兼容的改动 → 主版本号加一、后面归零；新功能 → 次版本号加一、修订号归零；
+    只有修复 → 修订号加一；别的（文档、重构）→ 版本号不变。"""
+    major, minor, patch = map(int, version.lstrip("v").split("."))
+    kinds = [re.match(r"(\w+)(!?):", s) for s in subjects]
+    if any(k and k.group(2) for k in kinds):
+        return f"v{major + 1}.0.0", "主版本号"
+    if any(k and k.group(1) == "feat" for k in kinds):
+        return f"v{major}.{minor + 1}.0", "次版本号"
+    if any(k and k.group(1) == "fix" for k in kinds):
+        return f"v{major}.{minor}.{patch + 1}", "修订号"
+    return version, "不变"</pre>
+<div class="viz" id="viz-semver">
+  <p class="viz-title">下一个版本号</p>
+  <p class="viz-hint">从当前版本开始，点按钮添加提交，看下一个版本号和更新日志怎样变化。规则和 next_version.py 一样。</p>
+</div>
+<div class="note" data-label="依赖里的版本范围">使用别人的库时，版本号决定了你能接受哪些更新。Python 的依赖写法里，<code>torch&gt;=2.1,&lt;3</code> 表示接受 2.x 里所有不低于 2.1 的版本；<code>numpy~=1.26.0</code> 表示 1.26.x 的任何修订版。主版本号为 0 的库（0.y.z）按约定还不稳定，次版本号变化也可能不兼容，最好锁定到具体版本。下一门课“部署与运维”会讲怎样把依赖版本完全固定下来。</div>
+</section>
+
+<section class="end" id="summary">
+<h2>本章小结</h2>
+<div class="summary-grid">
+  <div><b>远程协作</b>origin/main 记着远程的 main 上次在哪。push 只允许快进；被拒绝就 fetch，再合并或变基，然后推送。团队里在分支上开发，用合并请求合进 main。</div>
+  <div><b>提交说明</b>标题一行说做了什么，空一行，正文说为什么；一个提交只做一件事。commit-msg 钩子能在提交前自动检查。</div>
+  <div><b>代码评审</b>先看问题和方法、正确性、测试、安全，最后才是可读性。不会报错的逻辑错误只能靠人读或靠测试抓住。合并请求要小。</div>
+  <div><b>测试</b>覆盖率只说明哪些行执行过。马虎的测试覆盖率 100%，变异得分只有 27%；补上边界和性质测试，变异得分 100%。</div>
+  <div><b>持续集成</b>每次提交在干净环境里自动检查，不通过不合并。两个各自都是绿的分支，合起来可能是红的，所以要测合并以后的代码。</div>
+  <div><b>版本号</b>主.次.修订：不兼容、新功能、修复。版本用标签标记，git describe 能追溯到提交；约定式提交可以自动算出下一个版本号。</div>
+</div>
+</section>
+
+<section class="end" id="exercises">
+<h2>练习</h2>
+<ol class="exercises">
+  <li>你执行 <code>git push</code>，看到 <code>! [rejected] main -&gt; main (fetch first)</code>。发生了什么？应该怎样做？为什么不应该直接 <code>git push --force</code>？ <span class="lvl e">基础</span>
+    <details><summary>查看解答</summary><p>远程的 main 上有你本地没有的提交（别人推送的），你的推送不是快进，会把那些提交丢掉，所以被拒绝。先 git pull --rebase（或 git pull 合并），把别人的提交接进来，确认测试通过后再推送。--force 会强行用你的版本覆盖远程，别人推送的提交就从远程的 main 上消失了。</p></details></li>
+  <li>给下面这条提交说明挑毛病，并改写：<code>修复了一些问题。</code> <span class="lvl e">基础</span>
+    <details><summary>查看解答</summary><p>没有说修了什么问题、改了哪里，末尾还有句号；“一些问题”暗示一个提交里混了好几件事。改写要先拆分，每个提交一条说明，比如“数据加载：文件名有空格时不再报错”，正文写原因：“以前用 split() 拆命令行参数，含空格的路径会被拆成两段；改用 shlex.split()。”</p></details></li>
+  <li>一个函数的测试覆盖率是 100%，能说明这个函数没有错误吗？举一个本章里的例子。如果覆盖率只有 60%，又能说明什么？ <span class="lvl m">进阶</span>
+    <details><summary>查看解答</summary><p>不能。test_batching_lazy.py 覆盖率 100%，但 11 个变异只杀死了 3 个：它调用了每一个分支，却几乎不检查结果，代码改坏了它也发现不了。覆盖率 60% 能说明的是：有 40% 的行在测试中从来没有执行过，这些代码里有什么错误，测试一定发现不了。所以覆盖率低是一个明确的警告，覆盖率高却不是保证。</p></details></li>
+  <li>当前版本是 v2.3.1，之后的提交有：<code>fix: 修正日志时区</code>、<code>docs: 更新 README</code>、<code>feat: 支持断点续训</code>。下一个版本号是多少？如果其中还有一条 <code>refactor!: 删除旧的配置格式</code> 呢？ <span class="lvl m">进阶</span>
+    <details><summary>查看解答</summary><p>有新功能、没有不兼容的改动，次版本号加一、修订号归零：v2.4.0。再加上一条带 ! 的不兼容改动，主版本号加一、后面归零：v3.0.0。docs 和 refactor 本身不改变版本号，但 ! 表示不兼容，不管类型是什么都要升主版本号。</p></details></li>
+  <li>本章的 CI 例子里，两个分支各自是绿的，合起来是红的。如果团队每天有几十个合并请求，“合并请求测的是合并以后的代码”也不够：A 和 B 两个请求各自和 main 合起来都是绿的，先后合进去以后 main 却红了。为什么？有什么办法？ <span class="lvl h">挑战</span>
+    <details><summary>查看解答</summary><p>A 的 CI 结果基于 A 和当时的 main 合并，B 的也一样；A 合进去以后，main 变了，B 的 CI 结果就过时了，A 和 B 之间的语义冲突（比如本章的改名）谁也没测到。办法之一是要求合并请求在合并前必须基于最新的 main 重新测一遍（GitHub 的 “Require branches to be up to date”），代价是每合并一个，其他请求都要重测；规模大的团队用<b>合并队列</b>（merge queue）：把待合并的请求排成队，依次测“main + A”、“main + A + B”……通过的才真正合并，失败的踢出队列。</p></details></li>
+</ol>
+</section>
+
+<section class="end" id="more">
+<h2>配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/git_remote.sh">git_remote.sh</a> <span class="muted">— 用本机的裸仓库模拟远程：克隆、推送被拒、取回、变基、推送分支</span></li>
+  <li><a href="代码示例/commit_msg_check.py">commit_msg_check.py</a>、<a href="代码示例/git_hooks.sh">git_hooks.sh</a> <span class="muted">— 提交说明检查，以及把它装成 commit-msg 钩子</span></li>
+  <li><a href="代码示例/review_demo.sh">review_demo.sh</a> <span class="muted">— 生成一个埋了问题的合并请求，练习代码评审</span></li>
+  <li><a href="代码示例/testing/">testing/</a> <span class="muted">— batching.py、三套测试、从零写的覆盖率统计 minicov.py 和变异测试 mutate.py，入口 testing_demo.sh</span></li>
+  <li><a href="代码示例/mini_ci.py">mini_ci.py</a>、<a href="代码示例/ci_demo.sh">ci_demo.sh</a>、<a href="代码示例/ci.yml">ci.yml</a> <span class="muted">— 从零写的持续集成、语义冲突的实验、GitHub Actions 配置示例</span></li>
+  <li><a href="代码示例/next_version.py">next_version.py</a>、<a href="代码示例/git_release.sh">git_release.sh</a> <span class="muted">— 标签、git describe，按约定式提交算下一个版本号</span></li>
+  <li><a href="https://cbea.ms/git-commit/" target="_blank" rel="noopener">How to Write a Git Commit Message</a> <span class="muted">— 提交说明的七条规则，流传最广的一篇</span></li>
+  <li><a href="https://google.github.io/eng-practices/review/" target="_blank" rel="noopener">Google Engineering Practices：Code Review</a> <span class="muted">— Google 公开的代码评审指南，评审者和作者两部分</span></li>
+  <li><a href="https://semver.org/lang/zh-CN/" target="_blank" rel="noopener">语义化版本 2.0.0</a>、<a href="https://www.conventionalcommits.org/zh-hans/v1.0.0/" target="_blank" rel="noopener">约定式提交 1.0.0</a> <span class="muted">— 版本号和提交说明的规范原文，有中文版</span></li>
+  <li><a href="https://docs.github.com/zh/actions" target="_blank" rel="noopener">GitHub Actions 文档</a> <span class="muted">— 工作流的写法、触发条件、矩阵构建</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+const D = {"ci":[[{"rev":"main","sha":"7b06803","ok":true,"steps":[{"step":"语法检查","ok":true,"ms":100,"error":""},{"step":"单元测试","ok":true,"ms":106,"error":""}]},{"rev":"rename","sha":"2068493","ok":true,"steps":[{"step":"语法检查","ok":true,"ms":96,"error":""},{"step":"单元测试","ok":true,"ms":103,"error":""}]},{"rev":"warmup","sha":"7013237","ok":true,"steps":[{"step":"语法检查","ok":true,"ms":108,"error":""},{"step":"单元测试","ok":true,"ms":111,"error":""}]},{"rev":"quick-fix","sha":"e7e059e","ok":false,"steps":[{"step":"语法检查","ok":false,"ms":93,"error":"SyntaxError: '(' was never closed"}]}],[{"rev":"main","sha":"2068493","ok":true,"steps":[{"step":"语法检查","ok":true,"ms":103,"error":""},{"step":"单元测试","ok":true,"ms":101,"error":""}]},{"rev":"warmup","sha":"7013237","ok":true,"steps":[{"step":"语法检查","ok":true,"ms":107,"error":""},{"step":"单元测试","ok":true,"ms":110,"error":""}]}],[{"rev":"preview","sha":"9dbe6ca","ok":false,"steps":[{"step":"语法检查","ok":true,"ms":107,"error":""},{"step":"单元测试","ok":false,"ms":114,"error":"AttributeError: module 'config' has no attribute 'lr'"}]}],[{"rev":"preview","sha":"97d172b","ok":true,"steps":[{"step":"语法检查","ok":true,"ms":112,"error":""},{"step":"单元测试","ok":true,"ms":108,"error":""}]}]],"cov-lazy":[{"n":1,"text":"\"\"\"把数据切成小批（mini-batch）。第 3 章“测试”一节的被测代码。\"\"\"","state":""},{"n":2,"text":"","state":""},{"n":3,"text":"","state":""},{"n":4,"text":"def batches(items, size, drop_last=False):","state":"hit"},{"n":5,"text":"    \"\"\"把 items 按顺序切成每批 size 个；drop_last=True 时丢掉最后不满一批的。\"\"\"","state":""},{"n":6,"text":"    if size <= 0:","state":"hit"},{"n":7,"text":"        raise ValueError(\"size 必须是正整数\")","state":"hit"},{"n":8,"text":"    out = []","state":"hit"},{"n":9,"text":"    for start in range(0, len(items), size):","state":"hit"},{"n":10,"text":"        batch = items[start:start + size]","state":"hit"},{"n":11,"text":"        if drop_last and len(batch) < size:","state":"hit"},{"n":12,"text":"            break","state":"hit"},{"n":13,"text":"        out.append(batch)","state":"hit"},{"n":14,"text":"    return out","state":"hit"},{"n":15,"text":"","state":""},{"n":16,"text":"","state":""},{"n":17,"text":"def num_batches(n, size, drop_last=False):","state":"hit"},{"n":18,"text":"    \"\"\"n 个样本能切出几批，不用真的去切。\"\"\"","state":""},{"n":19,"text":"    if drop_last:","state":"hit"},{"n":20,"text":"        return n // size","state":"hit"},{"n":21,"text":"    return (n + size - 1) // size","state":"hit"}],"cov-v1":[{"n":1,"text":"\"\"\"把数据切成小批（mini-batch）。第 3 章“测试”一节的被测代码。\"\"\"","state":""},{"n":2,"text":"","state":""},{"n":3,"text":"","state":""},{"n":4,"text":"def batches(items, size, drop_last=False):","state":"hit"},{"n":5,"text":"    \"\"\"把 items 按顺序切成每批 size 个；drop_last=True 时丢掉最后不满一批的。\"\"\"","state":""},{"n":6,"text":"    if size <= 0:","state":"hit"},{"n":7,"text":"        raise ValueError(\"size 必须是正整数\")","state":"miss"},{"n":8,"text":"    out = []","state":"hit"},{"n":9,"text":"    for start in range(0, len(items), size):","state":"hit"},{"n":10,"text":"        batch = items[start:start + size]","state":"hit"},{"n":11,"text":"        if drop_last and len(batch) < size:","state":"hit"},{"n":12,"text":"            break","state":"miss"},{"n":13,"text":"        out.append(batch)","state":"hit"},{"n":14,"text":"    return out","state":"hit"},{"n":15,"text":"","state":""},{"n":16,"text":"","state":""},{"n":17,"text":"def num_batches(n, size, drop_last=False):","state":"hit"},{"n":18,"text":"    \"\"\"n 个样本能切出几批，不用真的去切。\"\"\"","state":""},{"n":19,"text":"    if drop_last:","state":"hit"},{"n":20,"text":"        return n // size","state":"miss"},{"n":21,"text":"    return (n + size - 1) // size","state":"hit"}],"cov-v2":[{"n":1,"text":"\"\"\"把数据切成小批（mini-batch）。第 3 章“测试”一节的被测代码。\"\"\"","state":""},{"n":2,"text":"","state":""},{"n":3,"text":"","state":""},{"n":4,"text":"def batches(items, size, drop_last=False):","state":"hit"},{"n":5,"text":"    \"\"\"把 items 按顺序切成每批 size 个；drop_last=True 时丢掉最后不满一批的。\"\"\"","state":""},{"n":6,"text":"    if size <= 0:","state":"hit"},{"n":7,"text":"        raise ValueError(\"size 必须是正整数\")","state":"hit"},{"n":8,"text":"    out = []","state":"hit"},{"n":9,"text":"    for start in range(0, len(items), size):","state":"hit"},{"n":10,"text":"        batch = items[start:start + size]","state":"hit"},{"n":11,"text":"        if drop_last and len(batch) < size:","state":"hit"},{"n":12,"text":"            break","state":"hit"},{"n":13,"text":"        out.append(batch)","state":"hit"},{"n":14,"text":"    return out","state":"hit"},{"n":15,"text":"","state":""},{"n":16,"text":"","state":""},{"n":17,"text":"def num_batches(n, size, drop_last=False):","state":"hit"},{"n":18,"text":"    \"\"\"n 个样本能切出几批，不用真的去切。\"\"\"","state":""},{"n":19,"text":"    if drop_last:","state":"hit"},{"n":20,"text":"        return n // size","state":"hit"},{"n":21,"text":"    return (n + size - 1) // size","state":"hit"}],"mut-lazy":[{"line":6,"before":"0","after":"1","killed":false},{"line":6,"before":"size <= 0","after":"size < 0","killed":false},{"line":9,"before":"0","after":"1","killed":false},{"line":10,"before":"start + size","after":"start - size","killed":false},{"line":11,"before":"len(batch) < size","after":"len(batch) <= size","killed":false},{"line":11,"before":"drop_last and len(batch) < size","after":"drop_last or len(batch) < size","killed":false},{"line":20,"before":"n // size","after":"n / size","killed":false},{"line":21,"before":"n + size","after":"n - size","killed":true},{"line":21,"before":"1","after":"2","killed":false},{"line":21,"before":"n + size - 1","after":"n + size + 1","killed":true},{"line":21,"before":"(n + size - 1) // size","after":"(n + size - 1) / size","killed":true}],"mut-v1":[{"line":6,"before":"0","after":"1","killed":false},{"line":6,"before":"size <= 0","after":"size < 0","killed":false},{"line":9,"before":"0","after":"1","killed":true},{"line":10,"before":"start + size","after":"start - size","killed":true},{"line":11,"before":"len(batch) < size","after":"len(batch) <= size","killed":false},{"line":11,"before":"drop_last and len(batch) < size","after":"drop_last or len(batch) < size","killed":false},{"line":20,"before":"n // size","after":"n / size","killed":false},{"line":21,"before":"n + size","after":"n - size","killed":true},{"line":21,"before":"1","after":"2","killed":false},{"line":21,"before":"n + size - 1","after":"n + size + 1","killed":true},{"line":21,"before":"(n + size - 1) // size","after":"(n + size - 1) / size","killed":true}],"mut-v2":[{"line":6,"before":"0","after":"1","killed":true},{"line":6,"before":"size <= 0","after":"size < 0","killed":true},{"line":9,"before":"0","after":"1","killed":true},{"line":10,"before":"start + size","after":"start - size","killed":true},{"line":11,"before":"len(batch) < size","after":"len(batch) <= size","killed":true},{"line":11,"before":"drop_last and len(batch) < size","after":"drop_last or len(batch) < size","killed":true},{"line":20,"before":"n // size","after":"n / size","killed":true},{"line":21,"before":"n + size","after":"n - size","killed":true},{"line":21,"before":"1","after":"2","killed":true},{"line":21,"before":"n + size - 1","after":"n + size + 1","killed":true},{"line":21,"before":"(n + size - 1) // size","after":"(n + size - 1) / size","killed":true}],"remote-alice":[{"step":"克隆之后","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"}],"refs":{"main":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","origin/main":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"},"head":"main"},{"step":"bob 推送","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"}],"refs":{"main":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","origin/main":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"},"head":"main"},{"step":"alice 提交","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"08a6edbcc011164ba2b70de7b7a9f932c0aa7618","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"加入早停的耐心值"}],"refs":{"main":"08a6edbcc011164ba2b70de7b7a9f932c0aa7618","origin/main":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"},"head":"main"},{"step":"alice 取回","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"},{"sha":"08a6edbcc011164ba2b70de7b7a9f932c0aa7618","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"加入早停的耐心值"}],"refs":{"main":"08a6edbcc011164ba2b70de7b7a9f932c0aa7618","origin/main":"2a31138e537c28482159bd6de02ae8db09521d64"},"head":"main"},{"step":"alice 变基","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"},{"sha":"376caaff7f4d06d00bd052fb95437fa91204cac8","parents":["2a31138e537c28482159bd6de02ae8db09521d64"],"msg":"加入早停的耐心值"}],"refs":{"main":"376caaff7f4d06d00bd052fb95437fa91204cac8","origin/main":"2a31138e537c28482159bd6de02ae8db09521d64"},"head":"main"},{"step":"alice 推送","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"},{"sha":"376caaff7f4d06d00bd052fb95437fa91204cac8","parents":["2a31138e537c28482159bd6de02ae8db09521d64"],"msg":"加入早停的耐心值"}],"refs":{"main":"376caaff7f4d06d00bd052fb95437fa91204cac8","origin/main":"376caaff7f4d06d00bd052fb95437fa91204cac8"},"head":"main"},{"step":"bob 拉取","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"},{"sha":"376caaff7f4d06d00bd052fb95437fa91204cac8","parents":["2a31138e537c28482159bd6de02ae8db09521d64"],"msg":"加入早停的耐心值"}],"refs":{"main":"376caaff7f4d06d00bd052fb95437fa91204cac8","origin/main":"376caaff7f4d06d00bd052fb95437fa91204cac8"},"head":"main"},{"step":"alice 推送分支","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"},{"sha":"376caaff7f4d06d00bd052fb95437fa91204cac8","parents":["2a31138e537c28482159bd6de02ae8db09521d64"],"msg":"加入早停的耐心值"},{"sha":"b4bb9dfde8d59d1879c05e03d8cb0b91c73a1962","parents":["376caaff7f4d06d00bd052fb95437fa91204cac8"],"msg":"加入评测脚本"}],"refs":{"eval-script":"b4bb9dfde8d59d1879c05e03d8cb0b91c73a1962","main":"376caaff7f4d06d00bd052fb95437fa91204cac8","origin/eval-script":"b4bb9dfde8d59d1879c05e03d8cb0b91c73a1962","origin/main":"376caaff7f4d06d00bd052fb95437fa91204cac8"},"head":"eval-script"}],"remote-bob":[{"step":"克隆之后","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"}],"refs":{"main":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","origin/main":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"},"head":"main"},{"step":"bob 推送","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"}],"refs":{"main":"2a31138e537c28482159bd6de02ae8db09521d64","origin/main":"2a31138e537c28482159bd6de02ae8db09521d64"},"head":"main"},{"step":"alice 提交","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"}],"refs":{"main":"2a31138e537c28482159bd6de02ae8db09521d64","origin/main":"2a31138e537c28482159bd6de02ae8db09521d64"},"head":"main"},{"step":"alice 取回","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"}],"refs":{"main":"2a31138e537c28482159bd6de02ae8db09521d64","origin/main":"2a31138e537c28482159bd6de02ae8db09521d64"},"head":"main"},{"step":"alice 变基","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"}],"refs":{"main":"2a31138e537c28482159bd6de02ae8db09521d64","origin/main":"2a31138e537c28482159bd6de02ae8db09521d64"},"head":"main"},{"step":"alice 推送","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"}],"refs":{"main":"2a31138e537c28482159bd6de02ae8db09521d64","origin/main":"2a31138e537c28482159bd6de02ae8db09521d64"},"head":"main"},{"step":"bob 拉取","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"},{"sha":"376caaff7f4d06d00bd052fb95437fa91204cac8","parents":["2a31138e537c28482159bd6de02ae8db09521d64"],"msg":"加入早停的耐心值"}],"refs":{"main":"376caaff7f4d06d00bd052fb95437fa91204cac8","origin/main":"376caaff7f4d06d00bd052fb95437fa91204cac8"},"head":"main"},{"step":"alice 推送分支","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"},{"sha":"376caaff7f4d06d00bd052fb95437fa91204cac8","parents":["2a31138e537c28482159bd6de02ae8db09521d64"],"msg":"加入早停的耐心值"}],"refs":{"main":"376caaff7f4d06d00bd052fb95437fa91204cac8","origin/main":"376caaff7f4d06d00bd052fb95437fa91204cac8"},"head":"main"}],"remote-origin":[{"step":"克隆之后","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"}],"refs":{"main":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"},"head":"main"},{"step":"bob 推送","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"}],"refs":{"main":"2a31138e537c28482159bd6de02ae8db09521d64"},"head":"main"},{"step":"alice 提交","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"}],"refs":{"main":"2a31138e537c28482159bd6de02ae8db09521d64"},"head":"main"},{"step":"alice 取回","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"}],"refs":{"main":"2a31138e537c28482159bd6de02ae8db09521d64"},"head":"main"},{"step":"alice 变基","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"}],"refs":{"main":"2a31138e537c28482159bd6de02ae8db09521d64"},"head":"main"},{"step":"alice 推送","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"},{"sha":"376caaff7f4d06d00bd052fb95437fa91204cac8","parents":["2a31138e537c28482159bd6de02ae8db09521d64"],"msg":"加入早停的耐心值"}],"refs":{"main":"376caaff7f4d06d00bd052fb95437fa91204cac8"},"head":"main"},{"step":"bob 拉取","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"},{"sha":"376caaff7f4d06d00bd052fb95437fa91204cac8","parents":["2a31138e537c28482159bd6de02ae8db09521d64"],"msg":"加入早停的耐心值"}],"refs":{"main":"376caaff7f4d06d00bd052fb95437fa91204cac8"},"head":"main"},{"step":"alice 推送分支","commits":[{"sha":"630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed","parents":[],"msg":"初始版本"},{"sha":"2a31138e537c28482159bd6de02ae8db09521d64","parents":["630258c604e8a9bc6bd1ceb784ef5af52cc4a7ed"],"msg":"日志立即刷新"},{"sha":"376caaff7f4d06d00bd052fb95437fa91204cac8","parents":["2a31138e537c28482159bd6de02ae8db09521d64"],"msg":"加入早停的耐心值"},{"sha":"b4bb9dfde8d59d1879c05e03d8cb0b91c73a1962","parents":["376caaff7f4d06d00bd052fb95437fa91204cac8"],"msg":"加入评测脚本"}],"refs":{"eval-script":"b4bb9dfde8d59d1879c05e03d8cb0b91c73a1962","main":"376caaff7f4d06d00bd052fb95437fa91204cac8"},"head":"main"}],"review":{"diff":"diff --git a/eval.py b/eval.py\nindex c1ac2bf..4c120ec 100644\n--- a/eval.py\n+++ b/eval.py\n@@ -1,6 +1,7 @@\n import csv\n+import os\n \n-from metrics import accuracy\n+from metrics import accuracy, f1_score\n \n \n def load(path):\n@@ -9,5 +10,7 @@ def load(path):\n     return [int(r[0]) for r in rows], [int(r[1]) for r in rows]\n \n \n-pred, label = load(\"data/val.csv\")\n+pred, label = load(\"D:/alice/projects/data/val.csv\")\n print(\"accuracy\", accuracy(pred, label))\n+print(\"f1\", f1_score(pred, label))\n+os.environ[\"WANDB_API_KEY\"] = \"8f3a9c0e5b2d4f6a\"  # 调试用\ndiff --git a/metrics.py b/metrics.py\nindex b0bd10f..5edb8eb 100644\n--- a/metrics.py\n+++ b/metrics.py\n@@ -1,3 +1,12 @@\n def accuracy(pred, label):\n     correct = sum(p == l for p, l in zip(pred, label))\n     return correct / len(label)\n+\n+\n+def f1_score(pred, label):\n+    tp = sum(p == 1 and l == 1 for p, l in zip(pred, label))\n+    fp = sum(p == 1 and l == 0 for p, l in zip(pred, label))\n+    fn = sum(p == 0 and l == 1 for p, l in zip(pred, label))\n+    precision = tp / (tp + fp)\n+    recall = tp / (tp + fp)\n+    return 2 * precision * recall / (precision + recall)\n"}};
+const s7 = h => h.slice(0, 7);
+const esc = s => s.replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 200,
+    groups: [{ x: 8, y: 10, w: 420, h: 180, label: "人和人之间" }, { x: 440, y: 10, w: 412, h: 180, label: "交给机器检查" }],
+    nodes: [
+      { s: 1, x: 105, y: 72, t: "一次改动的一生", w: 150, cls: "accent" },
+      { s: 2, x: 300, y: 72, t: "提交说明", w: 110 },
+      { s: 3, x: 300, y: 145, t: "代码评审", w: 110 },
+      { s: 4, x: 540, y: 72, t: "测试", w: 90 },
+      { s: 5, x: 700, y: 72, t: "持续集成", w: 120, cls: "accent" },
+      { s: 6, x: 700, y: 145, t: "版本与发布", w: 120 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 4, b: 5 }, { a: 5, b: 6 }]
+  });
+
+  /* ---------- 三个仓库 ---------- */
+  (function () {
+    const host = V.$("#viz-remote"), R = ["origin", "alice", "bob"].map(k => D["remote-" + k]);
+    const names = ["远程仓库 origin", "alice 的仓库", "bob 的仓库"];
+    const order = [], msg = {};
+    R.forEach(rep => rep.forEach(st => st.commits.forEach(c => { if (!order.includes(c.sha)) order.push(c.sha); msg[c.sha] = c.msg; })));
+    const finalOrigin = new Set(R[0][R[0].length - 1].commits.map(c => c.sha));
+    order.sort((a, b) => (finalOrigin.has(b) - finalOrigin.has(a)) || 0);
+    const onMain = order.filter(s => finalOrigin.has(s)), off = order.filter(s => !finalOrigin.has(s));
+    const X = sha => 150 + (onMain.includes(sha) ? onMain.indexOf(sha) : 1) * 150;
+    const lane = sha => finalOrigin.has(sha) ? 0 : 1;
+    const PH = 200, svg = V.svg(host, 860, PH * 3);
+    const TXT = {
+      "克隆之后": "alice 和 bob 各克隆了一份。每个本地仓库都有自己的 main，还有一个 origin/main，记着远程的 main 在哪。",
+      "bob 推送": "bob 提交并推送：远程的 main 前进到 2a31138，bob 本地的 origin/main 也跟着更新。alice 那边什么都不知道。",
+      "alice 提交": "alice 也提交了 08a6edb，它的父提交是 630258c。这时推送会被拒绝：远程的 main 已经不在 630258c 了，不是快进。",
+      "alice 取回": "<b>git fetch</b>：取回 bob 的提交，alice 的 origin/main 移到 2a31138。本地 main 没动，两边分叉了：ahead 1, behind 1。",
+      "alice 变基": "<b>git pull --rebase</b>：把 alice 的提交在 origin/main 后面重做一遍，得到新提交 376caaf（灰色的旧提交没有分支指着了）。",
+      "alice 推送": "<b>git push</b>：现在是快进，远程的 main 前进到 376caaf。bob 那边还停在 2a31138。",
+      "bob 拉取": "<b>git pull</b>：bob 取回并快进。三个仓库的 main 又一样了。",
+      "alice 推送分支": "alice 在新分支 eval-script 上提交并推送：远程多了一个 eval-script 分支，接下来就可以在平台上发起合并请求了。"
+    };
+    const steps = R[0].map((st, i) => ({ i, step: st.step, text: TXT[st.step] || st.step }));
+    function sig(st, sha) { return Object.entries(st.refs).filter(([, v]) => v === sha).map(([k]) => k).join(" ") + "|" + (st.head || ""); }
+    V.stepper(host, { steps, auto: 3200, render(s) {
+      V.clear(svg);
+      R.forEach((rep, r) => {
+        const st = rep[s.i], prev = s.i ? rep[s.i - 1] : null, y0 = r * PH;
+        V.rect(svg, 8, y0 + 6, 844, PH - 12, "region", 10);
+        V.text(svg, 22, y0 + 22, names[r], "sm b", "start");
+        const vis = new Set(st.commits.map(c => c.sha));
+        const was = prev ? new Set(prev.commits.map(c => c.sha)) : vis;
+        const Y = sha => y0 + 92 + lane(sha) * 52;
+        st.commits.forEach(c => c.parents.forEach(p => { if (vis.has(p)) V.arrow(svg, X(c.sha) - 14, Y(c.sha), X(p) + 16, Y(p), { cls: "thin" }); }));
+        st.commits.forEach(c => {
+          const fresh = !was.has(c.sha);
+          V.circle(svg, X(c.sha), Y(c.sha), 12, fresh ? "hl" : "acc");
+          V.text(svg, X(c.sha) + (lane(c.sha) ? 18 : 0), Y(c.sha) + (lane(c.sha) ? 0 : 24), s7(c.sha) + (lane(c.sha) ? " " + msg[c.sha] : ""), "xs mono" + (lane(c.sha) ? "" : " b"), lane(c.sha) ? "start" : "middle");
+          const names2 = Object.entries(st.refs).filter(([, v]) => v === c.sha).map(([k]) => k);
+          names2.forEach((n, k) => {          // 每个分支一个方框，往上（车道 1 往下）叠
+            const label = n === st.head && r ? "HEAD→" + n : n;
+            const w = Math.max(56, label.length * 7.2 + 16);
+            const changed = !prev || prev.refs[n] !== st.refs[n] || (r && (prev.head === n) !== (st.head === n));
+            const by = lane(c.sha) ? Y(c.sha) + 17 + k * 25 : Y(c.sha) - 39 - k * 25;
+            V.box(svg, X(c.sha) - w / 2, by, w, 22, { cls: changed && s.i ? "hl" : "info", label, labelCls: "xs b" });
+            if (!lane(c.sha) && k === 0) V.line(svg, X(c.sha), by + 22, X(c.sha), Y(c.sha) - 13, "thin");
+          });
+        });
+      });
+    } });
+  })();
+
+  /* ---------- 提交说明检查 ---------- */
+  (function () {
+    const host = V.$("#viz-msg");
+    const VAGUE = ["fix", "update", "wip", "修改", "更新", "改了一下", "修复", "提交"];
+    const width = s => [...s].reduce((n, c) => n + (c.codePointAt(0) > 0x2E7F ? 2 : 1), 0);
+    const EX = [["修改", "修改"], ["太长", "修复评测脚本在验证集为空时会除以零从而导致整个训练过程崩溃的问题"], ["句号", "修复评测脚本在数据集为空时会除以零导致崩溃的问题。"],
+      ["没空行", "评测脚本：空数据集不再除以零\n以前会抛出 ZeroDivisionError。"],
+      ["合格", "评测脚本：空数据集不再除以零\n\n空的验证集会让 evaluate() 抛出 ZeroDivisionError，整个训练\n在最后一步崩溃。现在空数据集返回 0.0，并打印一条警告。"]];
+    const row = V.controls(host);
+    EX.forEach(([t, m]) => V.button(row, t, () => { box.value = m; draw(); }));
+    const box = V.h("textarea", { class: "msgbox", spellcheck: "false" });
+    box.value = EX[3][1];
+    box.addEventListener("input", draw);
+    host.appendChild(box);
+    const ul = V.h("ul", { class: "rules" });
+    host.appendChild(ul);
+    const out = V.stepText(host);
+    function draw() {
+      const lines = box.value.split("\n").filter(l => !l.startsWith("#")), subj = (lines[0] || "").trim();
+      const w = width(subj);
+      const rules = [
+        [!!subj, "第一行（标题）不能是空的"],
+        [!subj || !VAGUE.includes(subj.toLowerCase().replace(/[.。]+$/, "")), "标题要说明改了什么，不能只写“修改”“fix”"],
+        [w <= 50, `标题不超过 50 格（约 25 个汉字），现在 ${w} 格`],
+        [!/[.。]$/.test(subj), "标题末尾不要句号"],
+        [lines.length < 2 || !lines[1].trim(), "标题和正文之间空一行"]
+      ];
+      ul.innerHTML = rules.map(([ok, t]) => `<li class="${ok ? "y" : "x"}">${t}</li>`).join("");
+      const bad = rules.filter(r => !r[0]).length;
+      out.innerHTML = bad ? `钩子会拒绝这次提交（${bad} 条不合格），退出码 1。` : "钩子放行，退出码 0，提交成功。";
+    }
+    draw();
+  })();
+
+  /* ---------- 找出评审问题 ---------- */
+  (function () {
+    const host = V.$("#viz-review");
+    const ISSUES = [
+      { m: 'load("D:/alice/projects/data/val.csv")', t: "<b>写死了个人电脑上的路径。</b>别人和 CI 的机器上没有 D:/alice，会直接找不到文件。改成命令行参数或配置项，默认值保持原来的相对路径 data/val.csv。" },
+      { m: 'WANDB_API_KEY', t: "<b>密钥提交进了仓库。</b>一旦推送，所有能看到仓库的人都能拿到它，删掉这一行也还留在历史里。要立刻作废这个密钥，改成从环境变量读取，自己机器上的值写在不提交的 .env 文件里。" },
+      { m: "precision = tp / (tp + fp)", t: "<b>可能除以零。</b>模型一个正类都没预测时 tp + fp = 0，这里会抛出 ZeroDivisionError；最后一行 precision + recall 也可能是 0。约定这时返回 0.0，并加一个测试。" },
+      { m: "recall = tp / (tp + fp)", t: "<b>算错了：recall 的分母应该是 tp + fn。</b>复制上一行时忘了改，结果 recall 永远等于 precision。上一行算了 fn 却没用到，就是线索。请加一个能算出正确 F1 的测试。" }
+    ];
+    const diff = D.review.diff.replace(/\n$/, "").split("\n");
+    const found = new Set();
+    const row = V.controls(host);
+    const count = V.h("span", { class: "step-count" });
+    row.appendChild(count);
+    V.button(row, "显示全部问题", () => { ISSUES.forEach((_, i) => found.add(i)); draw(); });
+    V.button(row, "重来", () => { found.clear(); tries = 0; draw(); });
+    const view = V.h("div", { class: "diffv" });
+    host.appendChild(view);
+    const out = V.stepText(host);
+    let tries = 0, lastMiss = -1;
+    function draw() {
+      view.innerHTML = "";
+      let n = 0;
+      diff.forEach((ln, idx) => {
+        const cls = ln.startsWith("diff ") || ln.startsWith("index ") || ln.startsWith("---") || ln.startsWith("+++") ? "file"
+          : ln.startsWith("@@") ? "hunk" : ln.startsWith("+") ? "add" : ln.startsWith("-") ? "del" : "ctx";
+        const iss = ISSUES.findIndex(x => ln.includes(x.m) && ln.startsWith("+"));
+        const d = V.h("div", { class: cls + (iss >= 0 && found.has(iss) ? " found" : idx === lastMiss ? " miss" : "") });
+        d.appendChild(V.h("span", { class: "n" }, cls === "file" || cls === "hunk" ? "" : String(++n)));
+        d.appendChild(document.createTextNode(ln || " "));
+        if (cls !== "file" && cls !== "hunk") d.addEventListener("click", () => {
+          tries++;
+          if (iss >= 0) { found.add(iss); lastMiss = -1; } else lastMiss = idx;
+          draw();
+        });
+        view.appendChild(d);
+        if (iss >= 0 && found.has(iss)) view.appendChild(V.h("div", { class: "cmt", html: ISSUES[iss].t }));
+      });
+      count.textContent = `找到 ${found.size} / ${ISSUES.length}`;
+      out.innerHTML = found.size === ISSUES.length
+        ? "四个问题都找到了。还有一个不在任何一行上的问题：<b>f1_score 没有测试</b>。新加的函数没有测试，recall 那样的错误就会一直留着。"
+        : lastMiss >= 0 ? "这一行没有埋问题，再找找。提示：看看新加的行（绿色）。" : "点击你认为有问题的行。";
+    }
+    draw();
+  })();
+
+  /* ---------- 覆盖率与变异 ---------- */
+  (function () {
+    const host = V.$("#viz-tests");
+    const SUITES = [["v1", "第一版：一个例子"], ["lazy", "马虎：每行都跑到"], ["v2", "第二版：边界 + 性质"]];
+    let cur = "lazy";
+    const row = V.controls(host);
+    V.seg(row, SUITES, cur, v => { cur = v; draw(); });
+    const view = V.h("div", { class: "covv" });
+    host.appendChild(view);
+    const out = V.stepText(host);
+    function draw() {
+      const cov = D["cov-" + cur], mut = D["mut-" + cur];
+      view.innerHTML = "";
+      cov.forEach(r => {
+        const d = V.h("div", { class: r.state });
+        d.appendChild(V.h("span", { class: "n" }, String(r.n)));
+        d.appendChild(document.createTextNode(r.text || " "));
+        const ms = mut.filter(m => m.line === r.n);
+        if (ms.length) d.appendChild(V.h("span", { class: "mut", html: ms.map(m => `<span class="${m.killed ? "k" : "s"}" title="${esc(m.before)} → ${esc(m.after)}">${m.killed ? "✓" : "✗"} ${esc(m.after.length > 22 ? m.after.slice(0, 22) + "…" : m.after)}</span>`).join("　") }));
+        view.appendChild(d);
+      });
+      const stm = cov.filter(r => r.state), hit = stm.filter(r => r.state === "hit").length, k = mut.filter(m => m.killed).length;
+      out.innerHTML = `覆盖率 <b>${Math.round(hit / stm.length * 100)}%</b>（${hit}/${stm.length} 行），变异得分 <b>${Math.round(k / mut.length * 100)}%</b>（${k}/${mut.length}）。` +
+        { v1: "没执行到 raise、break 和 drop_last 的分支，那几行上的变异自然全部存活。",
+          lazy: "每一行都执行了，但只检查了 num_batches(4, 2) 一个结果：batches 怎么改坏都发现不了。",
+          v2: "边界情况加上 500 组随机参数的性质检查，11 个变异全部被杀死。" }[cur];
+    }
+    draw();
+  })();
+
+  /* ---------- CI 面板 ---------- */
+  (function () {
+    const host = V.$("#viz-ci"), runs = D.ci;
+    const TXT = ["四个分支各自跑一遍：quick-fix 少了一个括号，语法检查就失败了，后面的单元测试不再运行。其余三个都是绿的。",
+      "rename 合进 main。main 和 warmup 单独测仍然都是绿的。",
+      "把 warmup 和最新的 main 合起来（preview）：合并没有冲突，单元测试却失败了。",
+      "bob 把 warmup 变基到最新的 main，改用 learning_rate，合起来再测：绿了，可以合并。"];
+    const box = V.h("div");
+    host.appendChild(box);
+    V.stepper(host, { steps: runs.map((r, i) => ({ r, text: TXT[i] })), auto: 3000, render(s) {
+      V.clear(box);
+      const rows = s.r.map(x => [x.rev, x.sha].concat(["语法检查", "单元测试"].map(name => {
+        const st = x.steps.find(y => y.step === name);
+        return !st ? '<span style="color:var(--text-3)">没运行</span>' : st.ok ? '<b style="color:var(--ok)">✓ 通过</b>' : `<b style="color:var(--bad)">✗ 失败</b><br><span style="font-size:12px">${esc(st.error)}</span>`;
+      }), x.ok ? "ok" : "bad"));
+      V.kv(box, rows, { cols: 4, head: ["分支", "提交", "语法检查", "单元测试"] });
+    } });
+  })();
+
+  /* ---------- 下一个版本号 ---------- */
+  (function () {
+    const host = V.$("#viz-semver");
+    let start = "v1.1.0", list = ["feat!: 配置文件从 INI 改成 YAML", "fix: 日志里的时间改用 UTC"];
+    const KINDS = [["fix", "fix: 修复一个错误"], ["feat", "feat: 加一个新功能"], ["docs", "docs: 改文档"], ["feat!", "feat!: 不兼容的改动"]];
+    const row = V.controls(host);
+    V.select(row, "当前版本", ["v0.4.2", "v1.1.0", "v2.3.1"], start, v => { start = v; draw(); });
+    KINDS.forEach(([k, t]) => V.button(row, "+ " + k, () => { list.push(t); draw(); }));
+    V.button(row, "清空", () => { list = []; draw(); });
+    const box = V.h("div");
+    host.appendChild(box);
+    const out = V.stepText(host);
+    function bump(v, subs) {
+      let [a, b, c] = v.slice(1).split(".").map(Number);
+      const ks = subs.map(s => s.match(/^(\w+)(!?):/));
+      if (ks.some(k => k && k[2])) return [`v${a + 1}.0.0`, "主版本号"];
+      if (ks.some(k => k && k[1] === "feat")) return [`v${a}.${b + 1}.0`, "次版本号"];
+      if (ks.some(k => k && k[1] === "fix")) return [`v${a}.${b}.${c + 1}`, "修订号"];
+      return [v, "不变"];
+    }
+    function draw() {
+      V.clear(box);
+      const [nv, part] = bump(start, list);
+      const groups = { "不兼容的改动": [], "新功能": [], "修复": [], "其他": [] };
+      list.forEach(s => { const m = s.match(/^(\w+)(!?):\s*(.*)/); if (m[2]) groups["不兼容的改动"].push(m[3]); else if (m[1] === "feat") groups["新功能"].push(m[3]); else if (m[1] === "fix") groups["修复"].push(m[3]); else groups["其他"].push(s); });
+      const log = Object.entries(groups).filter(([, v]) => v.length).map(([k, v]) => `<b>${k}</b>：${v.map(esc).join("；")}`).join("<br>") || "（还没有提交）";
+      V.kv(box, [["上一个标签以来的提交", list.length ? list.map(esc).join("<br>") : "（没有）"], ["下一个版本", `<b>${nv}</b>（${part}${part === "不变" ? "" : "变化"}）`, "hl"], ["更新日志", log]]);
+      out.innerHTML = start === "v0.4.2" ? "注意：按 SemVer 的约定，主版本号为 0 时还不稳定，很多项目在 0.y.z 阶段用次版本号表示不兼容的改动。这里仍按通用规则计算。" : "规则：有任何一个 ! → 主版本号；否则有 feat → 次版本号；否则有 fix → 修订号；只有 docs 之类 → 不发新版本。";
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

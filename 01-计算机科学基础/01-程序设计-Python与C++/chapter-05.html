@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 5 章 面向对象与泛型 · 程序设计 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="01" data-chapter="5">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">程序设计：Python 与 C++ · 第 5 章</p>
+  <h1>面向对象与泛型</h1>
+  <p class="lead">函数解决了“步骤”的组织，但大程序里更难管的是<b>状态</b>：哪些数据属于一起、谁可以改、怎样改才不出错。类把数据和操作它的函数绑在一起，多态让“同一个请求”可以有不同实现，泛型让一份代码适用于多种类型。</p>
+  <p class="question"><b>核心问题</b>程序变大以后，怎样把数据和行为组织在一起，又能灵活替换实现？</p>
+  <div class="chips"><span class="chip">约 80 分钟</span><span class="chip">7 节</span><span class="chip">交互：类与实例 · 虚函数分派 · 继承 vs 组合 · 模板实例化</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>类：把数据和操作放在一起</h2>
+<div class="key"><b>类</b>是一种自定义类型，描述一类对象有哪些数据（<b>属性</b>）和能做什么（<b>方法</b>）。由类创建的具体对象叫<b>实例</b>：每个实例有自己的一份属性，方法则由同一个类共享。</div>
+<p>假设要管理银行账户。只用字典和函数也能写，但很快会乱：谁都可以直接改 <code>acc["balance"]</code>，取款逻辑散落在各处。类把“账户的数据”和“对账户的操作”放进同一个单元：</p>
+<div class="code-pair">
+<pre data-lang="py">
+class Account:
+    def __init__(self, owner, balance=0):
+        self.owner = owner          # 属性
+        self._balance = balance
+
+    def deposit(self, amount):      # 方法
+        if amount &lt;= 0:
+            raise ValueError("金额须为正")
+        self._balance += amount
+
+    def balance(self):
+        return self._balance
+
+a = Account("Ann")      # 创建实例
+a.deposit(100)          # 等价于 Account.deposit(a, 100)
+</pre>
+<pre data-lang="cpp">
+class Account {
+public:
+    explicit Account(std::string owner, long long balance = 0)
+        : owner_(std::move(owner)), balance_(balance) {}
+
+    void deposit(long long amount) {
+        if (amount &lt;= 0) throw std::invalid_argument("金额须为正");
+        balance_ += amount;
+    }
+    long long balance() const { return balance_; }
+
+private:
+    std::string owner_;
+    long long balance_;
+};
+Account a("Ann");
+a.deposit(100);
+</pre>
+</div>
+<p>Python 的 <code>__init__</code> 和 C++ 的<b>构造函数</b>负责把新对象初始化到合法状态。方法的第一个参数 <code>self</code>（C++ 中隐式的 <code>this</code>）就是“正在被操作的那个实例”：<code>a.deposit(100)</code> 其实是把 a 作为 self 传进去。</p>
+<div class="viz" id="viz-class">
+  <p class="viz-title">类与实例</p>
+  <p class="viz-hint">两个实例各有自己的属性，方法只在类里存一份。调用 a.deposit 时，Python 先在实例里找 deposit，找不到再去类里找。</p>
+</div>
+<h3>特殊方法：让对象像内置类型一样工作</h3>
+<p>Python 中名字前后带双下划线的方法有特殊用途：<code>__repr__</code> 决定 print 的显示，<code>__eq__</code> 定义 <code>==</code>，<code>__lt__</code> 定义 <code>&lt;</code>（于是能排序），<code>__len__</code>、<code>__iter__</code> 让对象支持 len 和 for。C++ 中对应的是<b>运算符重载</b>：<code>bool operator==(const Account&amp;) const</code>。对于纯粹存数据的类，Python 的 <code>@dataclass</code> 能自动生成 <code>__init__</code>、<code>__repr__</code>、<code>__eq__</code>：</p>
+<pre data-lang="py">
+from dataclasses import dataclass
+@dataclass(frozen=True)          # frozen：实例不可修改，可作字典键
+class Point:
+    x: float
+    y: float
+print(Point(1, 2) == Point(1, 2))   # True
+</pre>
+</section>
+
+<section class="sec">
+<h2>封装：守住对象的不变量</h2>
+<div class="key"><b>不变量</b>是对象在任何时候都必须满足的条件（例如“余额不为负”）。<b>封装</b>就是把数据藏起来，只允许通过方法修改——方法在修改前检查条件，于是不变量不可能被破坏。</div>
+<p>如果 balance 是公开属性，任何代码都能写 <code>a.balance = -500</code>，不变量就形同虚设。封装把“合法修改”集中到少数几个方法里，检查只需写一次，出了问题也只需查这几处。</p>
+<table>
+  <thead><tr><th></th><th>Python</th><th>C++</th></tr></thead>
+  <tbody>
+    <tr><td>隐藏数据</td><td>约定：单下划线 <code>_balance</code> 表示“内部使用”，语言不强制</td><td><code>private:</code> 由编译器强制，外部访问直接编译失败</td></tr>
+    <tr><td>只读访问</td><td><code>@property</code> 让方法像属性一样读：<code>a.balance</code></td><td>getter 方法加 <code>const</code>：承诺不修改对象</td></tr>
+    <tr><td>受控修改</td><td>方法里先校验再改</td><td>同左</td></tr>
+  </tbody>
+</table>
+<pre data-lang="py">
+class Account:
+    ...
+    @property
+    def balance(self):              # 读：a.balance（没有括号）
+        return self._balance
+
+    def withdraw(self, amount):
+        if amount &lt;= 0 or amount &gt; self._balance:
+            raise ValueError("金额非法或余额不足")   # 拒绝会破坏不变量的修改
+        self._balance -= amount
+</pre>
+<p>封装的另一个好处是<b>可以改实现而不影响使用者</b>。哪天想把余额改成按“分”存储的整数、或者从数据库读取，只要 <code>balance</code> 和 <code>withdraw</code> 的接口不变，调用方一行都不用改。</p>
+<div class="tip">C++ 中给不修改对象的方法加上 <code>const</code>（如 <code>long long balance() const</code>）。这样 const 对象和 const 引用也能调用它，编译器还会检查你确实没有修改成员。</div>
+</section>
+
+<section class="sec">
+<h2>组合：用对象搭建对象</h2>
+<div class="key"><b>组合</b>表示“有一个”（has-a）：一个对象把其他对象作为自己的属性，并把部分工作<b>委托</b>给它们。大多数时候，组合是复用代码的首选方式。</div>
+<pre data-lang="py">
+class Engine:
+    def start(self): return "引擎启动"
+
+class GPS:
+    def route(self, dest): return f"规划到 {dest} 的路线"
+
+class Car:
+    def __init__(self, engine, gps):
+        self.engine = engine        # Car 有一个 Engine
+        self.gps = gps              # Car 有一个 GPS
+
+    def drive_to(self, dest):
+        return [self.engine.start(), self.gps.route(dest)]   # 委托
+</pre>
+<p>Car 不需要知道引擎怎样点火、导航怎样算路，只需要知道它们提供的方法。部件还可以替换：测试时传入一个假的 GPS，换电动车时传入另一种 Engine——Car 的代码不变。“从外部把依赖传进来”的写法叫<b>依赖注入</b>，它让每个类都能单独测试。</p>
+</section>
+
+<section class="sec">
+<h2>继承与多态</h2>
+<div class="key"><b>继承</b>表示“是一个”（is-a）：子类自动拥有父类的属性和方法，并可以<b>重写</b>其中一部分。<b>多态</b>：通过父类的接口调用方法时，实际执行的是对象<b>真实类型</b>的那个版本。C++ 需要把方法声明为 <code>virtual</code> 才有这种行为，底层通过<b>虚函数表</b>实现。</div>
+<div class="code-pair">
+<pre data-lang="py">
+class Shape:
+    def area(self):
+        raise NotImplementedError
+
+class Circle(Shape):
+    def __init__(self, r): self.r = r
+    def area(self): return 3.14159 * self.r ** 2
+
+class Rect(Shape):
+    def __init__(self, w, h): self.w, self.h = w, h
+    def area(self): return self.w * self.h
+
+shapes = [Circle(1), Rect(2, 3)]
+print(sum(s.area() for s in shapes))
+</pre>
+<pre data-lang="cpp">
+struct Shape {
+    virtual double area() const = 0;   // 纯虚函数
+    virtual ~Shape() = default;        // 虚析构！
+};
+struct Circle : Shape {
+    double r;
+    explicit Circle(double r) : r(r) {}
+    double area() const override { return 3.14159 * r * r; }
+};
+struct Rect : Shape {
+    double w, h;
+    Rect(double w, double h) : w(w), h(h) {}
+    double area() const override { return w * h; }
+};
+std::vector&lt;std::unique_ptr&lt;Shape&gt;&gt; shapes;
+shapes.push_back(std::make_unique&lt;Circle&gt;(1));
+shapes.push_back(std::make_unique&lt;Rect&gt;(2, 3));
+for (const auto&amp; s : shapes) total += s-&gt;area();
+</pre>
+</div>
+<p>求总面积的循环只认识 Shape，不知道也不关心具体是圆还是矩形。将来加一个 Triangle，这个循环一个字都不用改——这就是多态的价值：<b>对扩展开放，对修改封闭</b>。</p>
+<div class="viz" id="viz-vtable">
+  <p class="viz-title">C++ 虚函数调用：s-&gt;area() 到底调用了谁</p>
+  <p class="viz-hint">每个带虚函数的对象开头藏着一个指针 vptr，指向它所属类的虚函数表；调用时“对象 → 表 → 函数”查两次。</p>
+</div>
+<div class="warn" data-label="易错 · C++ 继承的三个坑">① 父类析构函数不是 virtual 时，通过父类指针 delete 子类对象只会调用父类析构，子类部分泄漏——有虚函数的基类一律写 <code>virtual ~Base() = default;</code>。② 把子类对象<b>按值</b>赋给父类变量会发生“切片”，子类部分被切掉，多态失效；多态必须通过指针或引用。③ 重写时加上 <code>override</code>，签名写错时编译器会报错，而不是悄悄变成一个新函数。</div>
+<details class="deep"><summary>Python 的方法查找与 MRO</summary><div class="body">
+<p>Python 没有虚函数表：所有方法调用都是运行时按名字查找——先找实例的 <code>__dict__</code>，再沿<b>方法解析顺序</b>（MRO）逐个找类。单继承时 MRO 就是“子类 → 父类 → … → object”；多重继承时由 C3 线性化算法确定，可以用 <code>Circle.__mro__</code> 查看。<code>super().method()</code> 调用的是 MRO 中“下一个”类的方法，而不一定是直接父类。所有 Python 方法因此天然都是“虚”的。</p>
+</div></details>
+</section>
+
+<section class="sec">
+<h2>接口：鸭子类型与抽象类</h2>
+<div class="key"><b>接口</b>是一组方法签名的约定：“能做这些事的东西”。C++ 用只含纯虚函数的抽象类表达接口，编译器检查子类是否实现完整；Python 默认靠<b>鸭子类型</b>——不检查类型，只要对象有这个方法就能用；需要明确约定时用 <code>abc.ABC</code> 或 <code>typing.Protocol</code>。</div>
+<p>“如果它走起来像鸭子、叫起来像鸭子，那它就是鸭子。”Python 的 <code>for</code> 不要求对象继承自某个“可迭代”基类，只要求它实现 <code>__iter__</code>；<code>json.dump(obj, f)</code> 不要求 f 是文件，只要求它有 <code>write</code> 方法。这让 Python 代码非常灵活。</p>
+<pre data-lang="py">
+from typing import Protocol
+
+class Writer(Protocol):              # 结构化接口：只描述“要有什么方法”
+    def write(self, text: str) -&gt; int: ...
+
+def log(w: Writer, msg: str):
+    w.write(msg + "\n")              # 文件、io.StringIO、自定义类都行
+
+from abc import ABC, abstractmethod
+class Storage(ABC):                  # 名义接口：必须继承并实现
+    @abstractmethod
+    def save(self, key, data): ...
+# Storage() 会报错：抽象类不能实例化；子类没实现 save 也不能实例化
+</pre>
+<p>两种风格的取舍：鸭子类型灵活，但错误要到运行时调用那个方法才会暴露；显式接口让约定一目了然，配合类型检查器可以在运行前发现“传错了东西”。团队合作的大型代码库倾向于后者。</p>
+</section>
+
+<section class="sec">
+<h2>泛型：模板与类型参数</h2>
+<div class="key"><b>泛型</b>让一份代码适用于多种类型。C++ <b>模板</b>是在编译时为每个用到的类型“生成”一份专门的代码，零运行时开销；Python 本身就不限制类型，<b>类型参数</b>（<code>TypeVar</code>、<code>list[T]</code>）只是写给类型检查器看的说明。</div>
+<pre data-lang="cpp">
+template &lt;typename T&gt;
+T largest(const std::vector&lt;T&gt;&amp; v) {     // T 是类型参数
+    T best = v.at(0);
+    for (const T&amp; x : v) if (best &lt; x) best = x;   // 要求 T 支持 &lt;
+    return best;
+}
+largest(std::vector&lt;int&gt;{3, 9, 2});            // 编译器生成 largest&lt;int&gt;
+largest(std::vector&lt;std::string&gt;{"b", "a"});   // 再生成 largest&lt;std::string&gt;
+</pre>
+<div class="viz" id="viz-template">
+  <p class="viz-title">模板实例化</p>
+  <p class="viz-hint">一份模板源码，编译器按实际用到的类型各生成一份机器码。std::vector&lt;int&gt;、std::map&lt;K, V&gt; 都是这样来的。</p>
+</div>
+<p>模板的代价：每种类型一份代码，可执行文件变大、编译变慢；类型不满足要求时（比如对没有 <code>&lt;</code> 的类型调用 largest），错误信息可能长达几十行。C++20 的 <b>concepts</b> 允许把要求写在签名上（<code>template &lt;std::totally_ordered T&gt;</code>），报错清楚得多。</p>
+<pre data-lang="py">
+from typing import TypeVar, Sequence
+T = TypeVar("T")
+def largest(xs: Sequence[T]) -&gt; T:   # 告诉类型检查器：返回值与元素同类型
+    return max(xs)
+</pre>
+</section>
+
+<section class="sec">
+<h2>几条实用的设计原则</h2>
+<div class="key">好的面向对象设计，目标是让<b>变化</b>只影响一小块代码。几条经验：一个类只承担一种职责；优先用组合而不是继承；依赖接口而不是具体实现；接口要小。</div>
+<h3>组合优于继承</h3>
+<p>继承表达力强，但把子类和父类紧紧绑在一起：父类的任何修改都可能影响所有子类，而且继承关系在编写时就固定了。当“变化”有多个维度时，继承会导致类的数量爆炸：</p>
+<div class="viz" id="viz-compose">
+  <p class="viz-title">两个维度的变化：继承 vs 组合</p>
+  <p class="viz-hint">通知可以按“渠道”（邮件、短信、App）和“格式”（纯文本、HTML）组合。切换两种设计，数一数需要多少个类。</p>
+</div>
+<h3>其他几条</h3>
+<table>
+  <thead><tr><th>原则</th><th>含义</th><th>反例的症状</th></tr></thead>
+  <tbody>
+    <tr><td><b>单一职责</b></td><td>一个类只有一个“修改它的理由”</td><td>一个 ReportManager 既读数据库、又算统计、又生成 PDF、又发邮件</td></tr>
+    <tr><td><b>依赖接口</b></td><td>高层代码依赖抽象（Storage），不依赖具体类（MySQLStorage）</td><td>想写单元测试，却必须先连上真的数据库</td></tr>
+    <tr><td><b>小接口</b></td><td>接口只包含使用者真正需要的方法</td><td>为了实现一个接口，不得不写一堆 <code>raise NotImplementedError</code></td></tr>
+    <tr><td><b>里氏替换</b></td><td>子类对象必须能在任何使用父类的地方正常工作</td><td>Square 继承 Rectangle，设置宽度时偷偷改了高度，依赖 Rectangle 的代码出错</td></tr>
+  </tbody>
+</table>
+<p>原则是帮助思考的工具，不是教条。对小脚本来说，一个函数比三层类结构更好。判断标准始终是：<b>当需求变化时，要改的地方是否又少又集中</b>。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>类与实例</b>类描述属性与方法；实例各有属性，共享方法。self / this 指向当前实例。</div>
+  <div><b>封装</b>隐藏数据、只经方法修改，以守住不变量；接口不变则实现可改。</div>
+  <div><b>组合</b>has-a，委托给部件；配合依赖注入，部件可替换、可单独测试。</div>
+  <div><b>继承与多态</b>is-a；通过父类接口调用时执行真实类型的方法。C++ 需 virtual，经 vptr → vtable 分派。</div>
+  <div><b>接口</b>C++ 纯虚类；Python 鸭子类型，或用 ABC / Protocol 写出约定。</div>
+  <div><b>泛型</b>C++ 模板编译期按类型生成代码；Python 类型参数只供检查器使用。</div>
+  <div><b>设计原则</b>单一职责、组合优于继承、依赖接口、小接口——目标是让变化局部化。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>为 <code>Account</code> 添加 <code>transfer(self, other, amount)</code> 方法：从自己转账到 other。要求任何一步失败时两个账户都保持原状。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="py">
+def transfer(self, other, amount):
+    if not isinstance(other, Account) or other is self:
+        raise ValueError("目标账户非法")
+    self.withdraw(amount)      # 先做可能失败的检查与扣款
+    other.deposit(amount)      # amount 已被 withdraw 验证为正，这里不会失败
+</pre>关键是顺序：所有可能失败的检查放在任何修改之前。更复杂的场景（多个步骤都可能失败）需要“事务”，「数据库系统」第 5 章专门讨论。</div></details></li>
+  <li><p>用 <code>@dataclass(order=True)</code> 定义 <code>Student(name, score)</code>，使 <code>sorted(students)</code> 按分数排序、同分按名字排序。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="py">
+from dataclasses import dataclass
+@dataclass(order=True)
+class Student:
+    score: int          # order=True 按字段声明顺序比较，所以把 score 放在前面
+    name: str
+</pre>也可以保持字段顺序不变，排序时写 <code>sorted(students, key=lambda s: (s.score, s.name))</code>——这通常更清晰，因为“怎样排序”是使用方的决定。</div></details></li>
+  <li><p>下面的 C++ 代码输出什么？为什么？怎样修改才能输出 “Circle”？<pre data-lang="cpp">
+struct Shape { std::string name() const { return "Shape"; } };
+struct Circle : Shape { std::string name() const { return "Circle"; } };
+void show(const Shape&amp; s) { std::cout &lt;&lt; s.name(); }
+show(Circle{});
+</pre><span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>输出 “Shape”。name 不是 virtual，调用在编译时按参数的静态类型 Shape 决定。在 Shape 中声明 <code>virtual std::string name() const</code>（Circle 中加 <code>override</code>），调用就会在运行时经虚函数表分派到 Circle::name。</div></details></li>
+  <li><p>写一个 C++ 类模板 <code>Stack&lt;T&gt;</code>，内部用 <code>std::vector&lt;T&gt;</code>，提供 push、pop、top、empty。pop 一个空栈时应该怎样处理？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="cpp">
+template &lt;typename T&gt;
+class Stack {
+public:
+    void push(T x) { data_.push_back(std::move(x)); }
+    void pop() {
+        if (data_.empty()) throw std::out_of_range("pop on empty stack");
+        data_.pop_back();
+    }
+    const T&amp; top() const {
+        if (data_.empty()) throw std::out_of_range("top on empty stack");
+        return data_.back();
+    }
+    bool empty() const { return data_.empty(); }
+private:
+    std::vector&lt;T&gt; data_;
+};
+</pre>空栈 pop 违反了前置条件。可以抛异常（如上），也可以返回 <code>std::optional&lt;T&gt;</code> 表示“可能没有”。不应该什么都不做——那会把错误悄悄吞掉。注意这个类没有写析构、拷贝、移动函数（Rule of Zero），全部由 vector 自动处理。</div></details></li>
+  <li><p>设计一个“支付”模块：支持信用卡、微信、支付宝三种支付方式，将来还会增加。订单类在结账时要调用支付。画出类之间的关系，说明怎样做到“新增支付方式时不修改订单类”。<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>定义接口 <code>PaymentMethod</code>，只有一个方法 <code>pay(amount) -&gt; Receipt</code>；三种支付方式各自实现它。<code>Order</code> 通过组合持有（或在结账时接收）一个 PaymentMethod，只调用接口方法，不出现任何 <code>if type == "wechat"</code> 的分支。新增方式时只需新写一个实现类，在创建订单的地方（通常是程序入口或工厂函数）选择它。这同时运用了多态、依赖接口和依赖注入；测试 Order 时可以传入一个记录调用的假支付对象。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/book_class.py">book_class.py</a> / <a href="代码示例/book_class.cpp">book_class.cpp</a> <span class="muted">— 类、封装与不变量</span></li>
+  <li><a href="代码示例/composition.py">composition.py</a>、<a href="代码示例/python_inheritance.py">python_inheritance.py</a> <span class="muted">— 组合与继承</span></li>
+  <li><a href="代码示例/polymorphism.cpp">polymorphism.cpp</a>、<a href="代码示例/templates.cpp">templates.cpp</a> <span class="muted">— 虚函数与模板</span></li>
+  <li><a href="代码示例/operators.py">operators.py</a>、<a href="代码示例/optional.cpp">optional.cpp</a> <span class="muted">— 特殊方法与 std::optional</span></li>
+  <li><a href="代码示例/library_project.py">library_project.py</a> / <a href="代码示例/library_project.cpp">library_project.cpp</a> <span class="muted">— 综合项目：一个小型图书馆系统</span></li>
+  <li><b>教材</b> <span class="muted">— 《Think Python》第 15–18 章；《C++ 程序设计原理与实践》第 9、14 章；《设计模式》（GoF）引言部分。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 200,
+    nodes: [
+      { s: 1, x: 80, y: 100, t: "类与实例", w: 120 },
+      { s: 2, x: 240, y: 45, t: "封装与不变量", w: 130 },
+      { s: 3, x: 240, y: 155, t: "组合 has-a", w: 130 },
+      { s: 4, x: 420, y: 45, t: "继承与多态 is-a", w: 150 },
+      { s: 5, x: 420, y: 155, t: "接口", w: 130 },
+      { s: 6, x: 610, y: 100, t: "泛型与模板", w: 130 },
+      { s: 7, x: 790, y: 100, t: "设计原则", w: 120, cls: "accent" }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 1, b: 3 }, { a: 2, b: 4 }, { a: 4, b: 5, label: "抽出约定", lx: 38, ly: 0 }, { a: 3, b: 5 }, { a: 5, b: 6, label: "另一种复用" }, { a: 4, b: 7 }, { a: 6, b: 7 }, { a: 3, b: 7, dash: true, curve: 30 }]
+  });
+
+  /* 5.1 类与实例 */
+  V.diagram("#viz-class", { w: 760, h: 250,
+    nodes: [
+      { id: "cls", x: 380, y: 60, w: 260, h: 80, label: "类 Account", sub: "方法：__init__ · deposit · balance", cls: "violet" },
+      { id: "a", x: 170, y: 190, w: 220, h: 70, label: "实例 a", sub: "owner='Ann'  _balance=100", cls: "info" },
+      { id: "b", x: 590, y: 190, w: 220, h: 70, label: "实例 b", sub: "owner='Bob'  _balance=30", cls: "info" },
+      { id: "t", shape: "text", x: 380, y: 200, label: "a.deposit(50)\n① 实例 a 里没有 deposit\n② 去类 Account 里找到\n③ 以 self=a 调用", labelCls: "sm" }
+    ],
+    edges: [{ a: "a", b: "cls", label: "属于", lx: -24 }, { a: "b", b: "cls", label: "属于", lx: 24 }]
+  });
+
+  /* 5.4 虚函数表 */
+  (function () {
+    const host = V.$("#viz-vtable");
+    const svg = V.svg(host, 780, 290);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const steps = [
+      { k: null, phase: 0, text: "shapes 里存的是两个 <code>Shape*</code>（unique_ptr）。编译器只知道它们指向“某种 Shape”。" },
+      { k: 0, phase: 1, text: "循环第 1 轮：s 指向第一个对象。调用 s-&gt;area() 时，先读对象开头的 <b>vptr</b>。" },
+      { k: 0, phase: 2, text: "vptr 指向 <b>Circle 的虚函数表</b>，表中 area 一项存着 Circle::area 的地址。" },
+      { k: 0, phase: 3, text: "跳到 <b>Circle::area</b> 执行，返回 3.14159。" },
+      { k: 1, phase: 1, text: "第 2 轮：同一行代码 s-&gt;area()，读到的 vptr 不同——这个对象是 Rect。" },
+      { k: 1, phase: 2, text: "vptr 指向 <b>Rect 的虚函数表</b>。" },
+      { k: 1, phase: 3, text: "执行 <b>Rect::area</b>，返回 6。同一个调用点，根据对象实际类型执行了不同函数——这就是运行时多态。" }
+    ];
+    V.stepper(host, { steps, auto: 1300, render(s) {
+      V.clear(svg);
+      V.text(svg, 70, 16, "shapes（vector）", "xs b mute");
+      [0, 1].forEach(i => { V.box(svg, 20, 30 + i * 50, 100, 40, { label: "Shape*", cls: s.k === i ? "hl" : "fill", labelCls: "mono sm b" }); });
+      const objs = [{ y: 20, name: "Circle 对象", f: "r = 1" }, { y: 160, name: "Rect 对象", f: "w = 2, h = 3" }];
+      objs.forEach((o, i) => {
+        V.text(svg, 270, o.y + 6, o.name, "xs b mute");
+        V.rect(svg, 200, o.y + 14, 140, 34, s.k === i && s.phase >= 1 ? "hl" : "info", 5);
+        V.text(svg, 270, o.y + 31, "vptr", "mono sm b");
+        V.rect(svg, 200, o.y + 48, 140, 34, "info", 5);
+        V.text(svg, 270, o.y + 65, o.f, "mono sm");
+        V.arrow(svg, 122, 50 + i * 50, 198, o.y + 31, { cls: s.k === i ? "hl" : "" });
+      });
+      const tables = [{ y: 20, name: "Circle 的 vtable", fn: "&Circle::area" }, { y: 160, name: "Rect 的 vtable", fn: "&Rect::area" }];
+      tables.forEach((t, i) => {
+        V.text(svg, 490, t.y + 6, t.name, "xs b mute");
+        V.rect(svg, 420, t.y + 14, 140, 34, s.k === i && s.phase >= 2 ? "hl" : "violet", 5); V.text(svg, 490, t.y + 31, "area → " + t.fn, "mono xs b");
+        V.rect(svg, 420, t.y + 48, 140, 34, "violet", 5); V.text(svg, 490, t.y + 65, "~Shape → …", "mono sm");
+        V.arrow(svg, 342, t.y + 31, 418, t.y + 31, { cls: s.k === i && s.phase >= 1 ? "hl" : "" });
+        V.box(svg, 620, t.y + 14, 140, 50, { label: t.fn.slice(1) + "()", sub: i === 0 ? "π·r²" : "w·h", cls: s.k === i && s.phase >= 3 ? "ok" : "fill", labelCls: "mono sm b" });
+        V.arrow(svg, 562, t.y + 31, 618, t.y + 36, { cls: s.k === i && s.phase >= 2 ? "hl" : "" });
+      });
+      V.text(svg, 390, 280, "所有 Circle 对象共享同一张 Circle vtable；每个对象只多一个指针的开销。", "xs mute");
+    } });
+  })();
+
+  /* 5.6 模板实例化 */
+  V.diagram("#viz-template", { w: 760, h: 220,
+    nodes: [
+      { id: "tpl", x: 120, y: 110, w: 190, h: 70, label: "template<typename T>", sub: "T largest(vector<T>)", cls: "violet", labelCls: "mono sm b" },
+      { id: "c", x: 360, y: 110, w: 120, h: 50, label: "编译器", sub: "替换 T", cls: "accent" },
+      { id: "i1", x: 610, y: 40, w: 230, h: 46, label: "largest<int>", sub: "int 比较 → 整数指令", cls: "ok", labelCls: "mono b" },
+      { id: "i2", x: 610, y: 110, w: 230, h: 46, label: "largest<double>", sub: "浮点比较指令", cls: "ok", labelCls: "mono b" },
+      { id: "i3", x: 610, y: 180, w: 230, h: 46, label: "largest<std::string>", sub: "调用 string 的 operator<", cls: "ok", labelCls: "mono b" }
+    ],
+    edges: [{ a: "tpl", b: "c" }, { a: "c", b: "i1" }, { a: "c", b: "i2" }, { a: "c", b: "i3" }]
+  });
+
+  /* 5.7 继承 vs 组合 */
+  (function () {
+    const host = V.$("#viz-compose");
+    const row = V.controls(host);
+    host.insertBefore(row, host.querySelector(".viz-hint").nextSibling);
+    const stage = V.h("div", {});
+    host.insertBefore(stage, row.nextSibling);
+    const txt = V.stepText(host);
+    function show(k) {
+      V.clear(stage);
+      if (k === "inh") {
+        const leaves = ["EmailText", "EmailHtml", "SmsText", "SmsHtml", "AppText", "AppHtml"];
+        const nodes = [{ id: "N", x: 380, y: 30, w: 140, h: 40, label: "Notifier", cls: "violet" },
+          { id: "E", x: 130, y: 110, w: 130, h: 40, label: "EmailNotifier" }, { id: "S", x: 380, y: 110, w: 130, h: 40, label: "SmsNotifier" }, { id: "A", x: 630, y: 110, w: 130, h: 40, label: "AppNotifier" }];
+        leaves.forEach((l, i) => nodes.push({ id: l, x: 65 + i * 126, y: 200, w: 116, h: 38, label: l, cls: "bad", labelCls: "sm b mono" }));
+        const edges = [{ a: "E", b: "N" }, { a: "S", b: "N" }, { a: "A", b: "N" }];
+        leaves.forEach((l, i) => edges.push({ a: l, b: ["E", "S", "A"][Math.floor(i / 2)] }));
+        V.diagram(stage, { w: 780, h: 240, nodes, edges });
+        txt.innerHTML = "<b>继承：</b>渠道 3 种 × 格式 2 种 = <b>6 个叶子类</b>（共 10 个类），每个叶子都要重复写一遍格式化代码。再加一种格式（Markdown）就要再加 3 个类；渠道和格式在编写时就被焊死在一起。";
+      } else {
+        V.diagram(stage, { w: 780, h: 240, nodes: [
+          { id: "N", x: 390, y: 120, w: 160, h: 60, label: "Notifier", sub: "channel + formatter", cls: "accent" },
+          { id: "C", x: 130, y: 50, w: 130, h: 40, label: "Channel", cls: "violet" }, { id: "F", x: 650, y: 50, w: 130, h: 40, label: "Formatter", cls: "violet" },
+          { id: "c1", x: 60, y: 190, w: 90, h: 36, label: "Email", cls: "ok" }, { id: "c2", x: 160, y: 190, w: 80, h: 36, label: "Sms", cls: "ok" }, { id: "c3", x: 250, y: 190, w: 80, h: 36, label: "App", cls: "ok" },
+          { id: "f1", x: 600, y: 190, w: 90, h: 36, label: "Text", cls: "ok" }, { id: "f2", x: 700, y: 190, w: 90, h: 36, label: "Html", cls: "ok" }],
+          edges: [{ a: "N", b: "C", label: "has-a" }, { a: "N", b: "F", label: "has-a" }, { a: "c1", b: "C" }, { a: "c2", b: "C" }, { a: "c3", b: "C" }, { a: "f1", b: "F" }, { a: "f2", b: "F" }] });
+        txt.innerHTML = "<b>组合：</b>Notifier 持有一个 Channel 和一个 Formatter，两个维度各自独立扩展：3 + 2 = <b>5 个实现类</b>。加一种格式只需加 1 个类，而且运行时可以任意搭配：<code>Notifier(Sms(), Html())</code>。";
+      }
+    }
+    V.seg(row, [["inh", "用继承"], ["comp", "用组合"]], "inh", show);
+    show("inh");
+  })();
+});
+</script>
+</body>
+</html>

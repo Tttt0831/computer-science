@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>工程实践 · 总览</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="assets/cs.css">
+</head>
+<body data-page="home">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">工程实践 · 7 门课 · 20 章 · 1 个试验台</p>
+  <h1>从“能跑”到“能交付”</h1>
+  <p class="lead">会写训练循环、能在自己电脑上跑出结果，只是第一步。真正的项目里，代码在远程服务器上跑，好几个人一起改，数据会变，实验要能复现，训练要跑好几周，上线以后要有人看着。这门课讲的就是这些“模型以外”的功夫：每章从一个最简单的做法开始，看它在哪里出问题，再一样一样加上工程手段，每一步都有能在本机运行的代码和实测的数字。</p>
+</header>
+
+<h2 id="life">全景：一个模型项目的一生</h2>
+<p>不管做什么模型，项目都会经过这几步，而且会循环很多轮。这门课的七门课程，就是这一圈里的七个环节。逐步播放，看每一步出了问题会怎样、在哪门课里解决。</p>
+<div class="viz" id="viz-life">
+  <p class="viz-title">一个模型项目的一生</p>
+  <p class="viz-hint">橙色是当前环节；方框可以点击，进入对应的课程。</p>
+</div>
+
+<h2 id="courses">七门课程</h2>
+<p>前两门是工具，后面每一步都要用；中间四门对应模型的一生；最后一门把它们串成一个完整的项目。</p>
+<div class="course-grid" id="course-grid"></div>
+
+<h2 id="route">学习路线</h2>
+<p>箭头表示“先学 A 会让 B 更容易”。实线是强依赖，虚线是有帮助但不必须。灰色虚框是本站的另外两个板块。</p>
+<div class="viz" id="viz-route">
+  <p class="viz-title">课程之间的依赖</p>
+  <p class="viz-hint">点击方框可直接进入。</p>
+</div>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>会写 Python。数据工程以后的课程用到 PyTorch 的训练循环（<a href="../02-PyTorch入门到进阶/index.html">PyTorch 入门到进阶</a>的阶段 01–03）；命令行和部署两门课会用到操作系统的进程、文件和计算机网络的 HTTP（<a href="../01-计算机科学基础/index.html">计算机科学基础</a>）。</p></div>
+  <div><h4>运行环境</h4><p>全部代码在一台 Windows 笔记本上运行并记录了输出：Python 脚本用站点根目录的 <code>.venv-pytorch</code>，Shell 脚本用 Git for Windows 自带的 Bash。需要 Linux 才有的行为（信号、权限）书里会单独说明。见<a href="resources.html">工具与资源</a>。</p></div>
+  <div><h4>怎样读</h4><p>每章从一个<b>核心问题</b>开始。每一节先看最简单的做法，<b>先预测</b>它会在哪里出问题，再看实测结果和交互图。工程上的大部分规矩都是某次事故换来的，记住“它防的是什么”比记住命令更重要。</p></div>
+</div>
+
+<h2 id="extras">配套资源</h2>
+<ul class="resources">
+  <li><a href="resources.html">工具与资源</a> <span class="muted">— 运行环境、全部配套代码一览、推荐的书、文档和公开课。</span></li>
+  <li><a href="07-项目实践/lab.html">试验台：从脚本到系统</a> <span class="muted">— 一个课程段落分类器，从 30 行的脚本开始，七个版本后成为一个小系统。</span></li>
+  <li><a href="../02-PyTorch入门到进阶/index.html">PyTorch 入门到进阶</a> <span class="muted">— 训练、性能、分布式和推理的技术本身；本课程讲怎样把它们用在真实的项目里。</span></li>
+</ul>
+
+</main>
+<script src="assets/courses.js"></script>
+<script src="assets/cs.js"></script>
+<script src="assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const C = CS_COURSES;
+  const ci = id => C[+id - 1].dir + "/index.html";
+
+  /* 一个模型项目的一生 */
+  (function () {
+    const host = V.$("#viz-life");
+    const N = [
+      { id: "01", x: 110, y: 70, w: 170, h: 58, label: "登录服务器、跑起来", sub: "01 命令行与 Linux", href: ci("01") },
+      { id: "02", x: 330, y: 70, w: 170, h: 58, label: "建仓库、开分支", sub: "02 Git 与协作", href: ci("02") },
+      { id: "03", x: 550, y: 70, w: 170, h: 58, label: "收集、清洗、划分数据", sub: "03 数据工程", href: ci("03") },
+      { id: "04", x: 770, y: 70, w: 170, h: 58, label: "定指标、做实验", sub: "04 实验管理与评测", href: ci("04") },
+      { id: "05", x: 770, y: 215, w: 170, h: 58, label: "放大训练", sub: "05 训练规模化", href: ci("05") },
+      { id: "06", x: 550, y: 215, w: 170, h: 58, label: "发布、监控、回滚", sub: "06 部署与运维", href: ci("06") },
+      { id: "07", x: 330, y: 215, w: 170, h: 58, label: "复盘、下一轮", sub: "07 项目实践", href: ci("07") },
+      { id: "lab", x: 110, y: 215, w: 170, h: 58, label: "试验台：从脚本到系统", sub: "在小项目里走一遍", href: "07-项目实践/lab.html", cls: "ghost" }
+    ];
+    const E = [
+      { a: "01", b: "02" }, { a: "02", b: "03" }, { a: "03", b: "04" }, { a: "04", b: "05" },
+      { a: "05", b: "06" }, { a: "06", b: "07" }, { a: "07", b: "03", dash: true, label: "新数据、新问题", lx: -40 }, { a: "07", b: "lab", dash: true }
+    ];
+    const D = V.diagram(host, { w: 880, h: 290, nodes: N, edges: E });
+    const steps = [
+      { on: ["01"], text: "<b>在服务器上工作</b>。GPU 在机房里，没有图形界面，只有一个终端。要会组合命令、看进程和显卡、关掉终端程序还在跑；写的脚本出错要立刻停下，重跑不会把结果弄乱。" },
+      { on: ["02"], text: "<b>代码有版本</b>。每个改动在自己的分支上做，有说明、有评审，测试自动跑过才合并。出了问题能找到是哪一次提交引入的，并且能退回去。" },
+      { on: ["03"], text: "<b>数据</b>。存成什么格式，怎样找出缺失、异常和重复，训练集和测试集怎样分才不会泄漏答案，以及每一版数据都有一个指纹，知道模型是用哪一版训练的。" },
+      { on: ["04"], text: "<b>实验</b>。先定指标和基线；比较两个方法要跑多个种子、给出置信区间；每次实验自动记下代码版本、数据版本、配置和结果，再按切片看模型错在哪里。" },
+      { on: ["05"], text: "<b>放大</b>。很多人共用一批 GPU，要排队；训练几周，机器一定会坏，要能从检查点分毫不差地接着跑；放大之前，先用小实验和规模定律算一算值不值。" },
+      { on: ["06"], text: "<b>上线</b>。把环境打包，先放一小部分流量给新版本（金丝雀），看着延迟和错误率，出问题马上回滚；负载高了要能保护自己，不至于整个垮掉。" },
+      { on: ["07", "03"], text: "<b>复盘，进入下一轮</b>。线上会出现新的数据和新的错误，它们回到数据和实验那一步。项目实践这门课把整个一圈在一个小项目里走一遍。" }
+    ];
+    V.stepper(host, { steps, auto: 2800, render(st) { Object.keys(D.nodes).forEach(id => D.set(id, st.on.includes(id) ? "hl" : null)); } });
+  })();
+
+  /* 学习路线 */
+  (function () {
+    const host = V.$("#viz-route");
+    const pos = { "01": [270, 84], "02": [450, 84], "03": [270, 236], "04": [450, 236], "05": [630, 236], "06": [810, 236], "07": [720, 84] };
+    const N = C.map(c => ({ id: c.id, x: pos[c.id][0], y: pos[c.id][1], w: 150, h: 58, label: c.id + " " + c.short, sub: c.layer, href: c.dir + "/index.html", cls: c.id === "07" ? "accent" : "" }));
+    N.push({ id: "cs", x: 90, y: 84, w: 150, h: 58, label: "计算机科学基础", sub: "操作系统 · 网络", href: "../01-计算机科学基础/index.html", cls: "ghost" });
+    N.push({ id: "pt", x: 90, y: 236, w: 150, h: 58, label: "PyTorch", sub: "训练循环", href: "../02-PyTorch入门到进阶/index.html", cls: "ghost" });
+    V.diagram(host, { w: 900, h: 296, nodes: N,
+      groups: [{ x: 185, y: 24, w: 360, h: 100, label: "工具：后面每门课都要用" }, { x: 185, y: 176, w: 710, h: 100, label: "一个模型的一生" }],
+      edges: [{ a: "cs", b: "01" }, { a: "01", b: "02" }, { a: "02", b: "07" }, { a: "pt", b: "03", dash: true },
+        { a: "03", b: "04" }, { a: "04", b: "05", dash: true }, { a: "05", b: "06", dash: true }, { a: "06", b: "07" }] });
+  })();
+});
+</script>
+</body>
+</html>

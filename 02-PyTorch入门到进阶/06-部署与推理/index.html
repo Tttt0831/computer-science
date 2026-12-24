@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>部署与推理 · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="06">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">阶段 06 · 落地</p>
+  <h1>部署与推理</h1>
+  <p class="lead">前五个阶段都在训练。模型训练好以后，要交给别人用：别的程序在另一台机器上随时、并发地调用它，还希望每次都快、占的显存少。这一阶段先把一个小 CNN 做成能接受并发请求的服务；再让模型变小（量化、剪枝、蒸馏）；最后看大语言模型的推理：一次只生成一个词元，时间和显存分别花在了哪里，推理引擎又是怎样一样一样省下来的。</p>
+</header>
+
+<h2 id="map">阶段地图</h2>
+<p>三章各管一件事：第 1 章是“怎样交付和调用”，第 2 章是“怎样让模型变小”，第 3 章是“大语言模型推理有什么特别”。第 1 章的动态批处理到了第 3 章变成连续批处理；第 2 章的量化在第 3 章的显存账本里换来更多的请求；第 3 章的分页 KV 缓存，用的就是操作系统里虚拟内存和页表的办法。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">从一个小 CNN 服务，到大模型推理引擎</p>
+  <p class="viz-hint">点击方框进入对应章节；“虚拟内存实验台”在计算机科学基础的操作系统课程里。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>阶段 04 的 FashionMNIST 小 CNN 和第 3 章的字符级小 GPT：本阶段要交付、要压缩、要加速的就是它们。阶段 05 的显存带宽、屋顶线模型和核函数启动开销会在第 3 章反复用到。第 3 章的分页缓存需要知道页表是什么，可以先玩一下<a href="../../01-计算机科学基础/04-操作系统/lab.html">虚拟内存实验台</a>。</p></div>
+  <div><h4>学习环境</h4><p>第 3 章和前两章里测 GPU 用时、显存的部分需要一块 NVIDIA GPU，数字都来自一块 4 GB 的 RTX 3050 笔记本显卡。本机没有的大卡、放不下的大模型（Llama 7B、70B）用公开配置和厂商规格计算，书里标明了哪些是算的。</p></div>
+  <div><h4>学习方法</h4><p>部署和推理的大部分取舍都是“延迟、吞吐、显存、精度”四个数之间的交换。每看到一种做法，先问它拿哪个数换了哪个数，再运行脚本看换得值不值。有几处实测结果和常见说法不一样（比如 KV 缓存在本机只快 1.6 倍），书里照实写出来，并解释了原因。</p></div>
+</div>
+
+<h2 id="code">配套代码</h2>
+<p>都在本阶段的 <a href="代码示例/">代码示例/</a> 目录下，在命令行里运行（例如 <code>python kv_cache.py</code>）。大部分脚本加上 <code style="white-space:nowrap">--json data.json</code> 会把网页可视化用的数据另存一份。GPU 上的计时每次都会有小的波动。</p>
+<table>
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="代码示例/common.py">common.py</a></td><td>—</td><td>本阶段的公用部分：FashionMNIST 小 CNN（第一次用到时训练 3 个 epoch），读取阶段 04 的小 GPT</td></tr>
+    <tr><td><a href="代码示例/infer_modes.py">infer_modes.py</a></td><td>1</td><td>train() 与 eval()；no_grad 和 inference_mode 省下的显存；批次大小与延迟、吞吐</td></tr>
+    <tr><td><a href="代码示例/export_demo.py">export_demo.py</a></td><td>1</td><td>检查点里有什么、缺什么；预处理不一致的后果；torch.export 导出并在另一个进程里加载</td></tr>
+    <tr><td><a href="代码示例/serve_demo.py">serve_demo.py</a></td><td>1</td><td>只用标准库的推理服务：请求线程 + 批处理线程；不拼批与动态批处理的吞吐和延迟</td></tr>
+    <tr><td><a href="代码示例/monitor_demo.py">monitor_demo.py</a></td><td>1</td><td>输入悄悄变了：五种变换下，准确率和几个不需要标签的监控指标</td></tr>
+    <tr><td><a href="代码示例/quant_basics.py">quant_basics.py</a></td><td>2</td><td>手算 4 位量化；位数、粒度、离群值、非对称量化，都在小 GPT 的真实权重上做</td></tr>
+    <tr><td><a href="代码示例/ptq_gpt.py">ptq_gpt.py</a></td><td>2</td><td>训练后量化小 GPT：验证损失和生成的文字；CPU 上真正的 INT8 动态量化</td></tr>
+    <tr><td><a href="代码示例/qat_demo.py">qat_demo.py</a></td><td>2</td><td>同一个 MLP 量化到 8、4、3、2 位：训练后量化、多训练的对照、量化感知训练</td></tr>
+    <tr><td><a href="代码示例/prune_demo.py">prune_demo.py</a></td><td>2</td><td>非结构化剪枝与再训练；结构化剪枝；90% 是零的矩阵为什么不变快</td></tr>
+    <tr><td><a href="代码示例/distill_demo.py">distill_demo.py</a></td><td>2</td><td>软标签与温度；只有 1000 张有标签时的蒸馏；标签充足时蒸馏还有没有用</td></tr>
+    <tr><td><a href="代码示例/llm_infer.py">llm_infer.py</a></td><td>3</td><td>第 3 章的小推理引擎：KV 缓存、带缓存的前向、静态形状的解码一步、CUDA Graph</td></tr>
+    <tr><td><a href="代码示例/kv_cache.py">kv_cache.py</a></td><td>3</td><td>一步一步生成；不用缓存和用缓存各算多少个位置；结果是否一样；GPT-2 small 大小的用时</td></tr>
+    <tr><td><a href="代码示例/prefill_decode.py">prefill_decode.py</a></td><td>3</td><td>预填充的算力利用率；解码一步的时间花在哪里；拼批和上下文长度的影响</td></tr>
+    <tr><td><a href="代码示例/llm_memory.py">llm_memory.py</a></td><td>3</td><td>每个词元的 KV 缓存；公式与实际分配；24 GB、80 GB 的卡能放多少请求；解码一步的下限</td></tr>
+    <tr><td><a href="代码示例/batching_llm.py">batching_llm.py</a></td><td>3</td><td>64 个请求在 GPU 上真的跑：一个一个来、静态批处理、连续批处理</td></tr>
+    <tr><td><a href="代码示例/paged_kv.py">paged_kv.py</a></td><td>3</td><td>连续预留与分页分配的浪费；用块表实现分页缓存；共享前缀</td></tr>
+  </tbody>
+</table>
+
+<h2 id="extras">学完之后</h2>
+<p>到这里，PyTorch 这条线从头走到了尾：阶段 01 用几行 Python 拟合一条直线，阶段 06 给一个 GPT 装上了 KV 缓存、连续批处理和分页缓存，这正是 vLLM、SGLang 这类推理引擎的骨架。第 3 章的连续批处理把槽位利用率从 32% 提到 72%，分页缓存让同一块显存能放的请求从 32 个变成 157 个；这两个数字背后的办法，在操作系统课里都见过：调度和分页。</p>
+<p>接下来可以去<a href="../../03-工程实践/index.html">工程实践</a>：实验管理、测试、数据工程、上线和运维，把这里的单机脚本变成一个团队可以长期维护的系统。想看的论文和文档都整理在<a href="../resources.html">环境与资源</a>里。</p>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ch = n => "chapter-0" + n + ".html";
+  V.diagram("#course-map", { w: 880, h: 300,
+    nodes: [
+      { id: "p", x: 85, y: 150, w: 140, h: 60, label: "阶段 04 · 05", sub: "小 GPT · 带宽", cls: "ghost" },
+      { id: "c1", x: 300, y: 62, w: 220, h: 66, label: "1 导出与服务", sub: "eval · torch.export · 动态批处理", href: ch(1), cls: "accent" },
+      { id: "c2", x: 300, y: 238, w: 220, h: 66, label: "2 量化与模型压缩", sub: "INT8 / INT4 · QAT · 剪枝 · 蒸馏", href: ch(2), cls: "accent" },
+      { id: "c3", x: 580, y: 150, w: 220, h: 66, label: "3 大模型推理", sub: "KV 缓存 · 连续批处理 · 分页", href: ch(3), cls: "accent" },
+      { id: "vm", x: 580, y: 260, w: 200, h: 54, label: "虚拟内存实验台", sub: "操作系统 · 页表", href: "../../01-计算机科学基础/04-操作系统/lab.html" },
+      { id: "n", x: 800, y: 150, w: 120, h: 60, label: "工程实践", sub: "上线与运维", cls: "ghost" }
+    ],
+    edges: [
+      { a: "p", b: "c1" }, { a: "p", b: "c2" },
+      { a: "c1", b: "c3", label: "拼批" }, { a: "c2", b: "c3", label: "量化" },
+      { a: "vm", b: "c3", dash: true }, { a: "c3", b: "n", dash: true }
+    ]
+  });
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Git 与协作 · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="02">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">课程 02 · 工具</p>
+  <h1>Git 与协作</h1>
+  <p class="lead">大多数人学 Git 是背命令：add、commit、push，出了问题就上网搜一条照着敲。这门课反过来，先从零写一个一百多行的迷你 Git，看清它在 .git 里到底存了什么：用内容的哈希当名字的对象、记下一整个目录的树、指向父提交的提交，还有只是一个文件的分支。弄清这些，合并、变基、reset 这些命令做了什么就不用背了。最后把视角从一个人换到一个团队：推送、评审、测试和持续集成，怎样让很多人同时改同一个项目而不把它弄坏。页面上每一段输出都是脚本真实运行的结果，作者和时间固定，你自己运行得到的哈希也一模一样。</p>
+</header>
+
+<h2 id="map">课程地图</h2>
+<p>第 1 章讲 Git 存了什么：对象、树、提交和指针，最后用它们拼出一个能被真 git 读懂的迷你 Git。第 2 章在这个数据模型上讲操作：提交连成一张图，合并就是在图上找共同祖先，变基是把提交搬到新的起点，撤销是移动指针。第 3 章讲多人协作：远程仓库、提交说明、代码评审，以及让机器替人检查的测试和持续集成。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">从一个文件的哈希到一个团队的流程</p>
+  <p class="viz-hint">点击方框进入对应章节；虚线框是相关的其他课程。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="build">从零写的小工具</h2>
+<p>每一章都有一两个从零写的小程序，只用 Python 标准库。它们都先做最简单能跑的版本，再一步步加功能，最后和真正的工具对照，确认做对了。读懂这几个程序，比记住一百条命令更管用。</p>
+<table>
+  <thead><tr><th>程序</th><th>章</th><th>做什么</th><th>怎样确认它是对的</th></tr></thead>
+  <tbody>
+    <tr><td><a href="代码示例/mini_git.py">mini_git.py</a></td><td>1</td><td>分五步写出 Git 的核心：对象库 → 树 → 提交 → 分支和 HEAD → 历史与检出，163 行</td><td>它写出的 .git 目录交给真 git 读：<code>git log</code>、<code>git fsck</code> 都通过，哈希和 git 自己算的一样</td></tr>
+    <tr><td><a href="代码示例/merge3.py">merge3.py</a></td><td>2</td><td>三方合并：先找三个版本里都没变的“锚”，再逐段决定取哪一边，两边都改了就是冲突</td><td>7 个例子和 <code>git merge-file</code> 的输出逐字节比较，7 个全部相同</td></tr>
+    <tr><td><a href="代码示例/testing/minicov.py">testing/minicov.py</a></td><td>3</td><td>行覆盖率：用 <code>sys.settrace</code> 记下测试运行时执行过哪些行</td><td>三套测试的覆盖率 79%、100%、100%；第一套没执行到的，正是 raise、break 和 drop_last 分支那三行</td></tr>
+    <tr><td><a href="代码示例/testing/mutate.py">testing/mutate.py</a></td><td>3</td><td>变异测试：用 ast 把代码改坏一处，看测试能不能发现</td><td>同一套测试重复运行结果完全一样；“马虎”的测试覆盖率 100%，变异得分只有 27%</td></tr>
+    <tr><td><a href="代码示例/mini_ci.py">mini_ci.py</a></td><td>3</td><td>持续集成：把一个提交导出到干净的临时目录，依次跑语法检查和单元测试</td><td>重现“两个分支各自是绿的，合起来是红的”语义冲突</td></tr>
+  </tbody>
+</table>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>会写简单的 Python 程序，会在终端里运行命令（不熟的话先看<a href="../01-命令行与Linux/index.html">命令行与 Linux</a> 第 1 章）。第 1 章用到哈希函数和树，第 2 章把提交看成一张有向无环图，<a href="../../01-计算机科学基础/02-数据结构与算法/index.html">数据结构与算法</a>课里的哈希表、树和图是很好的背景。没用过 Git 也可以从第 1 章开始。</p></div>
+  <div><h4>学习环境</h4><p>所有实验都在 Windows 的 Git Bash 里运行（git 2.55、Python 3.12），Linux 和 macOS 上同样能跑。脚本运行时用 <code>GIT_CONFIG_GLOBAL=/dev/null</code> 屏蔽你自己的 git 配置，作者固定为 Student，时间从 2026-01-05 10:00 起每个提交加一小时，所以哈希每次都一样，可以和页面逐个对照。</p></div>
+  <div><h4>学习方法</h4><p>演示脚本都在临时目录里建仓库做实验，结束时自动删掉，不会碰到你自己的仓库，可以放心多运行几次。先读页面上的输出，猜一猜改一个地方会怎样（换一个作者、改一个字、换一个合并的顺序），再改了运行一遍。每章最后的练习有一部分要动手改脚本。</p></div>
+</div>
+
+<h2 id="code">配套代码</h2>
+<p>都在本课程的 <a href="代码示例/">代码示例/</a> 目录下。shell 脚本用 <code>bash 文件名.sh</code> 运行，Python 脚本用 <code>python 文件名.py</code> 运行。带“JSON”的脚本可以多给一个文件名，把结果存下来给网页画图用，不给也能正常运行。</p>
+<table>
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="代码示例/git_storage.sh">git_storage.sh</a></td><td>1</td><td>保存 10 个版本：复制整个目录、用 git、git gc 打包以后各占多少空间</td></tr>
+    <tr><td><a href="代码示例/blob_sha.py">blob_sha.py</a></td><td>1</td><td>自己算一个文件作为 blob 对象的 SHA-1，和 <code>git hash-object</code> 对照</td></tr>
+    <tr><td><a href="代码示例/show_object.py">show_object.py</a></td><td>1</td><td>解压 .git/objects 下的一个对象，看它原本的字节</td></tr>
+    <tr><td><a href="代码示例/git_model.sh">git_model.sh</a></td><td>1</td><td>三次提交，逐个看 blob、树、提交对象，三个区域和分支文件</td></tr>
+    <tr><td><a href="代码示例/git_graph.py">git_graph.py</a></td><td>1</td><td>读出仓库里提交、树、文件对象之间的关系，存成 JSON</td></tr>
+    <tr><td><a href="代码示例/mini_git.py">mini_git.py</a></td><td>1</td><td>从零写的迷你 Git，分五步加功能</td></tr>
+    <tr><td><a href="代码示例/mini_git_demo.sh">mini_git_demo.sh</a></td><td>1</td><td>用 mini_git.py 建仓库、提交、建分支，再让真正的 git 来读它</td></tr>
+    <tr><td><a href="代码示例/git_merge.sh">git_merge.sh</a></td><td>2</td><td>提交图、快进合并、三方合并、冲突和解决冲突</td></tr>
+    <tr><td><a href="代码示例/merge3.py">merge3.py</a></td><td>2</td><td>从零写的三方合并；<code>--check</code> 和 git merge-file 逐字节比较</td></tr>
+    <tr><td><a href="代码示例/git_rebase.sh">git_rebase.sh</a></td><td>2</td><td>变基、<code>range-diff</code> 对照、把两个小提交压成一个</td></tr>
+    <tr><td><a href="代码示例/git_undo.sh">git_undo.sh</a></td><td>2</td><td>revert、三种 reset、用 reflog 找回“丢掉”的提交</td></tr>
+    <tr><td><a href="代码示例/git_bisect.sh">git_bisect.sh</a></td><td>2</td><td>在 100 个提交里用 <code>git bisect run</code> 二分查找第一个出错的提交</td></tr>
+    <tr><td><a href="代码示例/dag.py">dag.py</a></td><td>2</td><td>把提交图（提交、父提交、分支、HEAD）存成 JSON</td></tr>
+    <tr><td><a href="代码示例/git_remote.sh">git_remote.sh</a></td><td>3</td><td>用本机的裸仓库当远程：两个人克隆、推送被拒、取回、变基、推送分支</td></tr>
+    <tr><td><a href="代码示例/commit_msg_check.py">commit_msg_check.py</a></td><td>3</td><td>检查提交说明：标题是否空泛、太长、带句号，正文前有没有空行</td></tr>
+    <tr><td><a href="代码示例/git_hooks.sh">git_hooks.sh</a></td><td>3</td><td>把上面的检查装成 commit-msg 钩子，试三条提交说明</td></tr>
+    <tr><td><a href="代码示例/review_demo.sh">review_demo.sh</a></td><td>3</td><td>生成一个埋了四个问题的合并请求，练习代码评审</td></tr>
+    <tr><td><a href="代码示例/testing/batching.py">testing/batching.py</a></td><td>3</td><td>被测代码：把数据切成小批</td></tr>
+    <tr><td><a href="代码示例/testing/test_batching_v1.py">testing/test_batching_*.py</a></td><td>3</td><td>三套测试：一个例子（v1）、每行都跑到但不检查（lazy）、边界加性质测试（v2）</td></tr>
+    <tr><td><a href="代码示例/testing/minicov.py">testing/minicov.py</a></td><td>3</td><td>从零写的行覆盖率统计</td></tr>
+    <tr><td><a href="代码示例/testing/mutate.py">testing/mutate.py</a></td><td>3</td><td>从零写的变异测试</td></tr>
+    <tr><td><a href="代码示例/testing/testing_demo.sh">testing/testing_demo.sh</a></td><td>3</td><td>三套测试各自的覆盖率和变异得分</td></tr>
+    <tr><td><a href="代码示例/mini_ci.py">mini_ci.py</a></td><td>3</td><td>从零写的持续集成</td></tr>
+    <tr><td><a href="代码示例/ci_demo.sh">ci_demo.sh</a></td><td>3</td><td>语义冲突：两个分支各自通过、合起来失败，修好以后再测</td></tr>
+    <tr><td><a href="代码示例/ci.yml">ci.yml</a></td><td>3</td><td>GitHub Actions 的配置示例（不运行）</td></tr>
+    <tr><td><a href="代码示例/next_version.py">next_version.py</a></td><td>3</td><td>按约定式提交算出下一个语义化版本号，生成更新日志</td></tr>
+    <tr><td><a href="代码示例/git_release.sh">git_release.sh</a></td><td>3</td><td>打标签、<code>git describe</code>，三次发布分别升修订号、次版本号、主版本号</td></tr>
+  </tbody>
+</table>
+
+<h2 id="extras">学完之后</h2>
+<p>学完这门课，你应该能：说清楚一次 <code>git commit</code> 在 .git 里新写了哪几个对象；看着 <code>git log --graph</code> 判断一次合并会是快进还是三方合并、会不会冲突；遇到冲突时读懂冲突标记、用 diff3 格式看到共同祖先；在改坏的时候选对 revert、reset 还是 reflog；写出一条别人看得懂的提交说明，在评审里先找正确性和安全问题；知道覆盖率 100% 为什么不代表测试够了，持续集成为什么要测合并以后的代码。</p>
+<p>接下来是<a href="../03-数据工程/index.html">数据工程</a>：Git 用内容哈希给文件起名字的办法，会在“数据版本”一节用来给几十 GB 的数据集做版本管理；第 3 章的测试和持续集成，到了<a href="../06-部署与运维/index.html">部署与运维</a>会延伸成持续部署和灰度发布。</p>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ch = n => "chapter-0" + n + ".html";
+  V.diagram("#course-map", { w: 880, h: 300,
+    nodes: [
+      { id: "ds", x: 90, y: 62, w: 150, h: 60, label: "数据结构", sub: "哈希 · 树 · 图", cls: "ghost", href: "../../01-计算机科学基础/02-数据结构与算法/index.html" },
+      { id: "cli", x: 90, y: 238, w: 150, h: 60, label: "01 命令行与 Linux", sub: "脚本 · 退出码", cls: "ghost", href: "../01-命令行与Linux/index.html" },
+      { id: "c1", x: 330, y: 62, w: 240, h: 66, label: "1 Git 的数据模型", sub: "对象 · 树 · 提交 · 指针 · 迷你 Git", href: ch(1), cls: "accent" },
+      { id: "c2", x: 330, y: 238, w: 240, h: 66, label: "2 分支、合并与改写历史", sub: "三方合并 · 冲突 · 变基 · 撤销", href: ch(2), cls: "accent" },
+      { id: "c3", x: 600, y: 150, w: 220, h: 66, label: "3 协作、测试与持续集成", sub: "远程 · 评审 · 测试 · CI · 版本号", href: ch(3), cls: "accent" },
+      { id: "de", x: 810, y: 70, w: 120, h: 54, label: "03 数据工程", sub: "数据版本", cls: "ghost", href: "../03-数据工程/index.html" },
+      { id: "dp", x: 810, y: 230, w: 120, h: 54, label: "06 部署与运维", sub: "持续部署", cls: "ghost", href: "../06-部署与运维/index.html" }
+    ],
+    edges: [
+      { a: "ds", b: "c1", dash: true }, { a: "cli", b: "c2", dash: true },
+      { a: "c1", b: "c2", label: "提交图" },
+      { a: "c1", b: "c3", label: "仓库", lx: 30, ly: -4 }, { a: "c2", b: "c3", label: "分支 · 合并", lx: 50, ly: 18 },
+      { a: "c3", b: "de", dash: true }, { a: "c3", b: "dp", dash: true }
+    ]
+  });
+});
+</script>
+</body>
+</html>

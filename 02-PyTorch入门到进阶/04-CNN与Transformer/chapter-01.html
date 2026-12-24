@@ -1,0 +1,507 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 章 卷积神经网络 · CNN 与 Transformer · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="04" data-chapter="1">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">CNN 与 Transformer · 第 1 章</p>
+  <h1>卷积神经网络</h1>
+  <p class="lead">阶段 03 的全连接网络在 FashionMNIST 上停在 0.88 左右，而且把测试图片右移 2 个像素，准确率就从 0.888 掉到 0.529。这一章看卷积怎样把关于图像的两条常识写进网络结构：<b>有用的图案是局部的</b>，<b>同一个图案出现在哪里都一样</b>。最后搭一个只有 14 万参数的小 CNN：参数比那个 MLP 少，准确率 0.918，右移 4 个像素也还有 0.870。</p>
+  <p class="question"><b>核心问题</b>为什么处理图像要用卷积，而不是把像素直接接到全连接层？</p>
+  <div class="chips"><span class="chip">约 100 分钟</span><span class="chip">7 节</span><span class="chip">交互：平移测试 · 卷积一步步算 · 卷积核作用于真实图片 · 输出尺寸 · 多通道 · 感受野 · 残差连接</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>全连接处理图像的问题</h2>
+<div class="key">全连接网络把 28 × 28 的图片拉成 784 个数，每个像素都有自己专属的一组权重。这带来三个问题：<b>参数多</b>（一层 784 → 784 就要 61.5 万个参数）；<b>不知道哪些像素相邻</b>（把所有图片的像素按同一种方式打乱顺序，对它来说毫无区别）；<b>没有平移不变性</b>（同一件衣服挪几个像素，对它来说是一组全新的输入）。</div>
+<div class="viz" id="viz-shift">
+  <p class="viz-title">把图片右移几个像素</p>
+  <p class="viz-hint">拖动滑块。中间是右移后的图，第三张标出值发生变化的像素。最右边是同样参数量级的 MLP 和 CNN 在整个测试集上的准确率（数据来自 mlp_vs_cnn.py）。</p>
+</div>
+<p>右移 1 个像素，这张短靴图片就有超过一半的像素（447 个）值变了。全连接网络每个输入位置的权重是分别学的，它没法知道“第 300 号像素的值移到了第 301 号”意味着什么：右移 2 个像素，测试准确率从 0.888 掉到 0.529；右移 4 个像素只剩 0.247，比随机猜（0.1）好不了多少。训练集里的衣服都在图片正中，它从没见过偏移的样子。</p>
+<p>同样的测试，本章最后搭的 CNN 在右移 4 个像素时还有 0.870。它并不是见过偏移的图片（训练数据完全相同），而是结构本身决定了：同一个图案，出现在哪里都由同一组权重来识别。</p>
+</section>
+
+<section class="sec">
+<h2>卷积：滑动的小窗口</h2>
+<div class="key">卷积层用一个小窗口（例如 3 × 3）在图上滑动。每到一个位置，把窗口里的像素和<b>卷积核</b>的 9 个权重逐个相乘再求和，得到输出的一个值。窗口滑过整张图，处处用<b>同一个核</b>。这两点叫<b>局部连接</b>和<b>权重共享</b>：一个 3 × 3 的核只有 9 个权重，却能在图上任何位置找到同一种图案。</div>
+<div class="viz" id="viz-conv">
+  <p class="viz-title">5 × 5 输入，3 × 3 卷积核，一步一步算</p>
+  <p class="viz-hint">卷积核是一个竖直边缘检测器：窗口左边亮、右边暗时输出为正，反过来为负。数字和 conv_basics.py 一致。</p>
+</div>
+<pre data-lang="out" data-title="conv_basics.py 的输出（第 1 部分）">
+手写结果：
+ tensor([[-1.,  0., -2.],
+        [-3.,  1.,  3.],
+        [ 0.,  1.,  0.]])
+F.conv2d 结果相同： True
+左上角 = 1×1 + 2×0 + 0×(-1) + 0×1 + 1×0 + 3×(-1) + 2×1 + 0×0 + 1×(-1) = -1.0
+</pre>
+<p>把同一个操作用在真实图片上，看不同的卷积核各自“看见”了什么：</p>
+<div class="viz" id="viz-kernels">
+  <p class="viz-title">四个经典卷积核作用于一张 FashionMNIST 图片</p>
+  <p class="viz-hint">选择卷积核。右图用橙色表示正的输出、蓝色表示负的输出、浅灰表示接近 0。CNN 训练出的第一层卷积核，很多长得就像这些边缘检测器。</p>
+</div>
+<div class="note" data-label="卷积还是互相关">数学上的卷积要先把核上下左右翻转再滑动；PyTorch 的 <code>conv2d</code> 不翻转，严格说是“互相关”。对神经网络没有区别：核是学出来的，翻不翻转只是学到的数字排列不同。</div>
+</section>
+
+<section class="sec">
+<h2>填充、步长与输出尺寸</h2>
+<div class="key">输入边长 n，核大小 k，四周补 p 圈 0（<b>填充</b>），每次滑 s 格（<b>步长</b>），输出边长是 <b>⌊(n + 2p − k) / s⌋ + 1</b>。3 × 3 的核配 p = 1、s = 1，输出和输入一样大；s = 2 时尺寸减半，用来逐步缩小特征图。</div>
+<div class="viz" id="viz-size">
+  <p class="viz-title">调节 n、k、p、s，看窗口怎样排布</p>
+  <p class="viz-hint">左边虚线格是填充的 0。蓝框是第一个窗口，橙框是最后一个窗口，小圆点是每个窗口的左上角。右边是输出。</p>
+</div>
+<pre data-lang="out" data-title="conv_basics.py 的输出（第 2 部分）">
+输入 28×28，不同的核大小 k、填充 p、步长 s：
+  k=3 p=0 s=1: 公式 26，实际 (26, 26)
+  k=3 p=1 s=1: 公式 28，实际 (28, 28)
+  k=5 p=2 s=1: 公式 28，实际 (28, 28)
+  k=3 p=1 s=2: 公式 14，实际 (14, 14)
+  k=7 p=3 s=2: 公式 14，实际 (14, 14)
+  k=2 p=0 s=2: 公式 14，实际 (14, 14)
+</pre>
+<div class="tip">记住两个最常用的组合：<code>Conv2d(…, kernel_size=3, padding=1)</code> 尺寸不变；<code>stride=2</code> 尺寸减半。核大小取奇数（3、5、7），这样窗口有中心，<code>padding = k // 2</code> 就能保持尺寸。</div>
+</section>
+
+<section class="sec">
+<h2>多通道与多个卷积核</h2>
+<div class="key">彩色图有 R、G、B 三个<b>通道</b>，中间层的特征图可能有几十上百个通道。输入有 C<sub>in</sub> 个通道时，一个卷积核的形状是 C<sub>in</sub> × k × k：每个位置把所有通道的窗口一起乘加，得到<b>一个</b>数。想输出 C<sub>out</sub> 个通道，就用 C<sub>out</sub> 个这样的核。所以权重形状是 (C<sub>out</sub>, C<sub>in</sub>, k, k)，参数个数 C<sub>out</sub> · C<sub>in</sub> · k² + C<sub>out</sub>。</div>
+<div class="viz" id="viz-channels">
+  <p class="viz-title">输入通道、卷积核、输出通道</p>
+  <p class="viz-hint">调节输入通道数、输出通道数和核大小。每个输出通道对应一个“厚”的卷积核，它的厚度等于输入通道数。</p>
+</div>
+<pre data-lang="out" data-title="conv_basics.py 的输出（第 3 部分）">
+全连接 784→784：615,440 个参数
+卷积 1→1 通道，3×3：10 个参数（9 个权重 + 1 个偏置）
+卷积 3→32 通道，3×3：896 个参数 = 32 × (3 × 3 × 3) + 32，权重形状 (32, 3, 3, 3)
+</pre>
+<p>卷积层的参数量和图片大小无关：同一个 <code>Conv2d(3, 32, 3)</code> 用在 28 × 28 还是 1024 × 1024 的图上，都是 896 个参数。但计算量和图片大小成正比：每个输出位置都要做一遍乘加。</p>
+<div class="note" data-label="1 × 1 卷积">k = 1 时，卷积不看邻居，只在每个位置把 C<sub>in</sub> 个通道线性组合成 C<sub>out</sub> 个。它常用来增减通道数，相当于在每个像素上各用一次同一个全连接层。</div>
+</section>
+
+<section class="sec">
+<h2>池化与感受野</h2>
+<div class="key"><b>最大池化</b>（max pooling）把每个 2 × 2 区域缩成其中的最大值，特征图边长减半，没有参数。<b>感受野</b>是输出的一个值能“看到”的输入区域：每叠一层 3 × 3 卷积，感受野边长加 2；经过一次池化或步长 2，后面每层的增量翻倍。浅层只看局部的边缘和纹理，深层才能看到整件衣服。</div>
+<div class="viz" id="viz-rf">
+  <p class="viz-title">本章 CNN 每一层的感受野</p>
+  <p class="viz-hint">拖动滑块选择层。左边在输入图片上标出该层中心位置一个输出值的感受野；右边是逐层的感受野大小。</p>
+</div>
+<p>计算感受野只需要两个量：当前感受野边长 r，和“相邻两个输出在输入上相隔几个像素”j（起初都是 1）。经过核大小 k、步长 s 的一层：r ← r + (k − 1) · j，j ← j · s。本章 CNN 的最后一层卷积感受野是 24 × 24，接近整张图；再经过全局平均池化，分类器用到的是整张图的信息。</p>
+<div class="note" data-label="池化带来的一点不变性">2 × 2 最大池化只关心区域里的最大值在不在，不关心它在区域里的哪个角。图案挪动 1 个像素，最大值往往还在同一个区域里，输出不变。多次池化之后，网络对小幅平移就不太敏感了；最后的全局平均池化更彻底：对所有位置取平均，位置信息全部丢掉，只留下“有没有”。</div>
+</section>
+
+<section class="sec">
+<h2>残差连接</h2>
+<div class="key">网络越深，能表达的函数越多，但普通地一层层堆上去，训练反而变难：41 层的网络训练损失比 5 层的还高。这不是过拟合（训练集上就更差），叫<b>退化问题</b>。<b>残差连接</b>把块的输入直接加到输出上：y = relu(x + F(x))。每个块只需学“在输入上改多少”；什么都不改（F = 0）就是恒等映射，加深至少不会变差；梯度也能沿着加法直接传回前面的层。</div>
+<div class="viz" id="viz-res">
+  <p class="viz-title">普通块与残差块，以及三个网络的训练损失</p>
+  <p class="viz-hint">上方是两种块的结构；下方是训练损失（每 20 步平均，Adam，2 个 epoch），数据来自 residual_demo.py。所有卷积层都带 BatchNorm。</p>
+</div>
+<pre data-lang="py" data-title="residual_demo.py（节选）：两种块只差一个加号">
+class PlainBlock(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        self.a, self.b = conv_bn(c), conv_bn(c)         # 3×3 卷积 + BatchNorm
+
+    def forward(self, x):
+        return F.relu(self.b(F.relu(self.a(x))))
+
+class ResBlock(PlainBlock):
+    def forward(self, x):
+        return F.relu(x + self.b(F.relu(self.a(x))))    # 把输入 x 加回来
+</pre>
+<pre data-lang="out" data-title="residual_demo.py 的输出">
+浅层 5 层：初始第一层梯度范数 0.0926；第 100 步损失 1.117，第 900 步 0.391；测试准确率 0.8182
+普通 41 层：初始第一层梯度范数 11.3774；第 100 步损失 1.355，第 900 步 0.543；测试准确率 0.8229
+残差 41 层：初始第一层梯度范数 0.4707；第 100 步损失 0.570，第 900 步 0.335；测试准确率 0.8377
+</pre>
+<p>三个网络通道数相同（32），只是深度和有没有残差连接不同。普通 41 层训练 900 步后损失 0.543，比 5 层浅网络的 0.391 还高；改成残差连接，同样 41 层，损失降到 0.335，三者最低，而且前 100 步就降到了 0.570。只训练 2 个 epoch，测试准确率差别不大（0.818、0.823、0.838），但训练速度的差别已经很清楚。</p>
+<div class="note" data-label="梯度的大小">输出的第一列是初始化时第一层卷积的梯度范数。普通 41 层是 11.4，远大于残差网络的 0.47：带 BatchNorm 的深层普通网络在初始化时梯度会逐层放大，训练前期很不稳定。残差连接让每一块都接近恒等映射，信号和梯度的尺度都稳定得多。ResNet（2015）正是靠残差连接，第一次把上百层的网络训练好。</div>
+<div class="tip">输入输出形状不同时（例如通道数从 64 变 128、尺寸减半），加法两边对不上。这时在捷径上放一个 1 × 1、步长 2 的卷积，把 x 变成和 F(x) 一样的形状再相加。</div>
+</section>
+
+<section class="sec">
+<h2>搭一个小 CNN</h2>
+<div class="key">典型的 CNN 是“卷积 + BN + ReLU”反复堆叠，每隔几层用池化把尺寸减半、同时把通道数加倍：空间信息逐步压缩成越来越多的特征。最后用全局平均池化把每个通道缩成一个数，接一个全连接层输出类别。</div>
+<div class="viz" id="viz-arch">
+  <p class="viz-title">本章 CNN 的结构与每层形状</p>
+  <p class="viz-hint">方框的高度代表特征图的边长，宽度代表通道数（按比例缩放）。把鼠标移到方框上看参数量。</p>
+</div>
+<pre data-lang="py" data-title="mlp_vs_cnn.py（节选）">
+def block(cin, cout):
+    return [nn.Conv2d(cin, cout, 3, padding=1), nn.BatchNorm2d(cout), nn.ReLU()]
+
+def cnn():
+    return nn.Sequential(
+        *block(1, 32), *block(32, 32), nn.MaxPool2d(2),        # 28×28 → 14×14
+        *block(32, 64), *block(64, 64), nn.MaxPool2d(2),       # 14×14 → 7×7
+        *block(64, 128), nn.AdaptiveAvgPool2d(1),              # 7×7 → 1×1（全局平均池化）
+        nn.Flatten(), nn.Linear(128, 10))
+</pre>
+<pre data-lang="out" data-title="mlp_vs_cnn.py 的输出">
+CNN 逐层输出形状（输入 1 张 1×28×28 的图）：
+  Conv2d             → (32, 28, 28)   参数     320
+  Conv2d             → (32, 28, 28)   参数   9,248
+  MaxPool2d          → (32, 14, 14)   参数       0
+  Conv2d             → (64, 14, 14)   参数  18,496
+  Conv2d             → (64, 14, 14)   参数  36,928
+  MaxPool2d          → (64, 7, 7)     参数       0
+  Conv2d             → (128, 7, 7)    参数  73,856
+  AdaptiveAvgPool2d  → (128, 1, 1)    参数       0
+  Linear             → (10,)          参数   1,290
+
+MLP：参数 235,146，训练 8 个 epoch 用时 6 秒，测试准确率 0.8881
+  右移 0~4 像素后的准确率： 0.8881  0.7920  0.5289  0.3416  0.2474
+
+CNN：参数 140,778，训练 8 个 epoch 用时 55 秒，测试准确率 0.9184
+  右移 0~4 像素后的准确率： 0.9184  0.8990  0.8647  0.8559  0.8696
+</pre>
+<p>CNN 的参数（140,778）比 MLP（235,146）少 40%，测试准确率却从 0.888 提高到 0.918，平移测试更是天壤之别。代价是计算量：训练 8 个 epoch，MLP 用 6 秒，CNN 用 55 秒。参数少不代表算得少，卷积核要在每个位置都算一遍（练习 4 会算出两者相差约 93 倍）。</p>
+<div class="warn">把卷积输出接到全连接层前，要么用 <code>nn.Flatten()</code> 把 (C, H, W) 展平，要么像这里先全局平均池化。展平时全连接层的输入大小要算对：例如 64 × 7 × 7 = 3136。写错会在第一次前向时报 “mat1 and mat2 shapes cannot be multiplied”。最省事的办法是像本章脚本那样，先用一张假图片走一遍，把每层的形状打印出来。</div>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>全连接的问题</b>参数多、不知道像素相邻、没有平移不变性：右移 4 像素准确率从 0.888 掉到 0.247。</div>
+  <div><b>卷积</b>小窗口滑动、逐元素乘加；局部连接 + 权重共享，同一个核在任何位置找同一种图案。</div>
+  <div><b>输出尺寸</b>⌊(n + 2p − k) / s⌋ + 1；3 × 3 配 padding 1 尺寸不变，stride 2 减半。</div>
+  <div><b>多通道</b>权重 (C<sub>out</sub>, C<sub>in</sub>, k, k)；参数和图片大小无关，计算量和图片大小成正比。</div>
+  <div><b>池化与感受野</b>池化减半尺寸、带来少量不变性；感受野随层数增长，池化后增长加快。</div>
+  <div><b>残差连接</b>y = relu(x + F(x))；解决深层网络的退化问题，让上百层的网络能训练。</div>
+  <div><b>小 CNN</b>卷积-BN-ReLU 堆叠，池化减半尺寸、通道加倍，全局平均池化后分类：14 万参数，0.918。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>输入 32 × 32，依次经过：<code>Conv2d(k=5, p=0, s=1)</code>、<code>MaxPool2d(2)</code>、<code>Conv2d(k=3, p=1, s=2)</code>。每一步输出多大？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>(32 + 0 − 5) / 1 + 1 = 28；池化后 14；(14 + 2 − 3) / 2 向下取整为 6，再加 1 得 7。最终 7 × 7。</div></details></li>
+  <li><p><code>nn.Conv2d(64, 128, 3)</code> 有多少个参数？如果换成 <code>kernel_size=1</code> 呢？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>3 × 3：128 × 64 × 9 + 128 = 73,856（本章 CNN 最后一层卷积正是这个数）。1 × 1：128 × 64 + 128 = 8,320，只有前者的约九分之一。</div></details></li>
+  <li><p>在本章 CNN 的最后一层卷积后面，再加一层 3 × 3 卷积（padding 1），它的感受野是多大？如果在加之前再做一次 2 × 2 池化呢？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>最后一层卷积时 r = 24、j = 4。直接再加一层 3 × 3：r = 24 + 2 × 4 = 32，已经超过 28，覆盖整张图。先池化：r = 24 + 1 × 4 = 28，j = 8；再加 3 × 3 卷积：r = 28 + 2 × 8 = 44。感受野可以大于输入，超出的部分落在填充的 0 上。</div></details></li>
+  <li><p>粗略估算本章 CNN 和 MLP 处理一张图片各需要多少次乘加（只算卷积层和全连接层的权重乘法）。为什么 CNN 参数更少，训练却慢得多？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>卷积层每个输出位置、每个输出通道都要做 C<sub>in</sub> × 9 次乘加。CNN：28²×32×1×9 + 28²×32×32×9 + 14²×64×32×9 + 14²×64×64×9 + 7²×128×64×9 + 128×10 = 225,792 + 7,225,344 + 3,612,672 + 7,225,344 + 3,612,672 + 1,280 ≈ 2190 万次。MLP：784×256 + 256×128 + 128×10 = 234,752 次。CNN 约是 MLP 的 93 倍。参数只决定“要存多少个数”，计算量还取决于每个参数被用了多少次：卷积核在每个位置都要用一次。</div></details></li>
+  <li><p>如果把本章 CNN 最后的 <code>AdaptiveAvgPool2d(1)</code> 换成 <code>Flatten()</code> + <code>Linear(128 × 7 × 7, 10)</code>，参数量会怎样变化？平移测试的结果可能怎样变化？为什么？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>全连接层从 1,290 个参数变成 6272 × 10 + 10 = 62,730 个，总参数约 20 万。平移鲁棒性多半会变差：展平后，全连接层对 7 × 7 的每个位置都有单独的权重，又重新“记住了位置”；全局平均池化则对所有位置一视同仁。卷积层本身是平移<b>等变</b>的（输入移动，特征图跟着移动），要得到平移<b>不变</b>的输出，需要池化把位置信息去掉。可以改 mlp_vs_cnn.py 验证。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/conv_basics.py">conv_basics.py</a> <span class="muted">— 手写卷积与 F.conv2d 对比、输出尺寸公式、参数量</span></li>
+  <li><a href="代码示例/mlp_vs_cnn.py">mlp_vs_cnn.py</a> <span class="muted">— 逐层形状、MLP 与 CNN 的准确率和平移测试</span></li>
+  <li><a href="代码示例/residual_demo.py">residual_demo.py</a> <span class="muted">— 浅层、普通深层、残差深层网络的训练对比</span></li>
+  <li><a href="https://cs231n.github.io/convolutional-networks/" target="_blank" rel="noopener">CS231n：Convolutional Neural Networks</a> <span class="muted">— 卷积层、池化、经典结构的详细讲解</span></li>
+  <li><a href="https://arxiv.org/abs/1603.07285" target="_blank" rel="noopener">Dumoulin &amp; Visin：A guide to convolution arithmetic for deep learning</a> <span class="muted">— 填充、步长、转置卷积的图解</span></li>
+  <li><a href="https://arxiv.org/abs/1512.03385" target="_blank" rel="noopener">He 等：Deep Residual Learning for Image Recognition</a> <span class="muted">— ResNet 论文</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script src="../assets/pt.js"></script>
+<script>
+const IMG = "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000d490000010400000000010100000000000000000000000000030024887f3e36000000010304000003000000000000000000000000060066ccb086907b17000000000c0a0000000000000000000000000000009beccfb26b9ca16d40174d82480f0000000000000000000000010045cfdfdad8d8a37f797a928d58ac4200000000000000000001010100c8e8e8e9e5dfdfd7d5a47f7bc4e50000000000000000000000000000b7e1d8dfe4ebe3e0dee0dddff5ad0000000000000000000000000000c1e4dad5c6b4d4d2d3d5dfdcf3ca000000000000000000000103000cdbdcd4dac0a9e3d0dae0d4e2c5d13400000000000000000000060063f4dedcdacbc6ddd7d5dedcf577a73800000000000000000004000037ece4e6e4f0e8d5dadfead9d9d15c00000001040607020000000000ede2d9dfdedbdeddd8dfe5d7daff4d000003000000000000003e91cce4cfd5dddad0d3dae0dfdbd7e0f49f0000000000122c526bbde4dcded9e2c8cdd3e6e0eab0bcfaf8e9eed7000039bbd0e0dde0d0ccd6d0d1c89ff5c1cedfffffddeaddd3dce8f60003cae4e0ddd3d3d6cdcdcddcf05096ffe5ddbc9abfd2ccd1dee4e10062e9c6d2dee5e5eaf9dcc2d7d9f141496a75a8dbddd7d9dfdfe0e51d4bccd4ccc1cdd3e1d8b9c5cec6d5f0c3e3f5efdfdad4d1dedcdde64330cbb7c2d5c5b9bec2c0cad6dbdddcece1d8c7cebab5b1acb5cdce73007adbc1b3abb7c4ccd2d5cfd3d2c8c4c2bfc3bfc6c0b09ca7b1d25c00004abdd4bfafacafb5b9bcbdbcc1c6ccd1d2d2d3bcbcc2c0d8aa000200000042c8deedeff2f6f3f4dddcc1bfb3b6b6b5b0a6a8633a000000000000000000283d2c4829230000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+const SHIFT = { MLP: [0.8881, 0.792, 0.5289, 0.3416, 0.2474], CNN: [0.9184, 0.899, 0.8647, 0.8559, 0.8696] };
+const RES = {"浅层 5 层": [1.9739, 1.6276, 1.3964, 1.2535, 1.1175, 1.0087, 0.9217, 0.8376, 0.7878, 0.7355, 0.6766, 0.6494, 0.6195, 0.6165, 0.5749, 0.5517, 0.5313, 0.5548, 0.5286, 0.5034, 0.4792, 0.4762, 0.4701, 0.46, 0.4388, 0.426, 0.413, 0.423, 0.421, 0.4166, 0.4184, 0.3812, 0.3843, 0.3981, 0.3754, 0.3706, 0.3678, 0.3913, 0.3946, 0.3418, 0.3747, 0.371, 0.3423, 0.3722, 0.3911, 0.347], "普通 41 层": [2.1939, 1.8912, 1.6173, 1.5107, 1.3551, 1.2451, 1.1459, 1.0547, 1.0022, 1.0233, 0.8964, 0.8772, 0.8302, 0.8924, 0.8303, 0.7729, 0.7341, 0.7641, 0.7242, 0.6669, 0.6914, 0.7068, 0.6579, 0.6564, 0.6456, 0.6563, 0.7086, 0.6575, 0.643, 0.6013, 0.6188, 0.5823, 0.6041, 0.6023, 0.5604, 0.5632, 0.5699, 0.5865, 0.6094, 0.5525, 0.5493, 0.5855, 0.5188, 0.5453, 0.543, 0.5365], "残差 41 层": [1.6806, 0.8629, 0.6821, 0.6547, 0.57, 0.5662, 0.5409, 0.4751, 0.4964, 0.4627, 0.4443, 0.4673, 0.4101, 0.4451, 0.4134, 0.3676, 0.3682, 0.4029, 0.4509, 0.3884, 0.3512, 0.3638, 0.3636, 0.3781, 0.3225, 0.3345, 0.3337, 0.3297, 0.3304, 0.3403, 0.3595, 0.3197, 0.3134, 0.3225, 0.308, 0.3113, 0.3058, 0.319, 0.3317, 0.2974, 0.3051, 0.3154, 0.2866, 0.3162, 0.3353, 0.2909]};
+V.ready(function () {
+  const top0 = row => { row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0"; return row; };
+  const HALO = { style: "paint-order:stroke;stroke:var(--surface);stroke-width:5px" };
+  const PX = V.range(784).map(i => parseInt(IMG.substr(i * 2, 2), 16));
+  const cv = document.createElement("canvas"), ctx = cv.getContext("2d");
+  function toURL(n, rgbAt) {
+    cv.width = cv.height = n;
+    const im = ctx.createImageData(n, n);
+    for (let i = 0; i < n * n; i++) { const c = rgbAt(i); im.data[i * 4] = c[0]; im.data[i * 4 + 1] = c[1]; im.data[i * 4 + 2] = c[2]; im.data[i * 4 + 3] = 255; }
+    ctx.putImageData(im, 0, 0); return cv.toDataURL();
+  }
+  const gray = a => i => [a[i], a[i], a[i]];
+  function img(g, url, x, y, s, border) {
+    V.s("image", { href: url, x, y, width: s, height: s, style: "image-rendering:pixelated" }, g);
+    V.s("rect", { x, y, width: s, height: s, style: `fill:none;stroke:var(${border || "--border-strong"})` }, g);
+  }
+
+  V.chapterMap("#map", { w: 860, h: 230,
+    groups: [{ x: 8, y: 10, w: 190, h: 210, label: "问题" }, { x: 210, y: 10, w: 330, h: 210, label: "卷积层" }, { x: 552, y: 10, w: 300, h: 210, label: "组网" }],
+    nodes: [
+      { s: 1, x: 103, y: 118, t: "全连接的问题", w: 160 },
+      { s: 2, x: 375, y: 72, t: "卷积：滑动窗口", w: 180, cls: "accent" },
+      { s: 3, x: 300, y: 168, t: "填充与步长", w: 140 },
+      { s: 4, x: 455, y: 168, t: "多通道", w: 140 },
+      { s: 5, x: 640, y: 72, t: "池化与感受野", w: 160 },
+      { s: 6, x: 640, y: 168, t: "残差连接", w: 160 },
+      { s: 7, x: 790, y: 118, t: "小 CNN", w: 100, cls: "accent" }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 2, b: 4 }, { a: 2, b: 5 }, { a: 5, b: 7 }, { a: 6, b: 7 }]
+  });
+
+  /* ---------- 平移 ---------- */
+  (function () {
+    const host = V.$("#viz-shift");
+    const row = top0(V.controls(host));
+    let d = 1;
+    V.slider(row, "右移", 0, 4, d, 1, v => { d = +v; draw(); }, v => v + " 像素");
+    const svg = V.svg(host, 900, 330), g = V.g(svg), out = V.stepText(host);
+    const shift = (a, d) => V.range(784).map(p => { const j = p % 28; return j - d >= 0 ? a[p - d] : 0; });
+    function draw() {
+      V.clear(g);
+      const S = 168, y = 34;
+      const sh = shift(PX, d);
+      const changed = V.range(784).filter(i => sh[i] !== PX[i]).length;
+      img(g, toURL(28, gray(PX)), 20, y, S); V.text(g, 20 + S / 2, y - 14, "原图", "sm b");
+      img(g, toURL(28, gray(sh)), 210, y, S); V.text(g, 210 + S / 2, y - 14, `右移 ${d} 像素`, "sm b");
+      img(g, toURL(28, i => sh[i] !== PX[i] ? [232, 116, 59] : (PX[i] > 0 ? [205, 205, 200] : [245, 245, 242])), 400, y, S);
+      V.text(g, 400 + S / 2, y - 14, `变了的像素：${changed} / 784`, "sm b");
+      V.text(g, 20, y + S + 24, "对全连接网络来说，第三张图里每个橙色格子对应的权重都“没见过”这个值。", "xs mute", "start");
+      // 右侧：准确率
+      const cx = 640, cw = 230, cy = 40, ch = 220, sx = k => cx + k / 4 * cw, sy = v => cy + ch - (v - 0.2) / 0.75 * ch;
+      V.text(g, cx + cw / 2, 18, "测试准确率", "xs b");
+      [0.2, 0.4, 0.6, 0.8, 0.95].forEach(v => { V.s("line", { x1: cx, x2: cx + cw, y1: sy(v), y2: sy(v), cls: "v-grid" }, g); V.text(g, cx - 6, sy(v), v, "xs mute mono", "end"); });
+      V.range(5).forEach(k => V.text(g, sx(k), cy + ch + 14, k, "xs mute mono"));
+      V.text(g, cx + cw / 2, cy + ch + 32, "右移像素数", "xs mute");
+      V.s("line", { x1: sx(d), x2: sx(d), y1: cy, y2: cy + ch, cls: "v-line dash", style: "stroke:var(--text-3)" }, g);
+      [["MLP", 2], ["CNN", 1]].forEach(([k, slot]) => {
+        V.s("path", { d: SHIFT[k].map((v, i) => (i ? "L" : "M") + sx(i) + "," + sy(v)).join(" "), cls: "v-line v-stroke-" + slot, "stroke-width": 2.2 }, g);
+        SHIFT[k].forEach((v, i) => V.s("circle", { cx: sx(i), cy: sy(v), r: i === d ? 5.5 : 3.5, cls: "v-fill-" + slot, stroke: "var(--surface)", "stroke-width": 1.5 }, g));
+        V.text(g, sx(4) + 8, sy(SHIFT[k][4]), k, "xs b", "start");
+      });
+      out.innerHTML = `右移 ${d} 像素：${changed} 个像素的值变了。MLP 测试准确率 <b>${SHIFT.MLP[d].toFixed(4)}</b>，CNN <b>${SHIFT.CNN[d].toFixed(4)}</b>。`;
+    }
+    draw();
+  })();
+
+  /* ---------- 卷积一步步 ---------- */
+  (function () {
+    const host = V.$("#viz-conv");
+    const X = [[1, 2, 0, 1, 3], [0, 1, 3, 2, 1], [2, 0, 1, 0, 2], [1, 3, 2, 1, 0], [0, 1, 0, 2, 1]];
+    const K = [[1, 0, -1], [1, 0, -1], [1, 0, -1]];
+    const O = V.range(3).map(i => V.range(3).map(j => V.range(3).reduce((s, a) => s + V.range(3).reduce((t, b) => t + X[i + a][j + b] * K[a][b], 0), 0)));
+    const svg = V.svg(host, 900, 270), g = V.g(svg);
+    const c = 40, gp = 4, xi = 30, yi = 40, xk = 300, xo = 520;
+    const steps = V.range(9).map(n => { const i = Math.floor(n / 3), j = n % 3; const terms = V.range(9).map(t => { const a = Math.floor(t / 3), b = t % 3; return `${X[i + a][j + b]}×${K[a][b] < 0 ? "(" + K[a][b] + ")" : K[a][b]}`; }); return { i, j, text: `输出 (${i}, ${j}) = ${terms.join(" + ")} = <b>${O[i][j]}</b>` }; });
+    V.stepper(host, { steps, auto: 1500, render(st) {
+      V.clear(g);
+      V.text(g, xi + 2.5 * (c + gp), 22, "输入 5 × 5", "sm b");
+      V.text(g, xk + 1.5 * (c + gp), 22, "卷积核 3 × 3", "sm b");
+      V.text(g, xo + 1.5 * (c + gp), 22, "输出 3 × 3", "sm b");
+      X.forEach((r, i) => r.forEach((v, j) => { const inW = i >= st.i && i < st.i + 3 && j >= st.j && j < st.j + 3; V.rect(g, xi + j * (c + gp), yi + i * (c + gp), c, c, inW ? "hl" : "", 5); V.text(g, xi + j * (c + gp) + c / 2, yi + i * (c + gp) + c / 2, v, "sm mono"); }));
+      V.s("rect", { x: xi + st.j * (c + gp) - 3, y: yi + st.i * (c + gp) - 3, width: 3 * c + 2 * gp + 6, height: 3 * c + 2 * gp + 6, rx: 7, style: "fill:none;stroke:var(--orange);stroke-width:2.5" }, g);
+      K.forEach((r, i) => r.forEach((v, j) => { V.rect(g, xk + j * (c + gp), yi + 44 + i * (c + gp), c, c, v > 0 ? "accent" : v < 0 ? "info" : "", 5); V.text(g, xk + j * (c + gp) + c / 2, yi + 44 + i * (c + gp) + c / 2, v, "sm mono b"); }));
+      V.text(g, xk - 20, yi + 44 + 1.5 * (c + gp), "×", "lg b");
+      V.text(g, xo - 34, yi + 44 + 1.5 * (c + gp), "=", "lg b");
+      O.forEach((r, i) => r.forEach((v, j) => { const done = i * 3 + j <= st.i * 3 + st.j, cur = i === st.i && j === st.j; V.rect(g, xo + j * (c + gp), yi + 44 + i * (c + gp), c, c, cur ? "hl" : done ? "ok" : "ghost", 5); if (done) V.text(g, xo + j * (c + gp) + c / 2, yi + 44 + i * (c + gp) + c / 2, v, "sm mono b"); }));
+      V.text(g, 760, 90, "窗口滑动时，", "xs", "start"); V.text(g, 760, 108, "卷积核不变：", "xs", "start"); V.text(g, 760, 126, "9 个权重被", "xs", "start"); V.text(g, 760, 144, "所有位置共享。", "xs", "start");
+    } });
+  })();
+
+  /* ---------- 卷积核作用于真实图片 ---------- */
+  (function () {
+    const host = V.$("#viz-kernels");
+    const row = top0(V.controls(host));
+    const KS = {
+      "竖直边缘": [[1, 0, -1], [1, 0, -1], [1, 0, -1]],
+      "水平边缘": [[1, 1, 1], [0, 0, 0], [-1, -1, -1]],
+      "模糊": [[1 / 9, 1 / 9, 1 / 9], [1 / 9, 1 / 9, 1 / 9], [1 / 9, 1 / 9, 1 / 9]],
+      "锐化": [[0, -1, 0], [-1, 5, -1], [0, -1, 0]]
+    };
+    const NOTE = { "竖直边缘": "只对左右亮度变化有反应：鞋帮、鞋跟的竖直轮廓最明显，左边缘为正（橙），右边缘为负（蓝）。", "水平边缘": "只对上下亮度变化有反应：鞋口和鞋底的水平轮廓最明显。", "模糊": "9 个权重都是 1/9，输出是周围 3 × 3 的平均值，细节被抹平。", "锐化": "中心乘 5、四邻各减 1：和周围差别大的地方被放大，纹理更清楚。" };
+    let k = "竖直边缘";
+    V.seg(row, Object.keys(KS).map(n => [n, n]), k, v => { k = v; draw(); });
+    const svg = V.svg(host, 900, 270), g = V.g(svg), out = V.stepText(host);
+    function draw() {
+      V.clear(g);
+      const K = KS[k], P = PX.map(v => v / 255);
+      const outA = [];
+      for (let i = 0; i < 26; i++) for (let j = 0; j < 26; j++) { let s = 0; for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) s += P[(i + a) * 28 + j + b] * K[a][b]; outA.push(s); }
+      const S = 220;
+      img(g, toURL(28, gray(PX)), 20, 30, S); V.text(g, 20 + S / 2, 16, "输入 28 × 28", "sm b");
+      V.text(g, 270, 30 + S / 2, "*", "lg b");
+      K.forEach((r, i) => r.forEach((v, j) => { V.rect(g, 300 + j * 46, 30 + S / 2 - 69 + i * 46, 42, 42, v > 0 ? "accent" : v < 0 ? "info" : "", 5); V.text(g, 300 + j * 46 + 21, 30 + S / 2 - 48 + i * 46, Math.abs(v - 1 / 9) < 1e-9 ? "1/9" : v, "sm mono b"); }));
+      V.text(g, 300 + 69, 16, "卷积核：" + k, "sm b");
+      V.text(g, 460, 30 + S / 2, "=", "lg b");
+      const mx = Math.max(...outA.map(Math.abs)) || 1;
+      const div = v => { const t = Math.min(1, Math.abs(v) / mx), base = [240, 240, 236], to = v >= 0 ? [232, 116, 59] : [42, 120, 214]; return base.map((b, c) => Math.round(b + (to[c] - b) * t)); };
+      const pos = k === "模糊" || k === "锐化";
+      img(g, toURL(26, pos ? (i => { const v = Math.max(0, Math.min(1, outA[i])) * 255; return [v, v, v]; }) : (i => div(outA[i]))), 500, 30, S);
+      V.text(g, 500 + S / 2, 16, "输出 26 × 26（不填充）", "sm b");
+      if (!pos) { V.text(g, 740, 80, "橙：正", "xs b", "start"); V.text(g, 740, 100, "蓝：负", "xs b", "start"); V.text(g, 740, 120, "浅灰：≈ 0", "xs b", "start"); }
+      else V.text(g, 740, 80, "按灰度显示", "xs b", "start");
+      out.innerHTML = `<b>${k}</b>：${NOTE[k]}`;
+    }
+    draw();
+  })();
+
+  /* ---------- 输出尺寸 ---------- */
+  (function () {
+    const host = V.$("#viz-size");
+    const row = top0(V.controls(host));
+    let n = 7, k = 3, p = 1, s = 2;
+    V.slider(row, "n", 4, 9, n, 1, v => { n = +v; draw(); }, v => v);
+    V.slider(row, "k", 1, 5, k, 2, v => { k = +v; draw(); }, v => v);
+    V.slider(row, "p", 0, 2, p, 1, v => { p = +v; draw(); }, v => v);
+    V.slider(row, "s", 1, 3, s, 1, v => { s = +v; draw(); }, v => v);
+    const svg = V.svg(host, 900, 340), g = V.g(svg), out = V.stepText(host);
+    function draw() {
+      V.clear(g);
+      const N = n + 2 * p, o = Math.floor((n + 2 * p - k) / s) + 1;
+      const c = Math.min(34, Math.floor(300 / N)), x0 = 30, y0 = 20;
+      for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
+        const pad = i < p || j < p || i >= n + p || j >= n + p;
+        V.s("rect", { x: x0 + j * c, y: y0 + i * c, width: c - 2, height: c - 2, rx: 3, style: pad ? "fill:none;stroke:var(--border-strong);stroke-dasharray:3 3" : "fill:var(--surface-2, #eee);stroke:var(--border)" }, g);
+        if (pad && c >= 22) V.text(g, x0 + j * c + c / 2 - 1, y0 + i * c + c / 2 - 1, 0, "xs mute mono");
+      }
+      if (o >= 1) {
+        for (let i = 0; i < o; i++) for (let j = 0; j < o; j++) V.s("circle", { cx: x0 + j * s * c + 5, cy: y0 + i * s * c + 5, r: 3, style: "fill:var(--text-2)" }, g);
+        const win = (i, j, col) => V.s("rect", { x: x0 + j * s * c - 2, y: y0 + i * s * c - 2, width: k * c + 2, height: k * c + 2, rx: 4, style: `fill:none;stroke:var(${col});stroke-width:2.5` }, g);
+        win(0, 0, "--blue"); win(o - 1, o - 1, "--orange");
+        const oc = Math.min(34, Math.floor(260 / Math.max(o, 1))), ox = 560, oy = 20;
+        V.text(g, ox - 40, y0 + N * c / 2, "→", "lg b");
+        for (let i = 0; i < o; i++) for (let j = 0; j < o; j++) V.rect(g, ox + j * oc, oy + i * oc, oc - 2, oc - 2, i === 0 && j === 0 ? "info" : i === o - 1 && j === o - 1 ? "accent" : "", 3);
+        V.text(g, ox + o * oc / 2, oy + o * oc + 18, `输出 ${o} × ${o}`, "sm b");
+      }
+      V.text(g, x0 + N * c / 2, y0 + N * c + 18, `输入 ${n} × ${n}` + (p ? `，四周填充 ${p} 圈` : ""), "sm b");
+      const unused = (n + 2 * p - k) % s;
+      out.innerHTML = o >= 1 ? `⌊(${n} + 2×${p} − ${k}) / ${s}⌋ + 1 = ⌊${n + 2 * p - k} / ${s}⌋ + 1 = <b>${o}</b>。` + (unused ? ` 除不尽时向下取整：最右边和最下边有 ${unused} 列 / 行凑不成一个完整的窗口，被丢掉了。` : "") + (o === n ? " 输出和输入一样大。" : "")
+        : "核比填充后的输入还大，没有一个完整的窗口。";
+    }
+    draw();
+  })();
+
+  /* ---------- 多通道 ---------- */
+  (function () {
+    const host = V.$("#viz-channels");
+    const row = top0(V.controls(host));
+    let ci = 3, co = 4, k = 3;
+    V.slider(row, "输入通道", 1, 4, ci, 1, v => { ci = +v; draw(); }, v => v);
+    V.slider(row, "输出通道", 1, 6, co, 1, v => { co = +v; draw(); }, v => v);
+    V.slider(row, "核大小", 1, 5, k, 2, v => { k = +v; draw(); }, v => v);
+    const svg = V.svg(host, 900, 300), g = V.g(svg), out = V.stepText(host);
+    const COL = ["--red", "--green", "--blue", "--violet"];
+    function slab(x, y, w, h, n, colFn, dx, dy) {
+      for (let t = n - 1; t >= 0; t--) V.s("rect", { x: x + t * dx, y: y - t * dy, width: w, height: h, rx: 3, style: `fill:color-mix(in srgb, var(${colFn(t)}) 22%, var(--surface));stroke:var(${colFn(t)})` }, g);
+    }
+    function draw() {
+      V.clear(g);
+      slab(30, 110, 120, 120, ci, t => COL[t % 4], 12, 12);
+      V.text(g, 30 + 60 + ci * 6, 260, `输入 ${ci} × H × W`, "sm b");
+      const kx = 300, ks = 10 + k * 7;
+      for (let o = 0; o < co; o++) {
+        const y = 40 + o * 40;
+        slab(kx, y + 4, ks, ks, ci, t => COL[t % 4], 5, 5);
+        V.text(g, kx + ks + ci * 5 + 10, y + 4 + ks / 2, `核 ${o + 1}：${ci}×${k}×${k}`, "xs", "start");
+      }
+      V.text(g, kx + 60, 20, `${co} 个卷积核`, "sm b");
+      V.arrow(g, 190, 170, 280, 170, {});
+      V.arrow(g, 480, 170, 590, 170, {});
+      slab(620, 110, 120, 120, co, () => "--orange", 10, 10);
+      V.text(g, 620 + 60 + co * 5, 260, `输出 ${co} × H' × W'`, "sm b");
+      const P = co * ci * k * k + co;
+      out.innerHTML = `权重形状 (${co}, ${ci}, ${k}, ${k})，参数 ${co} × ${ci} × ${k}² + ${co}（偏置）= <b>${P}</b>。每个输出位置、每个输出通道要做 ${ci} × ${k * k} = ${ci * k * k} 次乘加；28 × 28 的输出（padding 保持尺寸）共 ${(28 * 28 * co * ci * k * k).toLocaleString()} 次。`;
+    }
+    draw();
+  })();
+
+  /* ---------- 感受野 ---------- */
+  (function () {
+    const host = V.$("#viz-rf");
+    const L = [["输入", 1, 1, 1, 28], ["conv 3×3", 3, 1, 1, 28], ["conv 3×3", 3, 1, 1, 28], ["maxpool 2", 2, 2, 1, 14], ["conv 3×3", 3, 1, 1, 14], ["conv 3×3", 3, 1, 1, 14], ["maxpool 2", 2, 2, 1, 7], ["conv 3×3", 3, 1, 1, 7]];
+    const R = [], J = []; let r = 1, j = 1;
+    L.forEach(([, kk, s], i) => { if (i > 0) { r += (kk - 1) * j; j *= s; } R.push(r); J.push(j); });
+    const row = top0(V.controls(host));
+    let li = 5;
+    V.slider(row, "层", 1, L.length - 1, li, 1, v => { li = +v; draw(); }, v => L[+v][0] + "（第 " + v + " 层）");
+    const svg = V.svg(host, 900, 300), g = V.g(svg), out = V.stepText(host);
+    const url = toURL(28, gray(PX));
+    function draw() {
+      V.clear(g);
+      const S = 252, x0 = 20, y0 = 20, c = S / 28;
+      img(g, url, x0, y0, S);
+      const rr = R[li], st = 14 - Math.floor(rr / 2), x = Math.max(0, st), e = Math.min(28, st + rr);
+      V.s("rect", { x: x0 + x * c, y: y0 + x * c, width: (e - x) * c, height: (e - x) * c, style: "fill:color-mix(in srgb, var(--orange) 25%, transparent);stroke:var(--orange);stroke-width:2.5" }, g);
+      V.s("rect", { x: x0 + 13.5 * c, y: y0 + 13.5 * c, width: c, height: c, style: "fill:var(--orange)" }, g);
+      // 右侧条形图
+      const bx = 340, bw = 360, by = 24, bh = 30;
+      L.forEach(([name, , , , hw], i) => {
+        if (i === 0) return;
+        const y = by + (i - 1) * bh;
+        V.text(g, bx, y + 12, name, "xs" + (i === li ? " b" : ""), "start");
+        V.s("rect", { x: bx + 80, y: y + 2, width: R[i] / 28 * bw * 0.9, height: 20, rx: 3, style: `fill:var(${i === li ? "--orange" : "--blue"});opacity:${i === li ? 1 : 0.45}` }, g);
+        V.text(g, bx + 86 + R[i] / 28 * bw * 0.9, y + 12, `${R[i]} × ${R[i]}`, "xs mono", "start");
+        V.text(g, bx + 540, y + 12, `特征图 ${hw}×${hw}`, "xs mute", "end");
+      });
+      out.innerHTML = `${L[li][0]}（第 ${li} 层）输出的一个值，对应输入上 <b>${R[li]} × ${R[li]}</b> 的区域；此时相邻两个输出在输入上相隔 ${J[li]} 个像素。` + (li === L.length - 1 ? "之后的全局平均池化再把 7 × 7 个位置平均，分类器看到的是整张图。" : "");
+    }
+    draw();
+  })();
+
+  /* ---------- 残差 ---------- */
+  (function () {
+    const host = V.$("#viz-res");
+    const svg = V.svg(host, 900, 200), g = V.g(svg);
+    function blk(x0, title, res) {
+      V.text(g, x0 + 150, 18, title, "sm b");
+      V.box(g, x0, 80, 60, 40, { cls: "ghost", label: "x" });
+      V.box(g, x0 + 90, 80, 80, 40, { cls: "info", label: "conv+BN" });
+      V.box(g, x0 + 200, 80, 50, 40, { label: "ReLU" });
+      V.box(g, x0 + 260, 80, 80, 40, { cls: "info", label: "conv+BN" });
+      V.arrow(g, x0 + 60, 100, x0 + 88, 100, {}); V.arrow(g, x0 + 170, 100, x0 + 198, 100, {}); V.arrow(g, x0 + 250, 100, x0 + 258, 100, {});
+      if (res) {
+        V.s("circle", { cx: x0 + 370, cy: 100, r: 13, style: "fill:var(--surface);stroke:var(--text-2);stroke-width:1.5" }, g);
+        V.text(g, x0 + 370, 100, "+", "b");
+        V.arrow(g, x0 + 340, 100, x0 + 355, 100, {});
+        V.s("path", { d: `M ${x0 + 30} 80 L ${x0 + 30} 46 L ${x0 + 370} 46 L ${x0 + 370} 85`, cls: "v-line", style: "fill:none;stroke:var(--orange);stroke-width:2" }, g);
+        V.text(g, x0 + 200, 38, "捷径：x 原样加回来", "xs b", "middle", HALO);
+        V.arrow(g, x0 + 383, 100, x0 + 400, 100, {}); V.text(g, x0 + 405, 100, "ReLU", "xs", "start");
+        V.text(g, x0 + 200, 150, "y = relu(x + F(x))", "sm mono");
+      } else {
+        V.arrow(g, x0 + 340, 100, x0 + 360, 100, {}); V.text(g, x0 + 365, 100, "ReLU", "xs", "start");
+        V.text(g, x0 + 180, 150, "y = relu(F(x))", "sm mono");
+      }
+    }
+    blk(10, "普通块", false); blk(450, "残差块", true);
+    const box = V.h("div"); host.appendChild(box);
+    const st = V.range(1, RES["浅层 5 层"].length + 1).map(i => i * 20);
+    V.chart(box, { w: 860, h: 290, margin: { r: 110 }, x: { min: 20, max: st[st.length - 1], label: "训练步数", ticks: [20, 200, 400, 600, 800], name: "步数" },
+      y: { min: 0.2, max: 2.0, label: "训练损失", ticks: [0.2, 0.6, 1.0, 1.4, 1.8], tipFmt: v => v.toFixed(3) },
+      series: [["浅层 5 层", 3], ["普通 41 层", 2], ["残差 41 层", 1]].map(([k, slot]) => ({ name: k, slot, pts: st.map((s, i) => [s, RES[k][i]]) })) });
+  })();
+
+  /* ---------- 结构图 ---------- */
+  (function () {
+    const host = V.$("#viz-arch");
+    const LAY = [["输入", 1, 28, 0], ["conv", 32, 28, 320], ["conv", 32, 28, 9248], ["pool", 32, 14, 0], ["conv", 64, 14, 18496], ["conv", 64, 14, 36928], ["pool", 64, 7, 0], ["conv", 128, 7, 73856], ["GAP", 128, 1, 0], ["fc", 10, 1, 1290]];
+    const svg = V.svg(host, 900, 250), g = V.g(svg), out = V.stepText(host);
+    let x = 14;
+    LAY.forEach(([name, c, hw, n], i) => {
+      const h = 18 + hw * 5.6, w = 8 + Math.sqrt(c) * 4.2, y = 120 - h / 2;
+      const cls = name === "conv" ? "info" : name === "pool" || name === "GAP" ? "violet" : name === "fc" ? "accent" : "ghost";
+      const r = V.rect(g, x, y, w, h, cls, 4);
+      r.style.cursor = "pointer";
+      r.addEventListener("mouseenter", () => { out.innerHTML = `<b>${name}</b>：输出 ${c} × ${hw} × ${hw}，参数 ${n.toLocaleString()}` + (name === "conv" ? "（3 × 3 卷积，后接 BatchNorm 和 ReLU；BN 的 γ、β 另有 2 × 通道数个参数）" : name === "pool" ? "（2 × 2 最大池化，没有参数）" : name === "GAP" ? "（全局平均池化：每个通道的 7 × 7 取平均，没有参数）" : ""); });
+      V.text(g, x + w / 2, 214, name, "xs b");
+      V.text(g, x + w / 2, 230, hw > 1 ? `${c}×${hw}²` : `${c}`, "xs mono mute");
+      if (i < LAY.length - 1) V.arrow(g, x + w + 2, 120, x + w + 16, 120, {});
+      x += w + 20;
+    });
+    out.innerHTML = "把鼠标移到方框上看每层的输出形状和参数量。总参数 140,778，其中 BatchNorm 占 640 个。";
+  })();
+});
+</script>
+</body>
+</html>

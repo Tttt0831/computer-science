@@ -1,0 +1,599 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 4 章 内存模型：对象、引用与生命周期 · 程序设计 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="01" data-chapter="4">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">程序设计：Python 与 C++ · 第 4 章</p>
+  <h1>内存模型：对象、引用与生命周期</h1>
+  <p class="lead">“变量里装着什么”这个问题，Python 和 C++ 的答案完全不同。Python 中变量是贴在对象上的<b>标签</b>，对象由解释器自动回收；C++ 中变量就是一块<b>内存</b>本身，谁申请、谁释放、何时释放，都要程序员说清楚。很多难以理解的 bug，根源都在这里。</p>
+  <p class="question"><b>核心问题</b>变量里装的到底是什么？数据何时诞生、何时消失、被谁共享？</p>
+  <div class="chips"><span class="chip">约 90 分钟</span><span class="chip">9 节</span><span class="chip">交互：引用图 · 三种拷贝 · 栈与堆 · 指针 · 智能指针</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>Python：名字是标签，对象在别处</h2>
+<div class="key">Python 中所有数据都是<b>对象</b>，存放在堆上；变量只是指向对象的<b>名字</b>（引用）。赋值 <code>b = a</code> 不复制对象，只是让 b 也指向 a 所指的那个对象——之后通过任一名字修改对象，另一个名字都能看到。</div>
+<p>把变量想成“盒子”在 C++ 里大致没问题，在 Python 里却会误导。更准确的模型是：内存里有一堆对象，名字是贴在对象上的<b>便利贴</b>。一个对象可以贴着多张便利贴，也可以一张都没有（然后被回收）。</p>
+<div class="viz" id="viz-names">
+  <p class="viz-title">名字与对象</p>
+  <p class="viz-hint">左边是名字，右边是对象，箭头是引用。逐步执行，留意第 3 步之后 a 和 b 发生了什么。</p>
+</div>
+<p>第 3 步是新手最常踩的坑：<code>b.append(3)</code> 修改了<b>对象</b>，而 a 和 b 指向同一个对象，所以 a 也“变了”。第 4 步 <code>a = [9]</code> 却只是让 a 这张便利贴改贴到一个新对象上，b 不受影响。区分这两件事的方法：</p>
+<ul>
+  <li><b>赋值语句</b>（<code>名字 = ...</code>）永远只改变名字指向哪个对象，从不修改对象。</li>
+  <li><b>方法调用和下标赋值</b>（<code>x.append()</code>、<code>x[0] = ...</code>、<code>x.attr = ...</code>）修改的是对象本身。</li>
+</ul>
+<p>上一章“Python 参数传递”的规律也由此而来：传参就是一次赋值，参数名和实参指向同一个对象。</p>
+</section>
+
+<section class="sec">
+<h2>可变与不可变，== 与 is</h2>
+<div class="key">int、float、str、tuple 是<b>不可变</b>对象：看似“修改”的操作其实都创建了新对象。list、dict、set 和大多数自定义对象是<b>可变</b>的。<code>==</code> 比较值是否相等，<code>is</code> 比较是否<b>同一个对象</b>。</div>
+<pre data-lang="py">
+x = 1000
+y = x
+x += 1           # 整数不可变：x 改指向新对象 1001，y 仍是 1000
+print(y)         # 1000
+
+a = [1, 2]
+b = [1, 2]
+print(a == b)    # True：值相等
+print(a is b)    # False：两个不同的对象
+print(id(a), id(b))   # id() 给出对象的身份标识（CPython 中就是内存地址）
+</pre>
+<p>不可变对象天然可以安全共享——没人能改它，共享就不会互相干扰。这也是它们能作字典键的原因。可变对象被共享时，就要时刻意识到“修改会被所有持有者看到”。</p>
+<div class="warn"><code>is</code> 只用于和单例比较：<code>x is None</code>、<code>x is True</code>。不要用 <code>is</code> 比较数字或字符串——CPython 会缓存 −5 到 256 的小整数和部分字符串，导致 <code>a is b</code> 时而为真时而为假，结果依赖实现细节。</div>
+</section>
+
+<section class="sec">
+<h2>赋值、浅拷贝与深拷贝</h2>
+<div class="key">要得到一份独立的数据，必须显式<b>拷贝</b>。<b>浅拷贝</b>只复制最外层容器，里面的元素仍是共享的；<b>深拷贝</b>递归复制所有层。对嵌套结构（列表的列表、字典里的列表）来说，两者的区别是 bug 的高发地。</div>
+<div class="viz" id="viz-copy">
+  <p class="viz-title">三种“复制”</p>
+  <p class="viz-hint">对 grid = [[1, 2], [3, 4]] 做三种操作，然后执行 g2[0][0] = 99。看 grid 有没有被改到。</p>
+</div>
+<pre data-lang="py">
+import copy
+grid = [[1, 2], [3, 4]]
+g_alias = grid               # 赋值：同一个对象
+g_shallow = grid.copy()      # 浅拷贝：也可写 list(grid) 或 grid[:]
+g_deep = copy.deepcopy(grid) # 深拷贝：完全独立
+</pre>
+<div class="warn" data-label="易错 · 二维列表"><code>board = [[0] * 3] * 3</code> 看起来是 3×3 的表格，实际上外层的 3 个元素是<b>同一个</b>内层列表的 3 个引用：<code>board[0][0] = 1</code> 会让三行同时变成 <code>[1, 0, 0]</code>。正确写法：<code>[[0] * 3 for _ in range(3)]</code>，推导式每轮创建一个新列表。（<code>[0] * 3</code> 本身没问题，因为 0 是不可变的。）</div>
+</section>
+
+<section class="sec">
+<h2>Python 怎样回收对象</h2>
+<div class="key">CPython 为每个对象维护一个<b>引用计数</b>：有多少个名字或容器槽位指向它。计数降到 0，对象立刻被释放。互相引用形成环的对象计数永远不为 0，由周期运行的<b>垃圾回收器</b>（gc）专门检测和清理。</div>
+<div class="viz" id="viz-rc">
+  <p class="viz-title">引用计数</p>
+  <p class="viz-hint">逐步执行，观察对象右上角的计数。</p>
+</div>
+<p>几点推论：</p>
+<ul>
+  <li><code>del x</code> 删除的是<b>名字</b>，不是对象。只有当这是最后一个引用时，对象才会被释放。</li>
+  <li>对象释放了，Python 进程的内存占用也不一定马上下降——分配器会把空间留着给后续的对象复用。</li>
+  <li>引用环（如双向链表的节点、对象 A 持有 B 而 B 持有 A）要等 gc 运行才能回收。需要“引用但不阻止回收”时用 <code>weakref</code>。</li>
+</ul>
+<p>Python 程序员几乎从不手动管理内存，这是它好写的一大原因。代价是：每个对象都有额外的头部开销（一个 int 约占 28 字节），引用计数的增减也要花时间。</p>
+</section>
+
+<section class="sec">
+<h2>C++：栈与堆</h2>
+<div class="key">C++ 程序的数据主要在两个地方：<b>栈</b>上的局部变量随函数调用自动创建、随返回自动销毁，极快；<b>堆</b>上的对象用 <code>new</code> 创建、必须用 <code>delete</code> 释放，生命期由程序员控制。忘了释放是<b>内存泄漏</b>，释放了还用是<b>悬空指针</b>。</div>
+<div class="viz" id="viz-stackheap">
+  <p class="viz-title">一次函数调用中的栈与堆</p>
+  <p class="viz-hint">左边是代码，右边是进程内存：上方是栈（向下增长），下方是堆。</p>
+</div>
+<p>为什么还要用堆？因为栈上的东西活不过它所在的函数，而且大小必须在编译时确定。需要“函数返回后还在”的数据，或者运行时才知道大小的数据（读入一个文件、动态增长的数组），就放在堆上。不过在现代 C++ 中几乎<b>不写裸的 new 和 delete</b>：<code>std::vector</code>、<code>std::string</code> 自己在堆上管理数据，智能指针管理单个对象（见 4.8 节），你只需把它们本身当栈变量使用。</p>
+<details class="deep"><summary>进程的内存布局</summary><div class="body">
+<p>一个运行中的进程，其地址空间大致分为几段（从低地址到高地址）：<b>代码段</b>（机器指令，只读）、<b>数据段</b>（全局变量和静态变量）、<b>堆</b>（向高地址增长）、一大段未使用的空间、<b>栈</b>（从高地址向低地址增长）。这些都是“虚拟地址”，操作系统按需把它们映射到物理内存——「操作系统」第 4 章会详细讲这是怎样实现的。</p>
+</div></details>
+</section>
+
+<section class="sec">
+<h2>值、引用与指针</h2>
+<div class="key">C++ 有三种方式“拿到”一个对象：<b>值</b>（自己有一份）、<b>引用</b>（另一个对象的别名，必须初始化、不能改绑）、<b>指针</b>（保存一个地址的变量，可以为空、可以改指向，用 <code>*</code> 访问所指对象）。</div>
+<div class="viz" id="viz-ptr">
+  <p class="viz-title">指针与引用</p>
+  <p class="viz-hint">右边每一格是一个变量：上方是名字，中间是存的值，下方是它的地址（示意）。</p>
+</div>
+<table>
+  <thead><tr><th></th><th>引用 <code>int&amp; r = x;</code></th><th>指针 <code>int* p = &amp;x;</code></th></tr></thead>
+  <tbody>
+    <tr><td>本质</td><td>x 的另一个名字</td><td>一个变量，存着 x 的地址</td></tr>
+    <tr><td>能否为空</td><td>不能，必须绑定到对象</td><td>可以是 <code>nullptr</code></td></tr>
+    <tr><td>能否改绑</td><td>不能，一生只绑一个</td><td>可以 <code>p = &amp;y</code></td></tr>
+    <tr><td>访问对象</td><td>直接用 <code>r</code></td><td>解引用 <code>*p</code>，成员用 <code>p-&gt;m</code></td></tr>
+    <tr><td>典型用途</td><td>函数参数、返回容器元素</td><td>可选参数、数据结构的链接、与 C 交互</td></tr>
+  </tbody>
+</table>
+<p>Python 的“名字”更像一个永不为空、不需要解引用的指针；而 Python 里没有 C++ 引用那样的“同一个变量的别名”。</p>
+</section>
+
+<section class="sec">
+<h2>生命周期与悬空引用</h2>
+<div class="key">每个 C++ 对象都有确定的<b>生命周期</b>：局部变量到所在块结束，堆对象到 delete，容器元素到被移除或容器重新分配。引用或指针活得比它指向的对象更久，就成了<b>悬空</b>的——访问它是未定义行为，可能读到垃圾、可能崩溃、也可能“看起来正常”。</div>
+<pre data-lang="cpp">
+int&amp; bad() {
+    int local = 42;
+    return local;          // ✗ 返回局部变量的引用：函数返回时 local 已销毁
+}
+
+int* p = new int(7);
+delete p;
+*p = 8;                    // ✗ 释放后使用（use-after-free）
+
+std::vector&lt;int&gt; v = {1, 2, 3};
+int&amp; first = v[0];
+v.push_back(4);            // 可能扩容，元素搬到新地址
+first = 10;                // ✗ first 指向已释放的旧内存
+</pre>
+<p>这些错误编译器通常不报错，运行时也未必立即崩溃，所以极难排查。工具可以帮忙：编译时加 <code>-fsanitize=address</code>（AddressSanitizer）能在运行时精确报告这类内存错误，加 <code>-Wall -Wextra</code> 能让编译器警告一部分明显的情况。根本的防御则是下一节的 RAII：让对象的生命周期由作用域自动管理。</p>
+<details class="quiz"><summary>为什么 Python 里没有悬空引用？</summary><div class="body"><p>因为 Python 中“引用存在”本身就会让对象的引用计数大于 0，对象就不会被释放。只要你还能通过某个名字访问对象，它就一定还活着。代价是运行时要不停维护计数。Rust 走了第三条路：由编译器在编译时证明“引用不会比对象活得久”，既没有运行时开销，也没有悬空引用。</p></div></details>
+</section>
+
+<section class="sec">
+<h2>RAII 与智能指针</h2>
+<div class="key"><b>RAII</b>（资源获取即初始化）：把资源（内存、文件、锁）交给一个栈上的对象管理，在构造函数里获取、在<b>析构函数</b>里释放。对象离开作用域时析构函数一定会被调用——即使中途发生了异常——资源就不会泄漏。智能指针是用 RAII 管理堆内存的标准工具。</div>
+<div class="code-pair">
+<pre data-lang="cpp">
+#include &lt;fstream&gt;
+void save(const std::string&amp; text) {
+    std::ofstream f("out.txt");  // 构造：打开文件
+    f &lt;&lt; text;
+    if (text.empty())
+        throw std::runtime_error("空");
+}   // 无论正常结束还是抛异常，
+    // f 的析构函数都会关闭文件
+</pre>
+<pre data-lang="py">
+def save(text):
+    with open("out.txt", "w") as f:  # 进入：打开
+        f.write(text)
+        if not text:
+            raise ValueError("空")
+    # 离开 with 块（包括异常）时自动关闭
+</pre>
+</div>
+<p>Python 的 <code>with</code> 语句是同一思想的显式版本。C++ 的 RAII 则是隐式的、无处不在：<code>std::vector</code> 析构时释放数组，<code>std::lock_guard</code> 析构时解锁。</p>
+<h3>三种智能指针</h3>
+<table>
+  <thead><tr><th>类型</th><th>所有权</th><th>何时释放</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td><code>std::unique_ptr&lt;T&gt;</code></td><td>独占：同一时刻只有一个所有者，不能复制，只能<b>移动</b></td><td>所有者销毁时</td><td>默认选择</td></tr>
+    <tr><td><code>std::shared_ptr&lt;T&gt;</code></td><td>共享：内部有引用计数</td><td>最后一个 shared_ptr 销毁时</td><td>确实有多个所有者</td></tr>
+    <tr><td><code>std::weak_ptr&lt;T&gt;</code></td><td>不拥有：观察 shared_ptr 管理的对象</td><td>不影响释放</td><td>打破引用环、缓存</td></tr>
+  </tbody>
+</table>
+<div class="viz" id="viz-uptr">
+  <p class="viz-title">unique_ptr 的所有权转移与 shared_ptr 的计数</p>
+  <p class="viz-hint">切换类型，逐步执行。</p>
+</div>
+<p>现代 C++ 的经验法则：用 <code>std::make_unique</code> / <code>std::make_shared</code> 创建堆对象，不写 <code>new</code>/<code>delete</code>；函数参数只是“借用”对象时，传引用或裸指针，不传智能指针。</p>
+</section>
+
+<section class="sec">
+<h2>拷贝与移动</h2>
+<div class="key">C++ 对象赋值或传参时默认<b>拷贝</b>：对 vector、string 这样持有堆内存的对象，拷贝意味着复制整块数据。当源对象马上就不再需要时（比如函数返回的临时对象），可以<b>移动</b>：直接“偷走”它的内部指针，只需复制几个字节。</div>
+<div class="viz" id="viz-move">
+  <p class="viz-title">拷贝 vs 移动一个 vector</p>
+  <p class="viz-hint">vector 对象本身（栈上）只有三个字段：指向堆上数组的指针、长度、容量。</p>
+</div>
+<pre data-lang="cpp">
+std::vector&lt;int&gt; make_big() {
+    std::vector&lt;int&gt; v(1'000'000, 0);
+    return v;                         // 自动移动（甚至直接省略拷贝），不会复制一百万个元素
+}
+std::vector&lt;int&gt; a = make_big();
+std::vector&lt;int&gt; b = a;              // 拷贝：复制一百万个元素，a、b 各自独立
+std::vector&lt;int&gt; c = std::move(a);   // 移动：c 接管 a 的数组，a 变成空的（但仍然有效）
+</pre>
+<p><code>std::move</code> 本身什么都不移动，它只是把 a 标记为“可以被掏空”，让编译器选择移动构造函数。移动之后 a 仍然是一个合法对象（通常为空），可以重新赋值，但不应再假设它的内容。</p>
+<details class="deep"><summary>Rule of Zero：什么时候需要自己写拷贝和移动</summary><div class="body">
+<p>一个类如果直接管理资源（持有裸指针、文件句柄），就需要自己写析构函数、拷贝构造、拷贝赋值、移动构造、移动赋值这一整套（“Rule of Five”），而且很容易写错。更好的做法是 <b>Rule of Zero</b>：让类的成员都是能自我管理的类型（vector、string、unique_ptr……），这样编译器自动生成的五个函数就全部正确，你一个都不用写。第 5 章的类都遵循这个原则。</p>
+</div></details>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>Python 引用模型</b>变量是名字，对象在堆上。赋值只改名字的指向，方法调用才改对象。</div>
+  <div><b>可变性</b>不可变对象可放心共享；共享可变对象时修改对所有持有者可见。== 比值，is 比身份。</div>
+  <div><b>拷贝深浅</b>浅拷贝只复制外层；嵌套结构要深拷贝。<code>[[0]*3]*3</code> 是共享陷阱。</div>
+  <div><b>Python 回收</b>引用计数归零即释放；引用环由 gc 处理。del 删名字不删对象。</div>
+  <div><b>栈与堆</b>栈变量随作用域自动销毁；堆对象需显式释放。现代 C++ 用容器和智能指针代替 new/delete。</div>
+  <div><b>值/引用/指针</b>引用是别名，不可空、不可改绑；指针存地址，可空、可改指向。</div>
+  <div><b>生命周期</b>引用或指针比对象活得久即悬空，访问是未定义行为。用 AddressSanitizer 排查。</div>
+  <div><b>RAII</b>资源绑定到对象的生命周期，析构时释放。unique_ptr 独占（可移动）、shared_ptr 计数共享。</div>
+  <div><b>拷贝与移动</b>拷贝复制数据，移动转移资源。std::move 只是许可；遵循 Rule of Zero。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>画出下面代码执行后的“名字—对象”图，并写出输出：<pre data-lang="py">
+a = [1, 2]
+b = [a, a]
+a.append(3)
+b[0] = [0]
+print(a, b)
+</pre><span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>输出 <code>[1, 2, 3] [[0], [1, 2, 3]]</code>。b 的两个槽位起初都指向 a 所指的列表；append 修改了这个列表；<code>b[0] = [0]</code> 让 b 的第一个槽位改指向新列表，第二个槽位仍指向原列表。</div></details></li>
+  <li><p>写一个函数 <code>matrix(rows, cols, fill)</code> 返回二维列表，并用一个测试证明修改其中一个元素不会影响其他行。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="py">
+def matrix(rows, cols, fill=0):
+    return [[fill] * cols for _ in range(rows)]
+
+m = matrix(3, 2)
+m[0][0] = 5
+assert m == [[5, 0], [0, 0], [0, 0]]
+</pre>注意若 fill 本身是可变对象（如列表），<code>[fill] * cols</code> 仍会共享，那时需要对每个元素也调用构造或 copy。</div></details></li>
+  <li><p>下面的 C++ 函数有什么问题？怎样修改？<pre data-lang="cpp">
+const std::string&amp; greet(const std::string&amp; name) {
+    std::string s = "Hello, " + name;
+    return s;
+}
+</pre><span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>返回了局部变量 s 的引用，函数结束时 s 被销毁，调用者拿到的是悬空引用。改为按值返回 <code>std::string greet(...)</code> 即可——编译器会用移动或返回值优化，没有额外复制的开销。</div></details></li>
+  <li><p>用 <code>std::unique_ptr</code> 实现一个单向链表节点 <code>struct Node { int value; std::unique_ptr&lt;Node&gt; next; };</code>，写出在链表头部插入和遍历打印的函数。为什么这里 next 不该用 shared_ptr？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="cpp">
+void push_front(std::unique_ptr&lt;Node&gt;&amp; head, int v) {
+    auto n = std::make_unique&lt;Node&gt;();
+    n-&gt;value = v;
+    n-&gt;next = std::move(head);   // 新节点接管旧链表
+    head = std::move(n);         // head 接管新节点
+}
+void print(const Node* p) {      // 只读遍历：借用裸指针
+    for (; p; p = p-&gt;next.get()) std::cout &lt;&lt; p-&gt;value &lt;&lt; ' ';
+}
+</pre>每个节点只被前一个节点拥有，所有权关系是一条链，正好是“独占”。用 shared_ptr 会多出计数开销，也模糊了“谁负责释放”。（补充：很长的链表析构时会递归释放，可能栈溢出，生产代码会在析构函数里改用循环。）</div></details></li>
+  <li><p>Python 中下面的代码运行后，<code>gc.collect()</code> 返回的数大于 0，为什么？<pre data-lang="py">
+import gc
+class Node: pass
+a, b = Node(), Node()
+a.other, b.other = b, a
+del a, b
+print(gc.collect())
+</pre><span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>a、b 两个对象互相引用，del 之后虽然没有名字指向它们，各自的引用计数仍为 1（来自对方），引用计数机制无法释放它们。<code>gc.collect()</code> 触发循环垃圾回收器，它找出这个“只被彼此引用、外部不可达”的环并回收，返回值是回收的对象数。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/copies.py">copies.py</a> <span class="muted">— 赋值、浅拷贝、深拷贝的对象图验证</span></li>
+  <li><a href="代码示例/references.cpp">references.cpp</a>、<a href="代码示例/lifetime.cpp">lifetime.cpp</a> <span class="muted">— 值、引用、指针与生命周期</span></li>
+  <li><a href="代码示例/ownership.cpp">ownership.cpp</a>、<a href="代码示例/move.cpp">move.cpp</a> <span class="muted">— 智能指针与移动语义</span></li>
+  <li><a href="代码示例/managed_file.py">managed_file.py</a> <span class="muted">— Python 的 with 与上下文管理器</span></li>
+  <li><b>教材</b> <span class="muted">— 《C++ 程序设计原理与实践》第 17–19 章（向量与自由存储、拷贝、模板与异常）；Ned Batchelder 的演讲《Facts and Myths about Python Names and Values》。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 880, h: 220,
+    groups: [{ x: 8, y: 10, w: 400, h: 205, label: "Python" }, { x: 420, y: 10, w: 452, h: 205, label: "C++" }],
+    nodes: [
+      { s: 1, x: 100, y: 75, t: "名字与对象", w: 130 },
+      { s: 2, x: 100, y: 165, t: "可变 / 不可变", w: 130 },
+      { s: 3, x: 300, y: 75, t: "浅拷贝与深拷贝", w: 140 },
+      { s: 4, x: 300, y: 165, t: "引用计数回收", w: 140 },
+      { s: 5, x: 510, y: 75, t: "栈与堆", w: 120 },
+      { s: 6, x: 510, y: 165, t: "值/引用/指针", w: 120 },
+      { s: 7, x: 660, y: 120, t: "生命周期与悬空", w: 130 },
+      { s: 8, x: 800, y: 75, t: "RAII 智能指针", w: 120 },
+      { s: 9, x: 800, y: 165, t: "拷贝与移动", w: 120 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 1, b: 3 }, { a: 1, b: 4 }, { a: 5, b: 7 }, { a: 6, b: 7 }, { a: 7, b: 8, label: "解决" }, { a: 8, b: 9 }, { a: 4, b: 8, dash: true, label: "都在自动管理生命期", curve: -40 }]
+  });
+
+  /* 通用：名字—对象图 */
+  function refGraph(svg, st) {
+    V.clear(svg);
+    const pos = {};
+    st.objs.forEach(o => {
+      const n = o.cells ? o.cells.length : 1, cw = o.cw || 46, w = o.cells ? n * cw : (o.w || 70);
+      pos[o.id] = { x: o.x, y: o.y, w, h: 36, cw };
+      V.text(svg, o.x, o.y - 10, o.type || "list", "xs mute", "start");
+      if (o.rc != null) V.text(svg, o.x + w, o.y - 10, "引用数 " + o.rc, "xs b " + (o.rc === 0 ? "bad" : "acc"), "end");
+      if (o.cells) o.cells.forEach((c, i) => {
+        V.rect(svg, o.x + i * cw, o.y, cw, 36, o.cls || "info", 4);
+        if (c.v != null) V.text(svg, o.x + i * cw + cw / 2, o.y + 18, c.v, "mono b");
+        else V.s("circle", { cx: o.x + i * cw + cw / 2, cy: o.y + 18, r: 4, cls: "v-dot hl" }, svg);
+      });
+      else { V.rect(svg, o.x, o.y, w, 36, o.cls || "info", 6); V.text(svg, o.x + w / 2, o.y + 18, o.label, "mono b"); }
+    });
+    st.names.forEach((nm, i) => {
+      const y = (nm.y != null ? nm.y : 30 + i * 60);
+      V.rect(svg, 20, y, 70, 34, nm.cls || "fill", 6);
+      V.text(svg, 55, y + 17, nm.n, "mono b");
+      if (nm.to) { const p = pos[nm.to]; V.arrow(svg, 92, y + 17, p.x - 3, p.y + 18, { cls: nm.ecls || "acc" }); }
+    });
+    st.objs.forEach(o => (o.cells || []).forEach((c, i) => {
+      if (c.ref) {
+        const p = pos[o.id], q = pos[c.ref], up = q.y < p.y;
+        V.arrow(svg, p.x + i * p.cw + p.cw / 2, p.y + (up ? 14 : 22), q.x + (c.dx || q.w / 2), up ? q.y + 39 : q.y - 2, { cls: c.ecls || "" });
+      }
+    }));
+  }
+
+  /* 4.1 名字与对象 */
+  (function () {
+    const host = V.$("#viz-names");
+    const [L, R] = V.grid2(host, null, null, "0.8fr 1.2fr");
+    host.insertBefore(L.parentNode, host.querySelector(".viz-hint").nextSibling);
+    const cv = V.codeView(L, "a = [1, 2]\nb = a\nb.append(3)\na = [9]\nprint(b)", "py");
+    const svg = V.svg(R, 420, 220);
+    const L1 = { id: "L1", x: 200, y: 40 }, L2 = { id: "L2", x: 200, y: 140 };
+    const steps = [
+      { line: 1, names: [], objs: [], text: "开始执行。" },
+      { line: 2, names: [{ n: "a", to: "L1" }], objs: [Object.assign({ cells: [{ v: 1 }, { v: 2 }] }, L1)], text: "创建列表对象 [1, 2]，贴上名字 <b>a</b>。" },
+      { line: 3, names: [{ n: "a", to: "L1" }, { n: "b", to: "L1", ecls: "hl", cls: "hl" }], objs: [Object.assign({ cells: [{ v: 1 }, { v: 2 }] }, L1)], text: "<code>b = a</code>：<b>没有复制</b>，只是把名字 b 也贴到同一个对象上。" },
+      { line: 4, names: [{ n: "a", to: "L1" }, { n: "b", to: "L1" }], objs: [Object.assign({ cells: [{ v: 1 }, { v: 2 }, { v: 3 }], cls: "hl" }, L1)], text: "<code>b.append(3)</code> 修改了<b>对象</b>。a 指向同一个对象，所以 a 也“变成”了 [1, 2, 3]。" },
+      { line: 5, names: [{ n: "a", to: "L2", ecls: "hl", cls: "hl" }, { n: "b", to: "L1" }], objs: [Object.assign({ cells: [{ v: 1 }, { v: 2 }, { v: 3 }] }, L1), Object.assign({ cells: [{ v: 9 }], cls: "ok" }, L2)], text: "<code>a = [9]</code> 是<b>赋值</b>：创建新对象，让 a 改贴过去。b 仍指向原来的列表，不受影响。" },
+      { line: 0, names: [{ n: "a", to: "L2" }, { n: "b", to: "L1" }], objs: [Object.assign({ cells: [{ v: 1 }, { v: 2 }, { v: 3 }] }, L1), Object.assign({ cells: [{ v: 9 }] }, L2)], text: "输出 <code>[1, 2, 3]</code>。" }
+    ];
+    V.stepper(host, { steps, auto: 1500, render(s) { cv.hl(s.line); refGraph(svg, s); } });
+  })();
+
+  /* 4.3 三种复制 */
+  (function () {
+    const host = V.$("#viz-copy");
+    const row = V.controls(host);
+    host.insertBefore(row, host.querySelector(".viz-hint").nextSibling);
+    const svg = V.svg(host, 700, 330);
+    host.insertBefore(svg, row.nextSibling);
+    const txt = V.stepText(host);
+    let mode = "alias", after = false;
+    function draw() {
+      const v00 = after ? 99 : 1;
+      const st = { names: [{ n: "grid", y: 22, to: "outer" }, { n: "g2", y: mode === "alias" ? 110 : 192, to: mode === "alias" ? "outer" : "outer2", cls: "hl", ecls: "hl" }], objs: [] };
+      st.objs.push({ id: "outer", x: 190, y: 22, cells: [{ ref: "in1" }, { ref: "in2" }] });
+      const inner = (cls1) => [{ id: "in1", x: 330, y: 110, cells: [{ v: mode === "deep" ? 1 : v00 }, { v: 2 }], cls: cls1 }, { id: "in2", x: 500, y: 110, cells: [{ v: 3 }, { v: 4 }] }];
+      if (mode === "alias") {
+        st.objs.push(...inner(after ? "hl" : "info"));
+      } else if (mode === "shallow") {
+        st.objs.push(...inner(after ? "hl" : "info"));
+        st.objs.push({ id: "outer2", x: 190, y: 192, cells: [{ ref: "in1", ecls: "hl" }, { ref: "in2", ecls: "hl" }], cls: "ok" });
+      } else {
+        st.objs.push(...inner("info"));
+        st.objs.push({ id: "outer2", x: 190, y: 192, cells: [{ ref: "c1" }, { ref: "c2" }], cls: "ok" });
+        st.objs.push({ id: "c1", x: 330, y: 280, cells: [{ v: v00 }, { v: 2 }], cls: after ? "hl" : "ok" }, { id: "c2", x: 500, y: 280, cells: [{ v: 3 }, { v: 4 }], cls: "ok" });
+      }
+      refGraph(svg, st);
+      const changed = mode !== "deep" && after;
+      const code = { alias: "g2 = grid", shallow: "g2 = grid.copy()", deep: "g2 = copy.deepcopy(grid)" }[mode];
+      const why = { alias: "赋值没有复制任何东西，grid 和 g2 是同一个对象。", shallow: "浅拷贝创建了新的外层列表（绿色），但它的两个槽位仍指向<b>原来的内层列表</b>。", deep: "深拷贝把内层列表也复制了一份，两边完全独立。" }[mode];
+      txt.innerHTML = `<code>${code}</code>：${why}` + (after ? `<br>执行 <code>g2[0][0] = 99</code> 后，grid 是 <b>${changed ? "[[99, 2], [3, 4]] ——被改到了！" : "[[1, 2], [3, 4]] ——不受影响。"}</b>` : "");
+    }
+    V.seg(row, [["alias", "g2 = grid"], ["shallow", "浅拷贝"], ["deep", "深拷贝"]], "alias", m => { mode = m; draw(); });
+    const b = V.button(row, "执行 g2[0][0] = 99", () => { after = !after; b.textContent = after ? "撤销修改" : "执行 g2[0][0] = 99"; draw(); }, "primary");
+    draw();
+  })();
+
+  /* 4.4 引用计数 */
+  (function () {
+    const host = V.$("#viz-rc");
+    const [L, R] = V.grid2(host, null, null, "0.9fr 1.1fr");
+    host.insertBefore(L.parentNode, host.querySelector(".viz-hint").nextSibling);
+    const cv = V.codeView(L, "a = [1, 2, 3]\nb = a\nbox = [a]\ndel a\nb = None\nbox.clear()", "py");
+    const svg = V.svg(R, 420, 200);
+    const O = rc => ({ id: "o", x: 230, y: 70, cells: [{ v: 1 }, { v: 2 }, { v: 3 }], rc, cls: rc === 0 ? "dim" : "info" });
+    const steps = [
+      { line: 1, names: [], objs: [], text: "开始。" },
+      { line: 2, names: [{ n: "a", to: "o" }], objs: [O(1)], text: "创建列表，a 指向它：引用数 <b>1</b>。" },
+      { line: 3, names: [{ n: "a", to: "o" }, { n: "b", to: "o" }], objs: [O(2)], text: "b 也指向它：引用数 <b>2</b>。" },
+      { line: 4, names: [{ n: "a", to: "o" }, { n: "b", to: "o" }, { n: "box", to: "bx" }], objs: [O(3), { id: "bx", x: 110, y: 160, cells: [{ ref: "o", dx: 20 }], cls: "violet" }], text: "列表 box 的一个槽位也引用了它：引用数 <b>3</b>。容器里的槽位和名字一样算引用。" },
+      { line: 5, names: [{ n: "b", to: "o", y: 90 }, { n: "box", to: "bx", y: 150 }], objs: [O(2), { id: "bx", x: 110, y: 160, cells: [{ ref: "o", dx: 20 }], cls: "violet" }], text: "<code>del a</code> 删除名字 a：引用数降为 <b>2</b>。对象本身还在。" },
+      { line: 6, names: [{ n: "b", y: 90 }, { n: "box", to: "bx", y: 150 }], objs: [O(1), { id: "bx", x: 110, y: 160, cells: [{ ref: "o", dx: 20 }], cls: "violet" }], text: "b 改指向 None：引用数 <b>1</b>，只剩 box 里的那个。" },
+      { line: 0, names: [{ n: "b", y: 90 }, { n: "box", to: "bx", y: 150 }], objs: [O(0), { id: "bx", x: 110, y: 160, cells: [], cls: "violet", w: 46 }], text: "box 清空：引用数归 <b>0</b>，对象<b>立即被释放</b>。" }
+    ];
+    V.stepper(host, { steps, auto: 1400, render(s) { cv.hl(s.line); refGraph(svg, s); } });
+  })();
+
+  /* 4.5 栈与堆 */
+  (function () {
+    const host = V.$("#viz-stackheap");
+    const [L, R] = V.grid2(host, null, null, "1fr 1fr");
+    host.insertBefore(L.parentNode, host.querySelector(".viz-hint").nextSibling);
+    const cv = V.codeView(L, `int* make(int n) {
+    int local = n * 2;
+    int* p = new int(local);
+    return p;
+}
+int main() {
+    int x = 5;
+    int* q = make(x);
+    delete q;
+    return 0;
+}`, "cpp");
+    const svg = V.svg(R, 380, 340);
+    const steps = [
+      { line: 7, stack: [["main", [["x", "?"], ["q", "?"]]]], heap: [], text: "进入 main：栈上为 x、q 分配空间（只是把栈指针挪一下）。" },
+      { line: 8, stack: [["main", [["x", "5"], ["q", "?"]]]], heap: [], text: "x = 5。" },
+      { line: 2, stack: [["main", [["x", "5"], ["q", "?"]]], ["make", [["n", "5"], ["local", "?"], ["p", "?"]]]], heap: [], text: "调用 make(x)：<b>压入新的栈帧</b>，参数 n 是 x 的副本。" },
+      { line: 3, stack: [["main", [["x", "5"], ["q", "?"]]], ["make", [["n", "5"], ["local", "10"], ["p", "?"]]]], heap: [], text: "local = 10，在栈上。" },
+      { line: 4, stack: [["main", [["x", "5"], ["q", "?"]]], ["make", [["n", "5"], ["local", "10"], ["p", "→堆"]]]], heap: [["int", "10", "hl"]], ptr: [1, 2], text: "<code>new int(local)</code>：在<b>堆</b>上分配一个 int，p（栈上）保存它的地址。" },
+      { line: 8, stack: [["main", [["x", "5"], ["q", "→堆"]]]], heap: [["int", "10", ""]], ptr: [0, 1], text: "make 返回：它的栈帧（n、local、p）<b>全部自动销毁</b>。但堆上的 int 还活着，地址被交给了 q。" },
+      { line: 9, stack: [["main", [["x", "5"], ["q", "→堆"]]]], heap: [["int", "10", ""]], ptr: [0, 1], text: "如果这里忘了 delete，这块堆内存就再也没人能释放——<b>内存泄漏</b>。" },
+      { line: 10, stack: [["main", [["x", "5"], ["q", "悬空"]]]], heap: [["已释放", "", "dim"]], text: "<code>delete q</code>：释放堆内存。q 里仍是旧地址，成了<b>悬空指针</b>，不能再解引用。" },
+      { line: 11, stack: [], heap: [], text: "main 返回，所有栈变量销毁，程序结束。" }
+    ];
+    V.stepper(host, { steps, auto: 1500, render(s) {
+      cv.hl(s.line);
+      V.clear(svg);
+      V.text(svg, 10, 12, "栈（高地址 ↓ 向下增长）", "xs b mute", "start");
+      V.text(svg, 10, 230, "堆（new 分配）", "xs b mute", "start");
+      V.line(svg, 0, 218, 380, 218, "thin dash");
+      let y = 22; const fy = [];
+      s.stack.forEach(([name, vars], k) => {
+        const hgt = 22 + vars.length * 26;
+        V.rect(svg, 10, y, 240, hgt, k === s.stack.length - 1 ? "hl" : "fill", 7);
+        V.text(svg, 20, y + 11, name + " 的帧", "xs b", "start");
+        const rows = [];
+        vars.forEach(([n, v], j) => { V.text(svg, 30, y + 32 + j * 26, n, "mono sm", "start"); V.rect(svg, 120, y + 21 + j * 26, 120, 22, "", 4); V.text(svg, 180, y + 32 + j * 26, v, "mono sm"); rows.push(y + 32 + j * 26); });
+        fy.push(rows);
+        y += hgt + 6;
+      });
+      s.heap.forEach(([t, v, cls], i) => { V.box(svg, 140, 250, 110, 44, { label: v || t, sub: v ? t : "", cls: cls || "info" }); });
+      if (s.ptr) { const yy = fy[s.ptr[0]][s.ptr[1]]; V.arrow(svg, 242, yy, 252, 248, { cls: "acc", curve: -40 }); }
+    } });
+  })();
+
+  /* 4.6 指针与引用 */
+  (function () {
+    const host = V.$("#viz-ptr");
+    const [L, R] = V.grid2(host, null, null, "0.85fr 1.15fr");
+    host.insertBefore(L.parentNode, host.querySelector(".viz-hint").nextSibling);
+    const cv = V.codeView(L, `int x = 5;
+int y = 9;
+int& r = x;
+r = 6;
+int* p = &x;
+*p = 7;
+p = &y;
+*p = 8;`, "cpp");
+    const svg = V.svg(R, 460, 210);
+    const cells = (x, y, p) => [["x", x, "0x100"], ["y", y, "0x104"], ["p", p, "0x108"]];
+    const steps = [
+      { line: 1, c: cells("?", "?", "?"), text: "三个变量各占一块内存（地址是示意）。" },
+      { line: 2, c: cells("5", "?", "?"), hl: 0, text: "x = 5。" },
+      { line: 3, c: cells("5", "9", "?"), hl: 1, text: "y = 9。" },
+      { line: 4, c: cells("5", "9", "?"), r: true, text: "<code>int&amp; r = x</code>：r 是 x 的<b>别名</b>，不占新的变量格子，名字 r 直接贴在 x 上。" },
+      { line: 5, c: cells("6", "9", "?"), r: true, hl: 0, text: "<code>r = 6</code> 就是 <code>x = 6</code>。" },
+      { line: 6, c: cells("6", "9", "0x100"), r: true, hl: 2, pto: 0, text: "<code>p = &amp;x</code>：p 是一个独立的变量，里面存的是 x 的<b>地址</b> 0x100。" },
+      { line: 7, c: cells("7", "9", "0x100"), r: true, hl: 0, pto: 0, text: "<code>*p = 7</code>：顺着 p 存的地址找到 x，把 x 改成 7。<b>*</b> 叫解引用。" },
+      { line: 8, c: cells("7", "9", "0x104"), r: true, hl: 2, pto: 1, text: "<code>p = &amp;y</code>：p 改为存 y 的地址——指针可以改指向，引用不行。" },
+      { line: 0, c: cells("7", "8", "0x104"), r: true, hl: 1, pto: 1, text: "<code>*p = 8</code> 修改的是 y。最终 x = 7，y = 8。" }
+    ];
+    V.stepper(host, { steps, auto: 1400, render(s) {
+      cv.hl(s.line);
+      V.clear(svg);
+      s.c.forEach(([n, v, addr], i) => {
+        const x = 30 + i * 140;
+        V.text(svg, x + 50, 44, n, "b mono");
+        V.rect(svg, x, 60, 100, 50, s.hl === i ? "hl" : (i === 2 ? "violet" : "info"), 6);
+        V.text(svg, x + 50, 85, v, "mono b lg");
+        V.text(svg, x + 50, 126, addr, "xs mono mute");
+      });
+      if (s.r) { V.text(svg, 80, 20, "r（x 的别名）", "sm b acc"); }
+      if (s.pto != null) V.arrow(svg, 330, 112, 30 + s.pto * 140 + 60, 112, { cls: "hl", curve: s.pto === 0 ? 50 : 40 });
+    } });
+  })();
+
+  /* 4.8 智能指针 */
+  (function () {
+    const host = V.$("#viz-uptr");
+    const row = V.controls(host);
+    host.insertBefore(row, host.querySelector(".viz-hint").nextSibling);
+    const wrap = V.h("div", {});
+    host.insertBefore(wrap, row.nextSibling);
+    const progs = {
+      unique: { src: `{
+    auto a = std::make_unique<Img>();
+    auto b = std::move(a);
+    // auto c = b;  // 编译错误：不能复制
+    b.reset();
+}`, steps: [
+        { line: 2, own: [], obj: null, text: "进入作用域。" },
+        { line: 3, own: [["a", true], ["b", null]], obj: "live", text: "make_unique 在堆上创建 Img，a 是它<b>唯一的所有者</b>。" },
+        { line: 4, own: [["a", false], ["b", true]], obj: "live", text: "<code>std::move(a)</code>：所有权<b>转移</b>给 b，a 变成空指针。始终只有一个所有者。" },
+        { line: 5, own: [["a", false], ["b", true]], obj: "live", text: "复制 unique_ptr 会编译失败——这正是“独占”的保证，由编译器强制执行。" },
+        { line: 6, own: [["a", false], ["b", false]], obj: "dead", text: "<code>b.reset()</code>（或 b 离开作用域）：所有者放手，Img 被<b>立即释放</b>。" }
+      ] },
+      shared: { src: `{
+    auto a = std::make_shared<Img>();
+    {
+        auto b = a;      // 复制：计数 +1
+    }                    // b 销毁：计数 -1
+    a.reset();           // 计数 0：释放
+}`, steps: [
+        { line: 2, own: [], obj: null, text: "进入作用域。" },
+        { line: 3, own: [["a", true]], obj: "live", rc: 1, text: "make_shared 创建 Img 和一个<b>控制块</b>，引用计数 1。" },
+        { line: 5, own: [["a", true], ["b", true]], obj: "live", rc: 2, text: "复制 shared_ptr：a、b 共同拥有，计数 <b>2</b>。" },
+        { line: 6, own: [["a", true]], obj: "live", rc: 1, text: "内层作用域结束，b 析构：计数减到 <b>1</b>，对象仍在。" },
+        { line: 7, own: [["a", false]], obj: "dead", rc: 0, text: "a.reset()：计数归 <b>0</b>，最后一个所有者放手，对象被释放。" }
+      ] }
+    };
+    let stepper = null;
+    function load(k) {
+      V.clear(wrap);
+      const p = progs[k];
+      const [L, R] = V.grid2(wrap, null, null, "1fr 1fr");
+      const cv = V.codeView(L, p.src, "cpp");
+      const svg = V.svg(R, 380, 180);
+      const render = s => {
+        cv.hl(s.line);
+        V.clear(svg);
+        s.own.forEach(([n, has], i) => {
+          const y = 30 + i * 70;
+          V.box(svg, 20, y, 100, 44, { label: n, sub: has ? "拥有" : has === false ? "空 (nullptr)" : "", cls: has ? "accent" : "dim", labelCls: "mono b" });
+          if (has && s.obj === "live") V.arrow(svg, 122, y + 22, 238, 80, { cls: "acc" });
+        });
+        if (s.obj) V.box(svg, 240, 55, 120, 54, { label: s.obj === "live" ? "Img 对象" : "已释放", sub: s.rc != null ? "计数 " + s.rc : "堆上", cls: s.obj === "live" ? "info" : "bad" });
+      };
+      if (stepper) { stepper.row.remove(); stepper.txt.remove(); }
+      stepper = V.stepper(host, { steps: p.steps, render, auto: 1500 });
+    }
+    V.seg(row, [["unique", "unique_ptr：独占"], ["shared", "shared_ptr：共享计数"]], "unique", load);
+    load("unique");
+  })();
+
+  /* 4.9 拷贝 vs 移动 */
+  (function () {
+    const host = V.$("#viz-move");
+    const row = V.controls(host);
+    host.insertBefore(row, host.querySelector(".viz-hint").nextSibling);
+    const svg = V.svg(host, 720, 240);
+    host.insertBefore(svg, row.nextSibling);
+    const txt = V.stepText(host);
+    function vec(x, y, name, ptr, n, cls) {
+      V.text(svg, x + 70, y - 12, name, "b mono");
+      V.rect(svg, x, y, 140, 84, cls || "fill", 8);
+      [["ptr", ptr], ["size", n], ["cap", n]].forEach(([k, v], i) => { V.text(svg, x + 12, y + 16 + i * 25, k, "xs mono mute", "start"); V.text(svg, x + 128, y + 16 + i * 25, v, "sm mono b", "end"); });
+    }
+    function buf(x, y, label, cls) { V.drawArray(svg, ["7", "1", "…", "4"], { x, y, w: 44, h: 36, cls: () => cls, index: false }); V.text(svg, x + 88, y + 52, label, "xs mute"); }
+    function draw(mode) {
+      V.clear(svg);
+      V.text(svg, 10, 16, "栈", "xs b mute", "start"); V.text(svg, 10, 150, "堆", "xs b mute", "start"); V.line(svg, 0, 140, 720, 140, "thin dash");
+      if (mode === "before") {
+        vec(60, 40, "a", "0xA0", 4); buf(60, 170, "a 的数组 @0xA0", "info");
+        V.arrow(svg, 130, 126, 140, 168, { cls: "acc" });
+        txt.innerHTML = "a 是一个 vector：栈上的对象只有 3 个字段，真正的元素在堆上。";
+      } else if (mode === "copy") {
+        vec(60, 40, "a", "0xA0", 4); buf(60, 170, "a 的数组 @0xA0", "info"); V.arrow(svg, 130, 126, 140, 168, { cls: "acc" });
+        vec(420, 40, "b", "0xB0", 4, "ok"); buf(420, 170, "b 的新数组 @0xB0", "ok"); V.arrow(svg, 490, 126, 500, 168, { cls: "ok" });
+        V.arrow(svg, 240, 188, 418, 188, { cls: "hl", label: "逐个复制 n 个元素" });
+        txt.innerHTML = "<code>b = a</code>（拷贝）：b 申请<b>新的</b>堆数组，把 a 的元素逐个复制过去。成本与元素个数成正比；之后 a、b 完全独立。";
+      } else {
+        vec(60, 40, "a", "null", 0, "dim");
+        vec(420, 40, "c", "0xA0", 4, "ok"); buf(240, 170, "原来 a 的数组 @0xA0", "info");
+        V.arrow(svg, 490, 126, 340, 168, { cls: "ok" });
+        V.arrow(svg, 202, 82, 418, 82, { cls: "hl", label: "只复制 3 个字段，再把 a 清空" });
+        txt.innerHTML = "<code>c = std::move(a)</code>（移动）：c 直接接管 a 的堆数组，只复制了指针、长度、容量 3 个字段，然后把 a 置空。无论有多少元素，成本都一样。";
+      }
+    }
+    V.seg(row, [["before", "原始状态"], ["copy", "拷贝 b = a"], ["move", "移动 c = std::move(a)"]], "before", draw);
+    draw("before");
+  })();
+});
+</script>
+</body>
+</html>

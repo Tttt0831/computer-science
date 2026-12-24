@@ -1,0 +1,533 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 3 章 并发与同步 · 操作系统 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="04" data-chapter="3">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">操作系统 · 第 3 章</p>
+  <h1>并发与同步</h1>
+  <p class="lead">多个线程共享同一块内存，通信很方便，但也带来了一类新的 bug：结果取决于线程执行的先后顺序，而这个顺序每次运行都可能不同。这一章从一个“加一都会算错”的例子出发，看清问题的根源，再依次介绍解决它的工具——锁、条件变量、信号量——以及使用它们时会遇到的新问题：死锁。</p>
+  <p class="question"><b>核心问题</b>多个线程同时读写共享数据时，怎样保证结果正确？</p>
+  <div class="chips"><span class="chip">约 120 分钟</span><span class="chip">8 节</span><span class="chip">交互：你来当调度器 · 加锁 · test-and-set · 条件变量 · 有界缓冲区 · 信号量 · 哲学家就餐 · 事件循环</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>竞态条件</h2>
+<div class="key">一行 <code>count = count + 1</code> 在机器上是三条指令：<b>读</b>到寄存器、<b>加一</b>、<b>写回</b>内存。两个线程同时执行它时，调度器可能在任意两条指令之间切换线程。如果两个线程都在对方写回之前读到了旧值，其中一次加一就会<b>丢失</b>。像这样结果依赖于执行时序的情况叫<b>竞态条件</b>（race condition）。</div>
+<div class="viz" id="viz-race">
+  <p class="viz-title">你来当调度器</p>
+  <p class="viz-hint">两个线程各把 count 加一，期望结果是 2。点按钮决定下一步执行哪个线程的哪条指令；试着让结果变成 1。</p>
+</div>
+<p>竞态 bug 最麻烦的地方是<b>不可重现</b>：绝大多数时候线程不会恰好在那两条指令之间被切换，程序运行一千次都正确，第一千零一次出错。在多核上，两个线程真正同时执行，出错的概率更高。加打印语句调试还会改变时序，让 bug 消失。所以并发程序的正确性不能靠测试来保证，要靠设计。</p>
+<div class="warn">在 Python 中，<code>count += 1</code> 同样不是原子操作：它会被编译成读取、相加、写回几条字节码，GIL 可以在它们之间切换线程。GIL 只保证单条字节码不被打断，不能替代锁。</div>
+</section>
+
+<section class="sec">
+<h2>临界区与互斥</h2>
+<div class="key">访问共享数据的那段代码叫<b>临界区</b>。解决竞态的办法是<b>互斥</b>：保证同一时刻最多只有一个线程在临界区内。最常用的工具是<b>锁</b>（mutex）：进入临界区前 <code>lock()</code>，离开时 <code>unlock()</code>；锁已被别人持有时，<code>lock()</code> 会让当前线程等待。一个正确的互斥方案还要满足：没有线程在临界区时，想进入的线程必须能进入（<b>前进</b>）；每个等待者最终都能进入（<b>有限等待</b>）。</div>
+<div class="viz" id="viz-lock">
+  <p class="viz-title">加锁之后，再当一次调度器</p>
+  <p class="viz-hint">这次每个线程先 lock 再执行三条指令。无论你怎样安排顺序，结果都是 2。注意持有锁的线程被切换走时，另一个线程只能等待。</p>
+</div>
+<pre data-lang="python" data-title="locked_counter.py（节选）">
+lock = Lock()
+def work():
+    global counter
+    for _ in range(1000):
+        with lock:            # 进入时 acquire，离开时（包括出异常）release
+            counter += 1      # 临界区：尽量短
+</pre>
+<p>锁保护的是<b>数据</b>而不是代码：所有访问 counter 的地方都要持有同一把锁，漏掉一处就前功尽弃。临界区应尽量短，因为在里面的时间越长，其他线程等待的时间越长，多核的并行优势就越小。锁也有<b>粒度</b>问题：一把大锁保护所有数据最简单但并发度低；每个数据结构一把锁并发度高，但更容易出错（见本章的死锁）。</p>
+</section>
+
+<section class="sec">
+<h2>锁是怎样实现的</h2>
+<div class="key">用一个普通变量做标志不行：“检查标志是 0”和“把它设成 1”是两个独立的步骤，两个线程可能都在对方设置之前检查成功。真正的锁依赖硬件提供的<b>原子指令</b>，例如 <b>test-and-set</b>（读出旧值并写入 1，一步完成，中间不会被打断）或 <b>compare-and-swap</b>。在单核上也可以靠关中断实现互斥，但这只有内核能做，而且在多核上无效。</div>
+<div class="viz" id="viz-tas">
+  <p class="viz-title">两个核同时抢一把锁</p>
+  <p class="viz-hint">切换实现方式并单步观察。flag 是内存中的锁变量，0 表示空闲。</p>
+</div>
+<p>上面的 test-and-set 锁叫<b>自旋锁</b>：抢不到就在循环里反复尝试，一直占着 CPU。如果持有锁的线程很快就会释放（几百个时钟周期），自旋比睡眠更划算；如果要等很久，自旋就是浪费。实际的锁（如 Linux 的 futex、pthread_mutex）是两者的结合：先自旋一小会儿，抢不到就通过系统调用让内核把线程挂起，等锁释放时再唤醒。没有竞争时，加锁和解锁完全在用户态完成，不需要进入内核。</p>
+<table>
+  <thead><tr><th>原子操作</th><th>做什么</th><th>常见用途</th></tr></thead>
+  <tbody>
+    <tr><td>test-and-set</td><td>把 1 写入，返回旧值</td><td>最简单的自旋锁</td></tr>
+    <tr><td>compare-and-swap（CAS）</td><td>若当前值等于期望值，就写入新值；返回是否成功</td><td>无锁数据结构、乐观更新</td></tr>
+    <tr><td>fetch-and-add</td><td>加上一个数，返回旧值</td><td>计数器、排号锁（ticket lock）</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2>条件变量</h2>
+<div class="key">锁解决“不要同时进入”，但线程间还常常需要“等某件事发生”：消费者要等缓冲区里有数据，父线程要等子线程完成。<b>条件变量</b>提供两个操作：<code>wait(cv, m)</code> 原子地释放锁 m 并睡眠，被唤醒后重新获得锁再返回；<code>signal(cv)</code> 唤醒一个等待者。条件本身（例如“缓冲区非空”）存放在受锁保护的共享变量里，条件变量只负责睡眠和唤醒。</div>
+<div class="viz" id="viz-cv">
+  <p class="viz-title">一个生产者、两个消费者：if 还是 while</p>
+  <p class="viz-hint">切换消费者检查条件的写法，单步观察。关键在第 4 步：被唤醒的 C1 真正运行时，条件还成立吗？</p>
+</div>
+<pre data-lang="c" data-title="条件变量的标准用法">
+// 等待方
+lock(&amp;m);
+while (count == 0)        // 必须是 while：醒来后要重新检查
+    wait(&amp;cv, &amp;m);        // 原子地：释放 m、睡眠；醒来时重新获得 m
+take_item();  count--;
+unlock(&amp;m);
+
+// 通知方
+lock(&amp;m);
+put_item();   count++;
+signal(&amp;cv);              // 唤醒一个等待者（不保证它马上运行）
+unlock(&amp;m);
+</pre>
+<p>为什么必须用 while？因为 signal 只是把等待者变为就绪，并不保证它立刻运行（这叫 Mesa 语义，几乎所有实际系统都如此）。在它真正运行之前，别的线程可能已经抢先改变了条件；此外某些系统允许“虚假唤醒”。所以规则很简单：<b>醒来后总要重新检查条件</b>。另一个常见错误是不加锁就修改条件或调用 signal，可能导致等待者错过通知而永远睡下去。</p>
+</section>
+
+<section class="sec">
+<h2>生产者—消费者</h2>
+<div class="key">一组线程产生数据放进<b>有界缓冲区</b>，另一组从中取出处理，这是并发程序中最常见的结构：管道、Web 服务器的请求队列、数据加载器都是如此。规则只有两条：缓冲区满了，生产者等待；空了，消费者等待。Python 的 <code>queue.Queue(maxsize=N)</code> 内部就是一把锁加两个条件变量（not_full、not_empty）。</div>
+<div class="viz" id="viz-pc">
+  <p class="viz-title">缓冲区能做什么，不能做什么</p>
+  <p class="viz-hint">调整生产方式、消费速度和缓冲区容量，观察 60 个时间单位内缓冲区里的数据量。</p>
+</div>
+<p>这个模拟说明了缓冲区的作用：它能<b>平滑短期波动</b>——生产者一阵一阵地产生数据时，足够大的缓冲区能把高峰存下来，等消费者慢慢处理；但它不能改变<b>长期吞吐量</b>，后者由较慢的一方决定。如果生产平均比消费快，缓冲区迟早会满，再大也只是推迟生产者阻塞的时间（还会让数据在队列里等得更久）。PyTorch 的 DataLoader 用多个工作进程预取数据，正是同一个模型：<code>prefetch_factor</code> 是缓冲区大小，<code>num_workers</code> 决定生产速度。</p>
+</section>
+
+<section class="sec">
+<h2>信号量</h2>
+<div class="key"><b>信号量</b>是一个整数计数器加两个原子操作：<b>P</b>（wait / acquire）把它减一，如果结果小于 0 就等待；<b>V</b>（signal / release）把它加一，如果有等待者就唤醒一个。初值决定了用途：初值为 1 时它就是一把锁；初值为 0 时用来表达“先后顺序”（等某个事件）；初值为 N 时表示 N 个同类资源。</div>
+<div class="viz" id="viz-sem">
+  <p class="viz-title">停车场：初值为 3 的信号量</p>
+  <p class="viz-hint">点按钮让车辆到达（P）或离开（V）。车位满时，新到的车在入口排队，有车离开时第一辆被放进来。</p>
+</div>
+<pre data-lang="python" data-title="用三个信号量实现有界缓冲区">
+empty = Semaphore(N)   # 空位数
+full  = Semaphore(0)   # 数据数
+mutex = Semaphore(1)   # 保护缓冲区本身
+
+def producer(item):        def consumer():
+    empty.acquire()            full.acquire()
+    with mutex:                with mutex:
+        buf.append(item)           item = buf.popleft()
+    full.release()             empty.release()
+                               return item
+</pre>
+<p>注意获取顺序：先 <code>empty.acquire()</code> 再拿 mutex。如果反过来，生产者拿着 mutex 等空位，消费者却需要 mutex 才能腾出空位——两边互相等待，程序卡死。这正是下一节的主题。信号量功能强大，但计数的含义完全靠程序员在脑中维护，出错时很难排查；能用锁 + 条件变量或现成的线程安全队列解决的，就不要自己用信号量拼。</p>
+</section>
+
+<section class="sec">
+<h2>死锁</h2>
+<div class="key">一组线程中每一个都在等待另一个持有的资源，谁也无法前进，这就是<b>死锁</b>。它要同时满足四个条件：<b>互斥</b>（资源一次只能给一个线程）、<b>持有并等待</b>（拿着一个资源去等另一个）、<b>不可抢占</b>（不能强行收回）、<b>循环等待</b>（等待关系形成环）。破坏其中任何一个，死锁就不会发生；实践中最常用的是给所有锁规定一个<b>全局获取顺序</b>，从而消除循环等待。</div>
+<div class="viz" id="viz-dine">
+  <p class="viz-title">哲学家就餐</p>
+  <p class="viz-hint">五位哲学家围坐，每两人之间一把叉子，吃饭需要同时拿到左右两把。切换拿叉子的规则，单步观察。</p>
+</div>
+<table>
+  <thead><tr><th>策略</th><th>做法</th><th>破坏的条件</th></tr></thead>
+  <tbody>
+    <tr><td>锁排序</td><td>所有线程按同一顺序获取锁（例如按地址或编号）</td><td>循环等待</td></tr>
+    <tr><td>一次性获取 / 尝试后退让</td><td>用 try_lock，拿不全就释放已有的，稍后重试</td><td>持有并等待</td></tr>
+    <tr><td>超时</td><td>等待超过时限就放弃并报错</td><td>（把永久卡死变成可处理的错误）</td></tr>
+    <tr><td>检测与恢复</td><td>维护“谁在等谁”的图，发现环就终止其中一个（数据库常用）</td><td>事后打破</td></tr>
+  </tbody>
+</table>
+<p>数据库系统会定期在“等待图”中检测环路，发现死锁就回滚其中一个事务（「数据库系统」第 5 章）；<code>deadlock_model.py</code> 就是这个检测算法的最简版本。一般应用程序则主要依靠锁排序和超时来预防。</p>
+</section>
+
+<section class="sec">
+<h2>其他并发模型</h2>
+<div class="key">“共享内存 + 锁”不是唯一的选择。<b>消息传递</b>让线程或进程之间不共享数据、只发送消息（Go 的 channel、Erlang 的 actor、Python 的 <code>multiprocessing.Queue</code>）；<b>事件循环与协程</b>在单个线程内交替执行多个任务，只在 <code>await</code> 处切换（Python asyncio、JavaScript），特别适合大量网络 I/O；<b>数据并行</b>把同一操作分给许多执行单元，各自处理不同的数据（GPU、map-reduce）。</div>
+<div class="viz" id="viz-loop">
+  <p class="viz-title">三个请求，每个都要等 4 个单位的网络 I/O</p>
+  <p class="viz-hint">切换模型。两种方式完成所有请求的时间相同，区别在于切换发生在哪里、需要多少资源。</p>
+</div>
+<p>事件循环的好处是任务只在 <code>await</code> 处让出 CPU，两个 await 之间的代码不会被别的任务打断，因此单线程内不会出现本章开头那种竞态；创建一个协程只需要几 KB 内存，一个进程可以同时维持上万个连接。代价是：任何一段不 await 的长时间计算（或一个阻塞调用，如 <code>time.sleep</code>）都会卡住整个事件循环；CPU 密集的工作仍然需要多进程。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>竞态条件</b>读—改—写被打断导致更新丢失；不可重现，靠设计而非测试保证正确。</div>
+  <div><b>互斥</b>临界区同一时刻只允许一个线程；锁保护数据，所有访问都要加同一把锁。</div>
+  <div><b>锁的实现</b>依赖 test-and-set、CAS 等原子指令；实际的锁先自旋再睡眠。</div>
+  <div><b>条件变量</b>wait 原子地释放锁并睡眠；醒来后用 while 重新检查条件。</div>
+  <div><b>生产者—消费者</b>满则生产者等，空则消费者等；缓冲区平滑波动，不改变长期吞吐。</div>
+  <div><b>信号量</b>计数器 + P / V；初值 1 是锁，0 表示顺序，N 表示资源池。</div>
+  <div><b>死锁</b>互斥、持有并等待、不可抢占、循环等待；最常用锁排序打破循环。</div>
+  <div><b>其他模型</b>消息传递、事件循环与协程、数据并行；asyncio 只在 await 处切换。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>两个线程各执行 <code>count = count + 1</code> 一次，count 初值为 0。最终结果可能是哪些值？如果每个线程执行 1000 次，最终结果的最小可能值是多少？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>各执行一次时可能是 1 或 2。各执行 1000 次时，直觉上最小是 1000，但实际上最小可以是 <b>2</b>：线程 A 读到 0 后被切走；B 执行 999 次；A 写回 1；B 读到 1 后被切走；A 执行完剩下 999 次；B 写回 2。这个例子说明竞态的后果可能远比“少加几次”严重。</div></details></li>
+  <li><p>下面的“锁”有什么问题？<code>while (flag) {} flag = 1; /* 临界区 */ flag = 0;</code><span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>检查 flag 和设置 flag 是两步。两个线程可能都在对方设置之前看到 flag == 0，于是都把 flag 设成 1 并同时进入临界区。需要用 test-and-set 等原子指令把“检查并设置”合成一步。</div></details></li>
+  <li><p>条件变量的等待方为什么必须写成 <code>while (!cond) wait(...)</code> 而不是 <code>if</code>？给出一个 if 会出错的具体执行顺序。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>signal 只把等待者变为就绪，不保证它立即运行。例：C1 发现缓冲区空，wait；生产者放入一个数据并 signal；在 C1 运行之前，C2 拿锁取走了这个数据；C1 醒来时缓冲区又空了，用 if 会直接取数据而出错，用 while 会重新检查并继续等待。此外虚假唤醒也要求重新检查。</div></details></li>
+  <li><p>线程 1 执行 <code>lock(A); lock(B);</code>，线程 2 执行 <code>lock(B); lock(A);</code>。说明为什么可能死锁，并指出死锁的四个条件分别体现在哪里。最简单的修复方法是什么？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>线程 1 拿到 A，线程 2 拿到 B，然后各自等对方的锁。互斥：锁一次只能一个线程持有；持有并等待：各自拿着一把去等另一把；不可抢占：不能强行拿走别人的锁；循环等待：1 等 2、2 等 1。修复：规定两个线程都先拿 A 再拿 B，消除循环等待。</div></details></li>
+  <li><p>一个 asyncio 程序同时处理 1000 个网络连接，其中某个请求的处理函数里调用了 <code>time.sleep(1)</code>（而不是 <code>await asyncio.sleep(1)</code>）。会发生什么？如果函数里有一段需要 2 秒的纯计算呢？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>time.sleep 是阻塞调用，不会把控制权交还事件循环，整个线程（也就是所有 1000 个连接）都会停顿 1 秒。纯计算同理：两个 await 之间的代码独占线程，2 秒内其他连接都得不到处理。解决办法：阻塞调用改用异步版本，或用 <code>asyncio.to_thread</code> / 进程池把阻塞与计算工作移出事件循环。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/lost_update.py">lost_update.py</a> <span class="muted">— 用固定的读写顺序重现“丢失更新”</span></li>
+  <li><a href="代码示例/locked_counter.py">locked_counter.py</a> <span class="muted">— 4 个线程各加 1000 次，用锁保证结果为 4000</span></li>
+  <li><a href="代码示例/bounded_queue.py">bounded_queue.py</a> <span class="muted">— 容量为 2 的 Queue：生产者—消费者，并用 None 通知结束</span></li>
+  <li><a href="代码示例/deadlock_model.py">deadlock_model.py</a> <span class="muted">— 在“谁在等谁”的图中检测环路</span></li>
+  <li><a href="代码示例/coroutines.py">coroutines.py</a> <span class="muted">— asyncio.gather 并发运行三个协程</span></li>
+  <li><b>延伸</b> <span class="muted">— OSTEP 第 26–33 章（并发、线程 API、锁、基于锁的数据结构、条件变量、信号量、常见并发问题、事件驱动并发）；《The Little Book of Semaphores》。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 210,
+    groups: [{ x: 8, y: 10, w: 180, h: 190, label: "问题" }, { x: 200, y: 10, w: 430, h: 190, label: "同步工具" }, { x: 642, y: 10, w: 210, h: 190, label: "风险与替代" }],
+    nodes: [
+      { s: 1, x: 98, y: 62, t: "竞态条件", w: 150 },
+      { s: 2, x: 98, y: 150, t: "临界区与互斥", w: 150 },
+      { s: 3, x: 305, y: 62, t: "锁的实现", w: 170 },
+      { s: 4, x: 305, y: 150, t: "条件变量", w: 170 },
+      { s: 5, x: 520, y: 150, t: "生产者—消费者", w: 180, cls: "accent" },
+      { s: 6, x: 520, y: 62, t: "信号量", w: 180 },
+      { s: 7, x: 747, y: 62, t: "死锁", w: 160 },
+      { s: 8, x: 747, y: 150, t: "其他并发模型", w: 160 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 2, b: 4 }, { a: 4, b: 5 }, { a: 6, b: 5 }, { a: 6, b: 7 }]
+  });
+
+  /* 3.1 / 3.2 你来当调度器 */
+  function scheduler(sel, withLock) {
+    const host = V.$(sel);
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, withLock ? 272 : 205);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const prog = withLock ? ["lock()", "r = count", "r = r + 1", "count = r", "unlock()"] : ["r = count", "r = r + 1", "count = r"];
+    let S;
+    function reset() { S = { count: 0, lock: null, T: [{ pc: 0, r: "?" }, { pc: 0, r: "?" }], log: [], last: null, msg: "" }; draw(); }
+    function step(k) {
+      const t = S.T[k], other = 1 - k, name = "T" + (k + 1);
+      if (t.pc >= prog.length) { S.msg = name + " 已经执行完了。"; draw(); return; }
+      const ins = prog[t.pc];
+      S.last = k;
+      if (ins === "lock()") {
+        if (S.lock != null && S.lock !== k) { S.msg = name + " 想获取锁，但锁被 T" + (other + 1) + " 持有：" + name + " 只能等待（这一步什么也没做成）。"; S.log.push(name + "：等待锁"); draw(); return; }
+        S.lock = k;
+      } else if (ins === "r = count") t.r = S.count;
+      else if (ins === "r = r + 1") t.r = t.r + 1;
+      else if (ins === "count = r") S.count = t.r;
+      else if (ins === "unlock()") S.lock = null;
+      S.log.push(name + "：" + ins + (ins === "r = count" ? "（读到 " + t.r + "）" : ins === "count = r" ? "（写入 " + S.count + "）" : ""));
+      t.pc++;
+      S.msg = "";
+      draw();
+    }
+    const b1 = V.button(row, "T1 执行一步", () => step(0), "primary");
+    const b2 = V.button(row, "T2 执行一步", () => step(1), "primary");
+    V.button(row, "⟲ 重来", reset);
+    if (!withLock) V.button(row, "演示一种出错的顺序", () => { reset(); [0, 1, 0, 0, 1, 1].forEach(step); });
+    else V.button(row, "试试同样的交错顺序", () => { reset(); [0, 0, 1, 0, 1, 0, 0, 1, 1, 1, 1, 1].forEach(step); });
+    function panel(k, x) {
+      const t = S.T[k], done = t.pc >= prog.length;
+      const waiting = !done && prog[t.pc] === "lock()" && S.lock != null && S.lock !== k;
+      V.rect(svg, x, 10, 230, 40 + prog.length * 32 + 44, S.last === k ? "hl" : "", 10);
+      V.text(svg, x + 115, 28, "线程 T" + (k + 1) + (done ? "（完成）" : waiting ? "（等待锁）" : ""), "sm b");
+      prog.forEach((ins, i) => {
+        const y = 48 + i * 32;
+        const cur = i === t.pc;
+        V.rect(svg, x + 12, y, 206, 26, cur ? "info" : i < t.pc ? "fill" : "ghost", 5);
+        V.text(svg, x + 24, y + 13, (cur ? "▶ " : "　") + ins, "sm mono" + (cur ? " b" : i < t.pc ? " mute" : ""), "start");
+      });
+      const ry = 48 + prog.length * 32 + 6;
+      V.text(svg, x + 24, ry + 14, "寄存器 r", "xs mute", "start");
+      V.text(svg, x + 206, ry + 14, t.r, "sm mono b", "end");
+    }
+    function draw() {
+      V.clear(svg);
+      panel(0, 20); panel(1, 540);
+      const bothDone = S.T.every(t => t.pc >= prog.length);
+      V.box(svg, 305, 40, 180, 80, { label: "count = " + S.count, sub: "共享内存", cls: bothDone ? (S.count === 2 ? "ok" : "bad") : "yellow", labelCls: "b mono", subCls: "xs" });
+      if (withLock) V.box(svg, 305, 140, 180, 60, { label: S.lock == null ? "锁：空闲" : "锁：T" + (S.lock + 1) + " 持有", cls: S.lock == null ? "fill" : "violet", labelCls: "b sm" });
+      const y = withLock ? 230 : 150;
+      if (bothDone) V.text(svg, 395, y, S.count === 2 ? "结果 2 ✓ 正确" : "结果 " + S.count + " ✗ 丢失了一次更新", "sm b");
+      b1.disabled = S.T[0].pc >= prog.length; b2.disabled = S.T[1].pc >= prog.length;
+      out.innerHTML = (S.msg ? "<b>" + S.msg + "</b><br>" : "") + (S.log.length ? "执行记录：" + S.log.join(" → ") : "还没有执行任何指令。");
+    }
+    reset();
+  }
+  scheduler("#viz-race", false);
+  scheduler("#viz-lock", true);
+
+  /* 3.3 test-and-set */
+  (function () {
+    const host = V.$("#viz-tas");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 250);
+    const naive = [
+      { flag: 0, c: ["外面", "外面"], hl: null, text: "两个核都想进入临界区。锁变量 flag = 0（空闲）。代码是：<code>while (flag == 1) {}　flag = 1;</code>" },
+      { flag: 0, c: ["读到 0", "外面"], hl: 0, text: "核 0 读 flag，得到 0，于是退出等待循环，准备设置 flag。" },
+      { flag: 0, c: ["读到 0", "读到 0"], hl: 1, text: "就在核 0 写入之前，核 1 也读 flag——仍然是 0。它也退出了等待循环。" },
+      { flag: 1, c: ["临界区内", "读到 0"], hl: 0, text: "核 0 写入 flag = 1，进入临界区。" },
+      { flag: 1, c: ["临界区内", "临界区内"], hl: 1, text: "核 1 也写入 flag = 1，同样进入临界区。<b>两个核同时在临界区里：互斥失败。</b>“检查”和“设置”之间有空隙。" }
+    ];
+    const tas = [
+      { flag: 0, c: ["外面", "外面"], hl: null, text: "代码是：<code>while (test_and_set(&amp;flag) == 1) {}</code>。test_and_set 原子地读出旧值并写入 1，中间不会被另一个核插入。" },
+      { flag: 1, c: ["临界区内", "外面"], hl: 0, ret: [0, null], text: "核 0 执行 test_and_set：旧值 0，同时 flag 变为 1。返回 0，所以核 0 进入临界区。" },
+      { flag: 1, c: ["临界区内", "自旋"], hl: 1, ret: [0, 1], text: "核 1 执行 test_and_set：旧值已经是 1（写入 1 不改变什么）。返回 1，继续循环——这就是<b>自旋</b>。" },
+      { flag: 1, c: ["临界区内", "自旋"], hl: 1, ret: [0, 1], text: "核 1 再试，仍然返回 1。它在空转，消耗着 CPU。" },
+      { flag: 0, c: ["外面", "自旋"], hl: 0, ret: [null, 1], text: "核 0 离开临界区，执行 flag = 0 释放锁。" },
+      { flag: 1, c: ["外面", "临界区内"], hl: 1, ret: [null, 0], text: "核 1 的 test_and_set 返回 0，进入临界区。任何时刻最多只有一个核在里面 ✓" }
+    ];
+    let mode = "naive";
+    V.seg(row, [["naive", "普通读写"], ["tas", "test-and-set"]], mode, v => { mode = v; st.setSteps(v === "naive" ? naive : tas); });
+    const st = V.stepper(host, { steps: naive, auto: 1500, render(S) {
+      V.clear(svg);
+      V.rect(svg, 250, 140, 290, 90, "region", 10); V.text(svg, 262, 156, "临界区", "xs b mute", "start");
+      V.box(svg, 330, 20, 130, 60, { label: "flag = " + S.flag, sub: "内存中的锁变量", cls: S.flag ? "violet" : "fill", labelCls: "b mono", subCls: "xs" });
+      [0, 1].forEach(k => {
+        const inside = S.c[k] === "临界区内";
+        const x = inside ? (k === 0 ? 270 : 400) : (k === 0 ? 40 : 620);
+        const y = inside ? 166 : 100;
+        V.box(svg, x, y, 120, 54, { label: "核 " + k, sub: S.c[k] + (S.ret && S.ret[k] != null ? " · 返回 " + S.ret[k] : ""), cls: S.hl === k ? "hl" : inside ? (S.c[0] === S.c[1] ? "bad" : "ok") : S.c[k] === "自旋" ? "yellow" : "info", labelCls: "b sm", subCls: "xs" });
+        if (S.hl === k) V.arrow(svg, k === 0 ? x + 100 : x + 20, y, k === 0 ? 328 : 462, 60, { cls: "hl", dash: true, head: true });
+      });
+    } });
+  })();
+
+  /* 3.4 条件变量：if vs while */
+  (function () {
+    const host = V.$("#viz-cv");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 240);
+    const base = [
+      { n: 0, m: null, q: [], th: { C1: "运行", C2: "未到", P: "未到" }, hl: "C1", text: "缓冲区为空（count = 0）。C1 拿到锁，检查条件：count == 0，于是调用 wait。" },
+      { n: 0, m: null, q: ["C1"], th: { C1: "睡眠", C2: "未到", P: "运行" }, hl: "C1", text: "wait 原子地释放锁并让 C1 睡眠在条件变量的等待队列上。" },
+      { n: 1, m: null, q: [], th: { C1: "就绪", C2: "未到", P: "完成" }, hl: "P", text: "生产者 P 拿锁，放入一个数据（count = 1），signal 唤醒 C1，然后解锁。注意：C1 只是变成<b>就绪</b>，还没有运行。" },
+      { n: 0, m: null, q: [], th: { C1: "就绪", C2: "完成", P: "完成" }, hl: "C2", text: "在 C1 被调度之前，另一个消费者 C2 来了：拿锁，count == 1 不用等，取走数据（count = 0），解锁。" }
+    ];
+    const tailIf = [{ n: -1, m: "C1", q: [], th: { C1: "出错", C2: "完成", P: "完成" }, hl: "C1", bad: true, text: "C1 终于运行：wait 返回并重新拿到锁。用 <code>if</code> 写的话，它不再检查条件，直接取数据——缓冲区是空的！<b>取到无效数据或数组越界。</b>" }];
+    const tailWhile = [
+      { n: 0, m: "C1", q: [], th: { C1: "运行", C2: "完成", P: "完成" }, hl: "C1", text: "C1 终于运行：wait 返回并重新拿到锁。用 <code>while</code> 写的话，它回到循环开头重新检查：count == 0。" },
+      { n: 0, m: null, q: ["C1"], th: { C1: "睡眠", C2: "完成", P: "完成" }, hl: "C1", ok: true, text: "条件不成立，C1 再次 wait，安全地继续睡眠，直到下一个数据到来 ✓" }
+    ];
+    let mode = "if";
+    V.seg(row, [["if", "if (count == 0) wait"], ["while", "while (count == 0) wait"]], mode, v => { mode = v; st.setSteps(base.concat(v === "if" ? tailIf : tailWhile)); });
+    const TC = { "运行": "ok", "睡眠": "yellow", "就绪": "info", "完成": "fill", "未到": "ghost", "出错": "bad" };
+    const st = V.stepper(host, { steps: base.concat(tailIf), auto: 1700, render(S) {
+      V.clear(svg);
+      [["C1", "消费者 C1"], ["C2", "消费者 C2"], ["P", "生产者 P"]].forEach(([k, l], i) => {
+        V.box(svg, 20, 14 + i * 72, 170, 58, { label: l, sub: S.th[k], cls: S.hl === k ? "hl" : TC[S.th[k]], labelCls: "b sm", subCls: "xs" });
+      });
+      V.rect(svg, 260, 40, 250, 80, "region", 10); V.text(svg, 385, 56, "缓冲区", "xs b mute");
+      if (S.n > 0) V.rect(svg, 345, 70, 80, 36, "violet", 6), V.text(svg, 385, 88, "数据", "xs b");
+      else V.text(svg, 385, 88, S.n < 0 ? "空的！" : "（空）", S.n < 0 ? "sm b" : "xs mute");
+      V.text(svg, 385, 136, "count = " + Math.max(0, S.n), "sm mono b");
+      V.box(svg, 580, 40, 190, 50, { label: "锁 m：" + (S.m ? S.m + " 持有" : "空闲"), cls: S.m ? "violet" : "fill", labelCls: "b sm" });
+      V.box(svg, 580, 110, 190, 50, { label: "cv 等待队列：" + (S.q.length ? S.q.join(", ") : "空"), cls: S.q.length ? "yellow" : "fill", labelCls: "b sm" });
+      if (S.bad) V.text(svg, 640, 210, "✗ 条件已不成立却继续执行", "sm b");
+      if (S.ok) V.text(svg, 640, 210, "✓ 重新检查避免了错误", "sm b");
+    } });
+  })();
+
+  /* 3.5 生产者—消费者模拟 */
+  (function () {
+    const host = V.$("#viz-pc");
+    const row = V.controls(host);
+    const row2 = V.controls(host);
+    let pat = "burst", p = 3, c = 3, N = 2;
+    V.seg(row, [["even", "均匀生产"], ["burst", "突发生产（每 15 个单位集中来 5 个）"]], pat, v => { pat = v; sim(); });
+    V.slider(row2, "均匀生产：每", 1, 6, p, 1, v => { p = v; sim(); }, v => v + " 单位一个");
+    V.slider(row2, "消费：每", 1, 6, c, 1, v => { c = v; sim(); }, v => v + " 单位一个");
+    V.slider(row2, "缓冲区容量", 1, 8, N, 1, v => { N = v; sim(); });
+    const ch = V.chart(host, { w: 760, h: 260, x: { min: 0, max: 60, label: "时间", name: "时间", ticks: [0, 10, 20, 30, 40, 50, 60] }, y: { min: 0, max: 10, label: "数量", ticks: [0, 2, 4, 6, 8, 10], fmt: v => v }, endLabels: false, margin: { r: 70 } });
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function sim() {
+      let buf = 0, pend = 0, busy = 0, pBlk = 0, cBlk = 0, made = 0, done = 0;
+      const occ = [[0, 0]], back = [[0, 0]];
+      for (let t = 0; t < 60; t++) {
+        const gen = pat === "even" ? (t % p === 0 ? 1 : 0) : (t % 15 < 5 ? 1 : 0);
+        pend += gen; made += gen;
+        if (pend > 0 && buf < N) { buf++; pend--; }
+        if (pend > 0) pBlk++;
+        if (busy === 0) { if (buf > 0) { buf--; busy = c; done++; } else cBlk++; }
+        if (busy > 0) busy--;
+        occ.push([t + 1, occ[occ.length - 1][1]], [t + 1, buf]); back.push([t + 1, back[back.length - 1][1]], [t + 1, pend]);   // 阶梯线
+      }
+      const top = Math.max(10, Math.ceil(Math.max(...back.map(q => q[1])) / 5) * 5);
+      ch.rescale(null, { max: top, ticks: V.range(6).map(i => Math.round(top * i / 5)) });
+      ch.update([{ name: "缓冲区中的数据", slot: 1, pts: occ }, { name: "生产者手中待放入", slot: 2, pts: back }]);
+      V.line(ch.gData, ch.fx(0), ch.fy(N), ch.fx(60), ch.fy(N), "dash thin");
+      V.text(ch.gData, ch.fx(60) + 6, ch.fy(N), "容量 " + N, "xs mute", "start");
+      const rateP = pat === "even" ? 1 / p : 5 / 15, rateC = 1 / c;
+      out.innerHTML = `生产了 ${made} 个，消费了 ${done} 个。生产者被阻塞 <b>${pBlk}</b> 个单位，消费者空等 <b>${cBlk}</b> 个单位。<br>` +
+        (rateP > rateC + 1e-9 ? "平均生产速度大于消费速度：缓冲区迟早会满，生产者手中的积压持续增长，加大缓冲区只能推迟这一刻。" :
+          rateP < rateC - 1e-9 ? "平均消费速度更快：消费者经常空等。缓冲区的作用是吸收突发——试着把容量调大，看生产者的阻塞是否消失。" :
+            "生产与消费的平均速度相同：缓冲区足够大时两边都很少等待，太小时突发会让生产者阻塞。");
+    }
+    sim();
+  })();
+
+  /* 3.6 信号量停车场 */
+  (function () {
+    const host = V.$("#viz-sem");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 210);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let s, slots, queue, next, msg, order;
+    function reset() { s = 3; slots = [null, null, null]; queue = []; order = []; next = 1; msg = "信号量初值 3：三个空车位。"; draw(); }
+    V.button(row, "一辆车到达：P(s)", () => {
+      const car = "车" + next++;
+      s--;
+      if (s >= 0) { slots[slots.indexOf(null)] = car; order.push(car); msg = car + " 执行 P：s 减到 " + s + "，不小于 0，直接进入。"; }
+      else { queue.push(car); msg = car + " 执行 P：s 减到 " + s + "，小于 0，在入口等待。s 为负时，它的绝对值就是等待的车辆数。"; }
+      draw();
+    }, "primary");
+    V.button(row, "最早停入的车离开：V(s)", () => {
+      if (!order.length) { msg = "停车场里没有车。"; draw(); return; }
+      const car = order.shift(), i = slots.indexOf(car); slots[i] = null;
+      s++;
+      if (s <= 0) { const w = queue.shift(); slots[i] = w; order.push(w); msg = car + " 离开并执行 V：s 加到 " + s + "，仍不大于 0，说明有车在等——唤醒排在最前面的 " + w + "，它停进刚空出的车位。"; }
+      else msg = car + " 离开并执行 V：s 加到 " + s + "，没有车在等。";
+      draw();
+    }, "primary");
+    V.button(row, "⟲ 重来", reset);
+    function draw() {
+      V.clear(svg);
+      V.rect(svg, 20, 30, 420, 160, "region", 12); V.text(svg, 32, 46, "停车场（3 个车位）", "xs b mute", "start");
+      slots.forEach((c, i) => {
+        V.rect(svg, 40 + i * 132, 66, 116, 104, c ? "info" : "ghost", 8);
+        V.text(svg, 98 + i * 132, 118, c || "空位", c ? "b" : "xs mute");
+      });
+      V.box(svg, 480, 30, 120, 70, { label: "s = " + s, sub: s >= 0 ? "空位数" : "等待车数 = " + (-s), cls: s > 0 ? "ok" : s === 0 ? "yellow" : "bad", labelCls: "b mono", subCls: "xs" });
+      V.text(svg, 690, 46, "入口等待队列", "xs b mute");
+      if (!queue.length) V.text(svg, 690, 80, "（无）", "xs mute");
+      queue.slice(0, 4).forEach((c, i) => { V.rect(svg, 640, 60 + i * 34, 100, 28, "yellow", 6); V.text(svg, 690, 74 + i * 34, c, "sm b"); });
+      if (queue.length > 4) V.text(svg, 690, 206, "… 还有 " + (queue.length - 4) + " 辆", "xs mute");
+      out.innerHTML = msg;
+    }
+    reset();
+  })();
+
+  /* 3.7 哲学家就餐 */
+  (function () {
+    const host = V.$("#viz-dine");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 348);
+    const cx = 260, cy = 178, R = 115, RF = 72;
+    const pos = i => { const a = (-90 + i * 72) * Math.PI / 180; return [cx + R * Math.cos(a), cy + R * Math.sin(a)]; };
+    const fpos = i => { const a = (-90 + i * 72 + 36) * Math.PI / 180; return [cx + RF * Math.cos(a), cy + RF * Math.sin(a)]; };
+    // 叉子 i 位于哲学家 i 与 i+1 之间；哲学家 i 的两把叉子是 i 与 (i+4)%5
+    const think = { hold: [[], [], [], [], []], want: [null, null, null, null, null], eat: [] };
+    const naive = [
+      Object.assign({ text: "五位哲学家都在思考。规则：<b>先拿左手边的叉子，再拿右手边的</b>。" }, think),
+      { hold: [[4], [0], [1], [2], [3]], want: [null, null, null, null, null], eat: [], text: "五个人几乎同时饿了，每人都拿起了左手边的叉子。" },
+      { hold: [[4], [0], [1], [2], [3]], want: [0, 1, 2, 3, 4], eat: [], dead: true, text: "每人都去拿右手边的叉子，但它在邻居手里。P0 等 P1，P1 等 P2……P4 等 P0：<b>等待关系形成了环，谁也吃不上——死锁</b>。四个条件全部满足。" }
+    ];
+    const ordered = [];
+    ordered.push(Object.assign({ text: "新规则：<b>每人先拿两把叉子中编号较小的那把</b>。P0 的两把是 4 和 0，它要先拿 0；其余人先拿编号较小的左手边叉子。" }, think));
+    ordered.push({ hold: [[], [0], [1], [2], [3]], want: [0, 1, 2, 3, null], eat: [], text: "P1–P4 各拿起较小编号的叉子（0、1、2、3）。P0 要先拿叉子 0，但它已在 P1 手中：P0 等待，<b>手里什么也没拿</b>。P1、P2、P3 各自等右边的叉子。" });
+    ordered.push({ hold: [[], [0], [1], [2], [3, 4]], want: [0, 1, 2, 3, null], eat: [4], text: "于是叉子 4 没人拿。P4 拿起它，凑齐两把，开始吃饭。其他人在等，但等待链 P0→P1→P2→P3→P4 的终点正在吃饭，没有环。" });
+    ordered.push({ hold: [[], [0], [1], [2, 3], []], want: [0, 1, 2, null, null], eat: [3], text: "P4 吃完放下叉子 3 和 4。P3 拿到叉子 3，开始吃饭。" });
+    ordered.push({ hold: [[], [0], [1, 2], [], []], want: [0, 1, null, null, null], eat: [2], text: "P3 吃完，P2 拿到叉子 2 吃饭。" });
+    ordered.push({ hold: [[], [0, 1], [], [], []], want: [0, null, null, null, null], eat: [1], text: "P2 吃完，P1 拿到叉子 1 吃饭。" });
+    ordered.push({ hold: [[0, 4], [], [], [], []], want: [null, null, null, null, null], eat: [0], text: "P1 吃完放下叉子 0，P0 依次拿到 0 和 4 吃饭。所有人最终都吃上了：统一的获取顺序消除了循环等待 ✓" });
+    let mode = "naive";
+    V.seg(row, [["naive", "每人先拿左边"], ["ordered", "每人先拿编号小的"]], mode, v => { mode = v; st.setSteps(v === "naive" ? naive : ordered); });
+    const st = V.stepper(host, { steps: naive, auto: 1600, render(S) {
+      V.clear(svg);
+      V.circle(svg, cx, cy, 50, "fill");
+      V.text(svg, cx, cy, "餐桌", "xs mute");
+      for (let i = 0; i < 5; i++) {
+        const [fx, fy] = fpos(i);
+        const holder = S.hold.findIndex(h => h.includes(i));
+        if (holder < 0) { V.rect(svg, fx - 15, fy - 11, 30, 22, "yellow", 5); V.text(svg, fx, fy, "叉" + i, "xs b"); }
+      }
+      for (let i = 0; i < 5; i++) {
+        const [x, y] = pos(i);
+        const eat = S.eat.includes(i);
+        V.circle(svg, x, y, 26, eat ? "ok" : S.dead ? "bad" : S.want[i] != null ? "yellow" : "");
+        V.text(svg, x, y - 6, "P" + i, "sm b");
+        V.text(svg, x, y + 9, eat ? "吃饭" : S.want[i] != null ? "等待" : S.hold[i].length ? "拿着" : "思考", "xs");
+        // 手中的叉子画在哲学家外侧
+        S.hold[i].forEach((f, k) => {
+          const a = Math.atan2(y - cy, x - cx), off = (k === 0 ? -1 : 1) * 0.28;
+          const hx = cx + (R + 44) * Math.cos(a + off), hy = cy + (R + 44) * Math.sin(a + off);
+          V.rect(svg, hx - 15, hy - 11, 30, 22, "violet", 5); V.text(svg, hx, hy, "叉" + f, "xs b");
+        });
+        if (S.want[i] != null) {
+          const owner = S.hold.findIndex(h => h.includes(S.want[i]));
+          if (owner >= 0 && owner !== i) {
+            const [ox, oy] = pos(owner);
+            const dx = ox - x, dy = oy - y, L = Math.hypot(dx, dy);
+            V.arrow(svg, x + dx / L * 30, y + dy / L * 30, ox - dx / L * 32, oy - dy / L * 32, { cls: S.dead ? "bad" : "thin", curve: 14 });
+          }
+        }
+      }
+      V.text(svg, 470, 40, "图例", "xs b mute", "start");
+      [["yellow", "桌上的叉子"], ["violet", "拿在手中的叉子"]].forEach(([c, t], k) => { V.rect(svg, 470, 56 + k * 26, 24, 16, c, 4); V.text(svg, 502, 64 + k * 26, t, "xs", "start"); });
+      V.arrow(svg, 470, 124, 494, 124, { cls: "thin" }); V.text(svg, 502, 124, "等待对方手中的叉子", "xs", "start");
+      if (S.dead) { V.text(svg, 470, 170, "等待图：P0 → P1 → P2 → P3 → P4 → P0", "sm b", "start"); V.text(svg, 470, 192, "形成环路，所有人永远等下去。", "xs mute", "start"); }
+      else if (S.eat.length) V.text(svg, 470, 170, "正在吃饭：P" + S.eat.join("、P"), "sm b", "start");
+    } });
+  })();
+
+  /* 3.8 线程 vs 事件循环 */
+  (function () {
+    const host = V.$("#viz-loop");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 234);
+    let mode = "loop";
+    V.seg(row, [["thread", "每个请求一个线程"], ["loop", "单线程事件循环（asyncio）"]], mode, v => { mode = v; draw(); });
+    const C = ["info", "violet", "yellow"], N = ["请求 A", "请求 B", "请求 C"];
+    const sc = 50, x0 = 140;
+    function bar(row, a, b, cls, lab, y0) {
+      V.rect(svg, x0 + a * sc + 1, y0 + row * 40, (b - a) * sc - 2, 28, cls, 4);
+      if (lab) V.text(svg, x0 + (a + b) / 2 * sc, y0 + row * 40 + 14, lab, "xs b");
+    }
+    function draw() {
+      V.clear(svg);
+      for (let t = 0; t <= 12; t++) { V.line(svg, x0 + t * sc, 22, x0 + t * sc, mode === "thread" ? 142 : 182, "v-grid"); if (t % 2 === 0) V.text(svg, x0 + t * sc, 12, t, "xs mono mute"); }
+      if (mode === "thread") {
+        // 单核：三个线程的计算段由操作系统轮流调度
+        const segs = [[0, [0, 1], [5, 6]], [1, [1, 2], [6, 7]], [2, [2, 3], [7, 8]]];
+        segs.forEach(([i, c1, c2]) => {
+          V.text(svg, x0 - 12, 36 + i * 40, "线程 " + (i + 1), "sm b", "end");
+          bar(i, c1[0], c1[1], C[i], "计算", 22); bar(i, c1[1], c1[1] + 4, "ghost", "等待网络 I/O", 22); bar(i, c2[0], c2[1], C[i], "计算", 22);
+        });
+        V.text(svg, x0 - 12, 168, "内存", "sm b", "end");
+        V.text(svg, x0, 168, "3 个线程，每个都有自己的内核栈与用户栈（默认 8 MB 虚拟内存，实际用到的几十 KB 起）", "xs", "start");
+        V.text(svg, x0, 192, "切换点：操作系统可以在任意两条指令之间切换线程 → 共享数据必须加锁", "xs b", "start");
+      } else {
+        V.text(svg, x0 - 12, 36, "CPU（1 个线程）", "sm b", "end");
+        [[0, 1, 0], [1, 2, 1], [2, 3, 2], [5, 6, 0], [6, 7, 1], [7, 8, 2]].forEach(([a, b, i]) => bar(0, a, b, C[i], N[i].slice(-1), 22));
+        [0, 1, 2].forEach(i => { V.text(svg, x0 - 12, 76 + i * 40, N[i] + " 的 I/O", "xs mute", "end"); bar(i + 1, i + 1, i + 5, "ghost", "await 中：交给内核", 22); });
+        V.text(svg, x0, 196, "每个协程只占几 KB 内存；一个线程可以同时挂起上万个 await", "xs", "start");
+        V.text(svg, x0, 220, "切换点：只在 await 处 → 两个 await 之间的代码不会被打断，单线程内无需加锁", "xs b", "start");
+      }
+      V.text(svg, x0 + 8 * sc + 8, mode === "thread" ? 116 : 36, "全部完成：8 个单位", "xs b", "start");
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

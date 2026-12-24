@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>计算机组成原理 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="03">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">课程 03 · 机器怎样执行</p>
+  <h1>计算机组成原理</h1>
+  <p class="lead">打开计算机的外壳往下看：数字怎样变成 0 和 1，开关怎样组合成会做加法的电路，电路怎样组合成能执行指令的处理器，处理器又靠哪些技巧快到每秒执行数十亿条指令。学完这门课，你写下的每一行代码在硬件上发生了什么，都不再是黑盒。</p>
+</header>
+
+<h2 id="map">课程地图</h2>
+<p>前两章自下而上<b>搭出</b>一台计算机的零件：数据的编码、门电路、加法器、寄存器。第 3 章把零件<b>组装</b>成能执行指令的处理器。后三章讨论怎样让它<b>变快</b>：流水线压榨处理器本身，缓存弥补内存的慢，并行突破单核的极限。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">六章之间的关系</p>
+  <p class="viz-hint">点击方框进入对应章节。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="lab">试验台</h2>
+<p>和章节并行的一个动手项目：从一台由你手动控制的“计算器”开始，每一版只解决一个问题、只加一个部件，一直升级到有缓存和流水线的处理器。建议学完第 2 章后做 v0–v1，学完第 3 章做到 v6；v7、v8 分别配合第 5 章和第 4 章。</p>
+<div class="chapter-cards" id="lab-cards"></div>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>「程序设计」第 1–4 章（尤其是第 4 章的内存模型）。会读简单的 C 代码。不需要任何电子学知识。</p></div>
+  <div><h4>学习方法</h4><p>这门课的交互模型都可以动手操作：拨动开关、改动比特、单步执行指令。多玩几遍，比读十遍文字更有效。</p></div>
+  <div><h4>动手项目</h4><p>想真正“造”一台计算机，可以做本课的<a href="lab.html">试验台</a>：九个版本，从手动计算器升级到流水线处理器。也可以用 Logisim 自己搭电路。</p></div>
+</div>
+
+<h2 id="extras">配套资源</h2>
+<ul class="resources">
+  <li><a href="lab.html">试验台：从 0 到 1 造一台计算机</a> <span class="muted">— 本课的动手项目：九个版本，从手动计算器升级到有缓存和流水线的处理器</span></li>
+  <li><a href="https://www.bilibili.com/video/BV1wi4y157D3/" target="_blank" rel="noopener">从 0 到 1 设计一台计算机（Ele 实验室，视频）</a> <span class="muted">— 寄存器、运算器、指令集、汇编、程序计数器，配合第 2–3 章观看</span></li>
+  <li><a href="https://www.bilibili.com/video/BV1tQH96XEgH/" target="_blank" rel="noopener">一小时速通《计算机组成原理》（视频）</a> <span class="muted">— 适合学完后整体回顾</span></li>
+  <li><a href="代码示例/README.md">代码示例/</a> <span class="muted">— 本课程的 Python / C++ 小实验，每章末尾列出对应文件</span></li>
+</ul>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ch = n => "chapter-0" + n + ".html";
+  V.diagram("#course-map", { w: 800, h: 300,
+    groups: [
+      { x: 10, y: 20, w: 250, h: 270, label: "零件：表示与电路" },
+      { x: 275, y: 20, w: 250, h: 270, label: "组装：处理器" },
+      { x: 540, y: 20, w: 250, h: 270, label: "提速：存储与并行" }],
+    nodes: [
+      { id: "1", x: 135, y: 95, w: 200, h: 60, label: "1 数据的表示", sub: "补码 · 浮点 · 编码", href: ch(1), cls: "accent" },
+      { id: "2", x: 135, y: 220, w: 200, h: 60, label: "2 数字逻辑", sub: "门 · 加法器 · 寄存器", href: ch(2), cls: "accent" },
+      { id: "3", x: 400, y: 95, w: 200, h: 60, label: "3 指令集与处理器", sub: "汇编 · 数据通路 · 控制", href: ch(3), cls: "accent" },
+      { id: "4", x: 400, y: 220, w: 200, h: 60, label: "4 流水线与性能", sub: "冒险 · 分支预测 · Amdahl", href: ch(4), cls: "accent" },
+      { id: "5", x: 665, y: 95, w: 200, h: 60, label: "5 存储层次与缓存", sub: "局部性 · 缓存 · TLB", href: ch(5), cls: "accent" },
+      { id: "6", x: 665, y: 220, w: 200, h: 60, label: "6 并行与加速器", sub: "多核 · SIMD · GPU", href: ch(6), cls: "accent" }
+    ],
+    edges: [{ a: "1", b: "2" }, { a: "2", b: "3" }, { a: "3", b: "4" }, { a: "4", b: "5" }, { a: "5", b: "6" }, { a: "3", b: "5", dash: true, label: "访存", ly: -12 }]
+  });
+});
+</script>
+</body>
+</html>

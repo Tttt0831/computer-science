@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 5 章 存储层次与缓存 · 计算机组成原理 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="03" data-chapter="5">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">计算机组成原理 · 第 5 章</p>
+  <h1>存储层次与缓存</h1>
+  <p class="lead">第 4 章让 CPU 每个周期能完成一条甚至几条指令——前提是数据随叫随到。可是从内存读一个数要 80 纳秒，够 CPU 执行几百条指令。这一章看计算机怎样用一层层又小又快的缓存把这个差距藏起来，为什么它能奏效，以及你写的代码怎样决定它奏效的程度。</p>
+  <p class="question"><b>核心问题</b>CPU 比内存快上百倍，怎样让它不总在等数据？</p>
+  <div class="chips"><span class="chip">约 120 分钟</span><span class="chip">8 节</span><span class="chip">交互：存储金字塔 · 局部性 · 地址拆分 · 映射模拟器 · 写策略 · AMAT · TLB · 遍历顺序</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>存储器金字塔</h2>
+<div class="key">存储技术总是在<b>速度、容量、价格</b>之间取舍：快的（SRAM）贵而小，大的（DRAM、闪存、磁盘）便宜而慢。于是计算机把它们叠成一座金字塔：越往上越快、越小、越贵。每一层都充当下一层的<b>缓存</b>——保存下一层中最可能马上被用到的那一小部分数据。</div>
+<div class="viz" id="viz-pyramid">
+  <p class="viz-title">从寄存器到硬盘</p>
+  <p class="viz-hint">数字是现代台式机的典型值。切换到“人类时间”：假设 1 纳秒被放大成 1 秒。</p>
+</div>
+<p>差距大得惊人：若访问 L1 缓存像从桌上拿一支笔（1 秒），访问内存就像下楼取快递（1 分多钟），读 SSD 像等一天的快递，而机械硬盘的一次寻道要等几个月。这就是为什么“数据在哪一层”往往比“做多少次运算”更能决定程序的速度。</p>
+<table>
+  <thead><tr><th>技术</th><th>原理</th><th>特点</th><th>用在</th></tr></thead>
+  <tbody>
+    <tr><td>SRAM</td><td>每位用 6 个晶体管组成的双稳态电路（类似第 2 章的锁存器）</td><td>快、无需刷新；面积大、贵</td><td>寄存器、缓存</td></tr>
+    <tr><td>DRAM</td><td>每位 1 个晶体管 + 1 个电容，电荷会泄漏</td><td>密度高、便宜；需定期刷新，较慢</td><td>内存条</td></tr>
+    <tr><td>闪存</td><td>浮栅晶体管长期困住电荷，断电不丢失</td><td>非易失；按页读写、按块擦除，写入次数有限</td><td>SSD、U 盘</td></tr>
+    <tr><td>磁盘</td><td>磁性盘片 + 机械臂</td><td>最便宜；寻道需要毫秒级的机械运动</td><td>大容量冷数据</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2>局部性原理</h2>
+<div class="key">缓存之所以有效，是因为程序访问内存并不随机，而是具有<b>局部性</b>：<b>时间局部性</b>——刚访问过的数据很可能马上再被访问（循环变量、循环体的指令）；<b>空间局部性</b>——访问了某个地址，附近的地址也很可能马上被访问（数组的下一个元素、下一条指令）。</div>
+<div class="viz" id="viz-locality">
+  <p class="viz-title">一个程序的访存轨迹</p>
+  <p class="viz-hint">横轴是时间，纵轴是地址，每个点是一次内存访问。比较遍历数组与遍历链表。</p>
+</div>
+<p>缓存针对两种局部性各有一招：为了利用时间局部性，它保留<b>最近</b>用过的数据；为了利用空间局部性，它每次从内存搬一整块（<b>缓存行</b>，通常 64 字节）而不是只搬一个字节。链表遍历的每个节点可能散落在内存各处，两招都失灵了——这是链表在实际中经常比数组慢得多的根本原因（「数据结构与算法」第 2 章）。</p>
+</section>
+
+<section class="sec">
+<h2>缓存的结构：标签、索引、偏移</h2>
+<div class="key">缓存由许多<b>行</b>组成，每行保存一个内存块的副本，外加一个<b>有效位</b>和一个<b>标签</b>（tag，用来认出这是哪个块）。行被分成若干<b>组</b>。CPU 访问一个地址时，把地址拆成三段：<b>偏移</b>决定行内第几个字节，<b>索引</b>决定去哪一组找，<b>标签</b>与组内各行的标签比较，相等且有效就是<b>命中</b>。</div>
+<div class="viz" id="viz-addr">
+  <p class="viz-title">一个 32 位地址怎样被拆开</p>
+  <p class="viz-hint">修改地址或缓存参数，观察各字段的位数和取值。</p>
+</div>
+<p>各字段的位数完全由缓存参数决定：</p>
+<ul>
+  <li>偏移位数 = log₂(行大小)。64 字节的行需要 6 位。</li>
+  <li>组数 = 容量 ÷ (行大小 × 每组行数)；索引位数 = log₂(组数)。</li>
+  <li>剩下的高位都是标签。</li>
+</ul>
+<p>为什么用中间的位做索引，而不是最高位？因为相邻的块地址只有中间位不同：用中间位做索引，连续的数据会分散到不同的组，不会互相挤占。</p>
+</section>
+
+<section class="sec">
+<h2>三种映射方式</h2>
+<div class="key">一个内存块可以放进缓存的哪些位置？<b>直接映射</b>：只能放在唯一的一行（块号 mod 行数），查找快但容易冲突；<b>全相联</b>：可以放在任意一行，冲突最少但要同时比较所有标签，硬件昂贵；<b>组相联</b>：折中，块号决定组，组内任意一行都行。现代 L1 缓存通常是 8 路组相联。</div>
+<div class="viz" id="viz-map">
+  <p class="viz-title">8 行缓存的映射模拟器</p>
+  <p class="viz-hint">选择映射方式和访问序列（数字是块号），单步观察命中与缺失。组内满了就淘汰最久未使用（LRU）的块。</p>
+</div>
+<p>缓存缺失可以分为三类（“3C”）：</p>
+<ul>
+  <li><b>强制缺失</b>（compulsory）：第一次访问某个块，无论如何都会缺失。</li>
+  <li><b>容量缺失</b>（capacity）：要反复用到的数据比整个缓存还大。</li>
+  <li><b>冲突缺失</b>（conflict）：缓存还有空位，但这几个块偏偏挤在同一组里。提高相联度主要减少这一类。</li>
+</ul>
+<p>“顺序扫描两遍”揭示了一个反直觉的现象：当要扫描的数据比缓存略大时，LRU 恰好总是淘汰马上要用到的那个块，相联度越高反而越糟。没有哪种设计在所有访问模式下都最好——硬件设计者依据大量真实程序的统计来权衡。</p>
+</section>
+
+<section class="sec">
+<h2>替换与写策略</h2>
+<div class="key">组满了要淘汰谁？常见的是 <b>LRU</b>（最久未使用）或其近似，有时也用随机替换。写操作还需要决定何时更新内存：<b>写直达</b>（write-through）每次写缓存的同时也写内存，简单但流量大；<b>写回</b>（write-back）只写缓存并把该行标记为<b>脏</b>，等这一行被淘汰时才写回内存。</div>
+<div class="viz" id="viz-write">
+  <p class="viz-title">写直达与写回：同一串操作，写了多少次内存</p>
+  <p class="viz-hint">一个只有 2 行的缓存，LRU 替换。左右两边执行完全相同的读写序列。</p>
+</div>
+<p>写回能把对同一行的多次写合并成一次内存写入，现代 CPU 的各级缓存基本都采用写回。代价是复杂度：内存中的数据可能是旧的，多核之间、CPU 与 I/O 设备之间要额外保证一致（第 6 章的缓存一致性）。写未命中时还要决定是否把该块调入缓存：<b>写分配</b>（调入后再写，通常与写回搭配）或<b>写不分配</b>（直接写内存，通常与写直达搭配）。</p>
+</section>
+
+<section class="sec">
+<h2>平均访存时间与多级缓存</h2>
+<div class="key">衡量存储层次的核心公式：<b>平均访存时间（AMAT）= 命中时间 + 缺失率 × 缺失代价</b>。L1 要足够快才能跟上流水线，所以只能很小；它的缺失代价如果是直接访问内存（数百个周期），哪怕 5% 的缺失率也会让 AMAT 翻好几倍。于是在 L1 和内存之间再加 L2、L3：L1 的缺失代价就变成了“L2 的平均访存时间”。</div>
+<div class="viz" id="viz-amat">
+  <p class="viz-title">AMAT 计算器</p>
+  <p class="viz-hint">单位是时钟周期。L1 命中 4 周期，L2 命中 12 周期。拖动缺失率和内存延迟，比较有无 L2 时各部分的贡献。</p>
+</div>
+<p>注意 L2 的缺失率是<b>局部缺失率</b>：在“已经 L1 缺失”的那些访问中，又有多少在 L2 也缺失。它看起来往往很高（30%–50%），因为容易命中的访问早已被 L1 拦下了。</p>
+</section>
+
+<section class="sec">
+<h2>虚拟内存与 TLB</h2>
+<div class="key">程序使用的是<b>虚拟地址</b>，每次访存前硬件都要通过<b>页表</b>把它翻译成物理地址。页表在内存里，如果每次翻译都去查，一次访存就变成了两次以上。<b>TLB</b>（快表）是专门缓存“虚拟页号 → 物理页号”映射的小型全相联缓存，通常只有几十到几千项，却能命中绝大多数翻译——同样得益于局部性。</div>
+<div class="viz" id="viz-tlb">
+  <p class="viz-title">一次地址翻译</p>
+  <p class="viz-hint">页大小 4 KB：低 12 位是页内偏移，高位是虚拟页号（VPN）。TLB 有 4 项，满了按 LRU 淘汰。</p>
+</div>
+<p>页表的组织方式（多级页表）、缺页时操作系统怎样把数据从磁盘调入、进程切换时 TLB 怎样处理，属于操作系统的话题，在「操作系统」第 4 章详细展开。这里只需记住硬件这一侧的事实：<b>每一次</b>取指和访存都要做地址翻译，TLB 让它几乎零开销；TLB 缺失则需要去内存“走”一遍页表，代价可达数十到数百个周期。</p>
+<div class="tip">想先直观地看一看页表的结构，可以打开本站的 <a href="../04-操作系统/lab.html">虚拟内存试验台</a>（「操作系统」课程）。</div>
+</section>
+
+<section class="sec">
+<h2>写对缓存友好的代码</h2>
+<div class="key">同样的计算，访问顺序不同，速度可以相差数倍。原则只有一条：<b>让访问模式顺着内存布局走</b>，充分利用每一个搬进缓存的行，并尽量在数据被淘汰前把它用完。</div>
+<div class="viz" id="viz-trav">
+  <p class="viz-title">按行遍历与按列遍历一个 8 × 8 数组</p>
+  <p class="viz-hint">数组按行存放（C 语言的方式），每个缓存行装 4 个元素，缓存只有 4 行。绿色 = 命中，红色 = 缺失。</p>
+</div>
+<pre data-lang="c" data-title="C：两种遍历顺序">
+// 好：内层循环沿着行走，地址连续
+for (int i = 0; i < N; i++)
+    for (int j = 0; j < N; j++)
+        sum += a[i][j];
+
+// 差：内层循环跨行跳跃，每次访问隔 N 个元素
+for (int j = 0; j < N; j++)
+    for (int i = 0; i < N; i++)
+        sum += a[i][j];
+</pre>
+<p>N = 4096 时，在典型的台式机上后者往往慢 3–10 倍，而两段代码执行的指令数几乎一样。其他常见技巧：</p>
+<ul>
+  <li><b>分块（tiling）</b>：矩阵乘法等反复使用数据的算法，把大矩阵切成能放进缓存的小块逐块计算。</li>
+  <li><b>数组胜过链表</b>：连续存放带来空间局部性，还方便硬件<b>预取</b>（检测到顺序访问后提前把后续行搬进缓存）。</li>
+  <li><b>结构体数组 vs 数组结构体</b>：如果只遍历某一个字段，把它单独存成一个数组（SoA），每个缓存行装的都是有用数据。</li>
+  <li><b>在 Python 中</b>：NumPy 数组默认按行存放，<code>a.sum(axis=1)</code> 和按行切片通常更快；纯 Python 的 list 里存的是指向对象的指针，局部性本来就差，这也是数值计算要用 NumPy 的原因之一。</li>
+</ul>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>金字塔</b>越上越快越小越贵；每层缓存下一层。L1 ~1 ns，内存 ~80 ns，SSD ~0.1 ms。</div>
+  <div><b>局部性</b>时间局部性 + 空间局部性，是缓存有效的前提。</div>
+  <div><b>地址拆分</b>标签 | 索引 | 偏移；位数由容量、行大小、相联度决定。</div>
+  <div><b>映射</b>直接映射、组相联、全相联；缺失分强制、容量、冲突三类。</div>
+  <div><b>写策略</b>写回 + 脏位合并多次写；替换常用 LRU 及其近似。</div>
+  <div><b>AMAT</b>命中时间 + 缺失率 × 缺失代价；多级缓存降低缺失代价。</div>
+  <div><b>TLB</b>缓存地址翻译；每次访存都要翻译，TLB 让它几乎免费。</div>
+  <div><b>缓存友好</b>顺着内存布局访问；分块；数组优于链表。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>一个 32 KB、8 路组相联、64 字节行的缓存，32 位地址中标签、索引、偏移各几位？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>偏移 log₂64 = 6 位；组数 = 32768 / (64 × 8) = 64，索引 6 位；标签 32 − 6 − 6 = 20 位。</div></details></li>
+  <li><p>下面哪些访问体现了时间局部性，哪些体现了空间局部性？(a) 循环计数器 i；(b) 顺序读取一个文件；(c) 循环体的指令；(d) 递归函数反复访问栈顶附近。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>(a) 时间；(b) 空间；(c) 两者都有：同一批指令反复执行（时间），指令顺序存放（空间）；(d) 两者都有：栈顶附近的地址反复被使用，而且彼此相邻。</div></details></li>
+  <li><p>L1 命中 1 ns，缺失率 4%；L2 命中 5 ns，局部缺失率 25%；内存 100 ns。计算 AMAT。如果去掉 L2 呢？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>有 L2：1 + 0.04 × (5 + 0.25 × 100) = 1 + 0.04 × 30 = 2.2 ns。无 L2：1 + 0.04 × 100 = 5 ns。L2 让平均访存时间降低一半以上。</div></details></li>
+  <li><p>直接映射缓存共 8 行，每行 16 字节。依次访问字节地址 0、4、16、132、232、160、1024、30、140、3100、180、2180，各是命中还是缺失？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>块号 = 地址 ÷ 16，行号 = 块号 mod 8。<br>0→块0行0 缺失；4→块0 命中；16→块1行1 缺失；132→块8行0 缺失（替换块0）；232→块14行6 缺失；160→块10行2 缺失；1024→块64行0 缺失（替换块8）；30→块1行1 命中；140→块8行0 缺失（替换块64）；3100→块193行1 缺失（替换块1）；180→块11行3 缺失；2180→块136行0 缺失（替换块8）。共 2 次命中。</div></details></li>
+  <li><p>矩阵乘法 C = A × B 有 6 种循环顺序（ijk、ikj、jik……）。数组按行存放时，哪种顺序对缓存最友好？为什么？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>ikj（或 kij）。最内层循环 j 变化时，<code>C[i][j] += A[i][k] * B[k][j]</code> 中的 C[i][j] 与 B[k][j] 都沿行连续访问，A[i][k] 在内层循环中不变，可以放在寄存器里。而 ijk 顺序中，内层循环 k 让 B[k][j] 按列跳跃访问，每次都可能缺失。实测中 ikj 往往比 jki（两个数组都按列访问）快一个数量级。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/locality.py">locality.py</a> <span class="muted">— 按行与按列访问一个二维数组时的缺失次数</span></li>
+  <li><a href="代码示例/cache_model.py">cache_model.py</a> <span class="muted">— 直接映射缓存的最小模拟器，输出命中 / 缺失序列</span></li>
+  <li><a href="代码示例/address_translation.py">address_translation.py</a> <span class="muted">— 用页表把虚拟地址翻译成物理地址</span></li>
+  <li><a href="../04-操作系统/lab.html">试验台：从 0 到 1 造虚拟内存</a> <span class="muted">— 「操作系统」的动手项目：从物理地址一步步加到分页、TLB、缺页和多级页表</span></li>
+  <li><b>延伸</b> <span class="muted">— 《深入理解计算机系统》第 6 章（存储器层次结构，有大量缓存友好代码的实验）；《计算机组成与设计》第 5 章；Ulrich Drepper《What Every Programmer Should Know About Memory》。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 210,
+    groups: [{ x: 8, y: 10, w: 150, h: 190, label: "为什么能行" }, { x: 170, y: 10, w: 340, h: 190, label: "缓存怎样工作" }, { x: 522, y: 10, w: 330, h: 190, label: "放到整个系统里" }],
+    nodes: [
+      { s: 1, x: 83, y: 70, t: "存储金字塔", w: 120 },
+      { s: 2, x: 83, y: 150, t: "局部性", w: 120 },
+      { s: 3, x: 260, y: 70, t: "标签/索引/偏移", w: 140 },
+      { s: 4, x: 260, y: 150, t: "三种映射", w: 140 },
+      { s: 5, x: 430, y: 150, t: "替换与写", w: 110 },
+      { s: 6, x: 430, y: 70, t: "AMAT", w: 110 },
+      { s: 7, x: 620, y: 70, t: "虚拟内存与 TLB", w: 150 },
+      { s: 8, x: 760, y: 150, t: "缓存友好代码", w: 150, cls: "accent" }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 4, b: 5 }, { a: 5, b: 6 }, { a: 6, b: 7 }, { a: 6, b: 8 }]
+  });
+
+  /* 5.1 金字塔 */
+  (function () {
+    const host = V.$("#viz-pyramid");
+    const row = V.controls(host);
+    const svg = V.svg(host, 780, 330);
+    let human = false;
+    V.seg(row, [["0", "实际延迟"], ["1", "人类时间（1 ns → 1 秒）"]], "0", v => { human = v === "1"; draw(); });
+    const L = [
+      ["寄存器", "~1 KB", "~0.3 ns", "0.3 秒", "info"],
+      ["L1 缓存", "32–64 KB", "~1 ns", "1 秒", "info"],
+      ["L2 缓存", "0.25–2 MB", "~4 ns", "4 秒", "info"],
+      ["L3 缓存", "8–64 MB", "~15 ns", "15 秒", "info"],
+      ["内存 DRAM", "8–64 GB", "~80 ns", "1.3 分钟", "violet"],
+      ["SSD", "0.5–4 TB", "50–100 µs", "14–28 小时", "yellow"],
+      ["机械硬盘", "数 TB", "5–10 ms", "2–4 个月", "yellow"]
+    ];
+    function draw() {
+      V.clear(svg);
+      const cx = 250, y0 = 36, hh = 38;
+      V.text(svg, 500, 18, "容量", "xs b mute"); V.text(svg, 630, 18, human ? "延迟（放大 10⁹ 倍）" : "访问延迟", "xs b mute");
+      L.forEach((l, i) => {
+        const y = y0 + i * hh, w1 = 60 + i * 44, w2 = 60 + (i + 1) * 44;
+        V.s("path", { d: `M${cx - w1 / 2},${y} L${cx + w1 / 2},${y} L${cx + w2 / 2},${y + hh - 3} L${cx - w2 / 2},${y + hh - 3} Z`, cls: "v-box " + l[4] }, svg);
+        V.text(svg, cx, y + hh / 2 - 1, l[0], "sm b");
+        V.line(svg, cx + w2 / 2 + 8, y + hh / 2, 450, y + hh / 2, "thin dash");
+        V.text(svg, 500, y + hh / 2, l[1], "sm mono");
+        V.text(svg, 630, y + hh / 2, human ? l[3] : l[2], "sm b " + (i >= 4 ? "bad" : ""));
+      });
+      V.text(svg, 720, y0 + 2 * hh, "CPU 芯片内", "xs mute", "start");
+      V.text(svg, 720, y0 + 4.5 * hh, "主板上", "xs mute", "start");
+      V.text(svg, 720, y0 + 6 * hh, "外部存储", "xs mute", "start");
+      V.text(svg, 20, y0 + 4, "更快、更贵", "xs mute", "start"); V.arrow(svg, 44, y0 + 7 * hh - 12, 44, y0 + 18, { cls: "thin" });
+      V.text(svg, 20, y0 + 7 * hh + 4, "更大、更便宜", "xs mute", "start");
+    }
+    draw();
+  })();
+
+  /* 5.2 局部性轨迹 */
+  (function () {
+    const host = V.$("#viz-locality");
+    const row = V.controls(host);
+    const svg = V.svg(host, 780, 320);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let mode = "arr";
+    V.seg(row, [["arr", "数组求和"], ["list", "链表求和"]], mode, v => { mode = v; draw(); });
+    const bands = [["代码", 40, 1], ["数据：数组 / 链表节点", 130, 2], ["变量 sum", 240, 3]];
+    function draw() {
+      V.clear(svg);
+      const x0 = 150, W = 600, N = 16, per = 6, dx = W / (N * per);
+      bands.forEach(([name, y, slot]) => { V.rect(svg, x0 - 6, y - 6, W + 12, slot === 2 ? 92 : 44, "region", 6); V.text(svg, x0 - 14, y + (slot === 2 ? 40 : 16), name, "xs b", "end"); });
+      let seed = 7; const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+      const perm = V.range(N).map(i => i).sort(() => rnd() - 0.5);
+      let t = 0;
+      for (let i = 0; i < N; i++) {
+        for (let k = 0; k < 4; k++) { V.s("circle", { cx: x0 + t * dx, cy: 46 + k * 8, r: 3.2, cls: "v-fill-1" }, svg); t++; }
+        const yd = mode === "arr" ? 136 + i * 4.8 : 136 + perm[i] * 4.8;
+        V.s("circle", { cx: x0 + t * dx, cy: yd, r: 3.6, cls: "v-fill-2" }, svg); t++;
+        V.s("circle", { cx: x0 + t * dx, cy: 256, r: 3.2, cls: "v-fill-3" }, svg); t++;
+      }
+      V.arrow(svg, x0, 306, x0 + W, 306, { cls: "thin" }); V.text(svg, x0 + W, 296, "时间 →", "xs mute", "end");
+      V.text(svg, x0 - 14, 136, "低地址", "xs mute", "end"); V.text(svg, x0 - 14, 210, "高地址", "xs mute", "end");
+      out.innerHTML = mode === "arr"
+        ? "代码：4 条循环指令反复执行，同一组地址出现一次又一次（<b>时间局部性</b>）。数组：地址随时间稳步递增（<b>空间局部性</b>），一个缓存行能满足好几次访问。sum：同一个地址被反复读写（时间局部性）。"
+        : "链表的节点是一个个单独分配的，在内存中的位置看不出规律：数据访问失去了空间局部性，几乎每个节点都要一次缓存缺失。代码和 sum 的局部性则不变。";
+    }
+    draw();
+  })();
+
+  /* 5.3 地址拆分 */
+  (function () {
+    const host = V.$("#viz-addr");
+    const row = V.controls(host), row2 = V.controls(host);
+    let addr = 0x12345678, size = 32, line = 64, ways = 8;
+    V.input(row, "地址 0x", "12345678", v => { const n = parseInt(v, 16); if (!isNaN(n)) { addr = n >>> 0; draw(); } }, { size: 10, maxlength: 8 });
+    V.seg(row2, [["4", "4 KB"], ["32", "32 KB"], ["256", "256 KB"]], "32", v => { size = +v; draw(); });
+    V.seg(row2, [["16", "行 16 B"], ["32", "32 B"], ["64", "64 B"]], "64", v => { line = +v; draw(); });
+    V.seg(row2, [["1", "直接映射"], ["2", "2 路"], ["4", "4 路"], ["8", "8 路"]], "8", v => { ways = +v; draw(); });
+    const svg = V.svg(host, 790, 262);
+    function draw() {
+      V.clear(svg);
+      const ob = Math.log2(line), sets = size * 1024 / (line * ways), ib = Math.log2(sets), tb = 32 - ib - ob;
+      const bits = (addr >>> 0).toString(2).padStart(32, "0");
+      const off = addr & (line - 1), idx = (addr >>> ob) & (sets - 1), tag = ib + ob >= 32 ? 0 : addr >>> (ib + ob);
+      const bw = 22.5, x0 = 35;
+      const seg = [["标签 tag", tb, "violet", tag], ["索引 index", ib, "info", idx], ["偏移 offset", ob, "yellow", off]];
+      let k = 0;
+      seg.forEach(([name, n, cls, val]) => {
+        const xa = x0 + k * bw, w = n * bw;
+        V.text(svg, xa + w / 2, 18, `${name}（${n} 位）`, "xs b");
+        for (let j = 0; j < n; j++) { V.rect(svg, x0 + (k + j) * bw, 28, bw - 1, 30, cls, 2); V.text(svg, x0 + (k + j) * bw + bw / 2, 43, bits[k + j], "sm mono b"); }
+        V.text(svg, xa + w / 2, 76, "= 0x" + val.toString(16).toUpperCase() + (name.startsWith("标签") ? "" : "（" + val + "）"), "xs mono b acc");
+        k += n;
+      });
+      V.text(svg, x0, 98, "31", "xs mono mute", "start"); V.text(svg, x0 + 32 * bw - 2, 98, "0", "xs mono mute", "end");
+      // 组示意
+      const y = 150, ic = x0 + (tb + ib / 2) * bw;
+      V.box(svg, 20, y + 20, 100, 44, { label: "第 " + idx + " 组", sub: "共 " + sets + " 组", cls: "info", labelCls: "b sm", subCls: "xs" });
+      if (ib > 0) V.arrow(svg, ic, 84, 70, y + 18, { cls: "acc", elbow: "v", label: "索引选组", lx: (70 - ic) / 2 + 8, ly: -14, anchor: "start" });
+      const show = Math.min(ways, 8), cw = Math.min(80, (620 - 6 * show) / show);
+      for (let w = 0; w < show; w++) {
+        const x = 150 + w * (cw + 6);
+        V.rect(svg, x, y + 14, cw, 56, w === 0 ? "ok" : "", 6);
+        V.text(svg, x + cw / 2, y + 30, w === 0 ? "tag 相同 ✓" : "tag ≠", "xs b " + (w === 0 ? "ok" : "mute"));
+        V.text(svg, x + cw / 2, y + 52, line + " B 数据", "xs mute");
+      }
+      V.text(svg, 20, y + 100, `${sets} 组 × ${ways} 行 × ${line} 字节 = ${size} KB。把地址的标签 0x${tag.toString(16).toUpperCase()} 与该组 ${ways} 行的标签同时比较（图中假设第 1 行命中）；命中后用偏移 ${off} 取出行内对应的字节。`, "xs mute", "start");
+    }
+    draw();
+  })();
+
+  /* 5.4 映射模拟器 */
+  (function () {
+    const host = V.$("#viz-map");
+    const row = V.controls(host);
+    let ways = 1, pat = "two";
+    const PAT = {
+      two: [0, 8, 0, 8, 0, 8, 0, 8],
+      three: [0, 8, 16, 0, 8, 16, 0, 8, 16],
+      scan: V.range(12).concat(V.range(12)),
+      mix: [1, 2, 3, 9, 1, 2, 17, 3, 9, 4, 1, 25, 2]
+    };
+    const svg = V.svg(host, 790, 360);
+    function sim() {
+      const seq = PAT[pat], sets = 8 / ways;
+      const C = V.range(sets).map(() => []); // 每组：[{b, t}]
+      const steps = [{ k: 0, C: JSON.parse(JSON.stringify(C)), res: [], text: `共 ${sets} 组，每组 ${ways} 行。块 b 放进第 b mod ${sets} 组。` }];
+      const res = [];
+      seq.forEach((b, k) => {
+        const s = b % sets, set = C[s];
+        const f = set.find(e => e.b === b);
+        let text, ev = null, pos;
+        if (f) { f.t = k; pos = set.indexOf(f); text = `访问块 ${b} → 第 ${s} 组，<b>命中</b>。`; res.push(1); }
+        else {
+          if (set.length < ways) { set.push({ b, t: k }); pos = set.length - 1; }
+          else { let m = 0; set.forEach((e, i) => { if (e.t < set[m].t) m = i; }); ev = set[m].b; set[m] = { b, t: k }; pos = m; }
+          res.push(0);
+          text = `访问块 ${b} → 第 ${s} 组，<b>缺失</b>` + (ev != null ? `，组已满，淘汰最久未用的块 ${ev}。` : "，放入空行。");
+        }
+        const hits = res.filter(x => x).length;
+        steps.push({ k: k + 1, s, pos, hit: !!f, C: JSON.parse(JSON.stringify(C)), res: res.slice(), text: text + ` 累计命中 ${hits}/${k + 1}。` });
+      });
+      return steps;
+    }
+    let st;
+    V.seg(row, [["1", "直接映射"], ["2", "2 路组相联"], ["8", "全相联"]], "1", v => { ways = +v; st.setSteps(sim(), 0); });
+    V.seg(row, [["two", "两块冲突"], ["three", "三块冲突"], ["scan", "顺序扫描两遍"], ["mix", "混合"]], pat, v => { pat = v; st.setSteps(sim(), 0); });
+    st = V.stepper(host, { steps: sim(), auto: 700, render(S) {
+      V.clear(svg);
+      const seq = PAT[pat], sets = 8 / ways;
+      const w = Math.min(30, 740 / seq.length - 2);
+      V.text(svg, 20, 14, "访问序列", "xs b mute", "start");
+      seq.forEach((b, k) => {
+        const x = 20 + k * (w + 2), r = S.res[k];
+        V.rect(svg, x, 22, w, 28, k === S.k - 1 ? "hl" : r == null ? "ghost" : r ? "ok" : "bad", 4);
+        V.text(svg, x + w / 2, 36, b, "xs mono b");
+      });
+      const hits = S.res.filter(x => x).length;
+      if (S.res.length) V.text(svg, 770, 14, `命中 ${hits} / ${S.res.length}`, "sm b", "end");
+      const cw = ways === 8 ? 82 : 110, x0 = ways === 8 ? 90 : 200, y0 = 78, rh = ways === 8 ? 60 : 32;
+      V.text(svg, x0, y0 - 8, ways === 1 ? "每组 1 行" : ways === 8 ? "只有 1 组，8 行任意放" : "每组 2 行", "xs mute", "start");
+      for (let s = 0; s < sets; s++) {
+        const y = y0 + s * (rh + 4);
+        V.text(svg, x0 - 10, y + rh / 2, (ways === 8 ? "组 0" : (ways === 1 ? "行 " : "组 ") + s), "xs b", "end");
+        for (let wi = 0; wi < ways; wi++) {
+          const e = S.C[s][wi], x = x0 + wi * (cw + 4);
+          const cur = S.s === s && S.pos === wi;
+          V.rect(svg, x, y, cw, rh, cur ? (S.hit ? "ok" : "bad") : e ? "fill" : "ghost", 4);
+          V.text(svg, x + cw / 2, y + rh / 2, e ? "块 " + e.b : "空", "sm mono " + (e ? "b" : "mute"));
+        }
+      }
+    } });
+  })();
+
+  /* 5.5 写策略 */
+  (function () {
+    const host = V.$("#viz-write");
+    const svg = V.svg(host, 790, 290);
+    const ops = [["W", "A"], ["W", "A"], ["R", "B"], ["W", "A"], ["W", "B"], ["R", "C"], ["W", "A"], ["W", "A"]];
+    function run(wb) {
+      const C = []; let mem = 0; const out = [{ C: [], mem: 0, ev: "" }];
+      ops.forEach(([op, b], k) => {
+        let e = C.find(x => x.b === b), ev = "";
+        if (!e) {
+          if (C.length === 2) { const m = C[0].t < C[1].t ? 0 : 1; const old = C[m]; if (wb && old.d) { mem++; ev = `，淘汰脏块 ${old.b} 并写回内存`; } else ev = `，淘汰块 ${old.b}` + (wb ? "（干净，直接丢弃）" : "（内存已是最新，直接丢弃）"); C.splice(m, 1); }
+          e = { b, d: false, t: k }; C.push(e); ev = "缺失" + ev + `，调入 ${b}。`;
+        } else ev = "命中。";
+        e.t = k;
+        if (op === "W") { if (wb) { e.d = true; ev += "只写缓存，标记为脏。"; } else { mem++; ev += "同时写内存。"; } }
+        out.push({ C: JSON.parse(JSON.stringify(C)), mem, ev, cur: b });
+      });
+      return out;
+    }
+    const A = run(false), B = run(true);
+    const steps = V.range(ops.length + 1).map(k => ({ k, text: k === 0 ? "两个缓存一开始都是空的。" : `第 ${k} 步 ${ops[k - 1][0] === "W" ? "写" : "读"} ${ops[k - 1][1]}。写直达：${A[k].ev}　写回：${B[k].ev}` }));
+    V.stepper(host, { steps, auto: 1300, render(S) {
+      V.clear(svg);
+      ops.forEach(([op, b], k) => {
+        const x = 120 + k * 72;
+        V.rect(svg, x, 10, 64, 30, k === S.k - 1 ? "hl" : k < S.k ? "fill" : "ghost", 4);
+        V.text(svg, x + 32, 25, (op === "W" ? "写 " : "读 ") + b, "sm b" + (k < S.k ? "" : " mute"));
+      });
+      V.text(svg, 110, 25, "操作", "xs b mute", "end");
+      [[A, "写直达", 30], [B, "写回", 410]].forEach(([R, name, x0]) => {
+        const r = R[S.k];
+        V.rect(svg, x0, 60, 350, 220, "region", 10);
+        V.text(svg, x0 + 16, 80, name, "sm b", "start");
+        [0, 1].forEach(i => {
+          const e = r.C[i], y = 96 + i * 48;
+          V.rect(svg, x0 + 20, y, 200, 40, e ? (e.b === r.cur ? "info" : "fill") : "ghost", 6);
+          V.text(svg, x0 + 120, y + 20, e ? "块 " + e.b : "空", "sm b" + (e ? "" : " mute"));
+          if (name === "写回") { V.rect(svg, x0 + 230, y, 60, 40, e && e.d ? "bad" : "ghost", 6); V.text(svg, x0 + 260, y + 20, e ? (e.d ? "脏" : "干净") : "", "xs b"); }
+        });
+        V.text(svg, x0 + 175, 222, "写内存次数", "xs mute");
+        V.text(svg, x0 + 175, 254, r.mem, "lg b " + (r.mem > 3 ? "bad" : "ok"));
+      });
+    } });
+  })();
+
+  /* 5.6 AMAT */
+  (function () {
+    const host = V.$("#viz-amat");
+    const row2 = V.controls(host);
+    let m1 = 5, m2 = 30, mem = 200;
+    V.slider(row2, "L1 缺失率", 1, 20, m1, 1, v => { m1 = v; draw(); }, v => v + "%");
+    V.slider(row2, "L2 局部缺失率", 5, 80, m2, 5, v => { m2 = v; draw(); }, v => v + "%");
+    V.slider(row2, "内存延迟", 100, 400, mem, 20, v => { mem = v; draw(); }, v => v + " 周期");
+    const svg = V.svg(host, 780, 200);
+    function draw() {
+      V.clear(svg);
+      const h1 = 4, l2 = 12;
+      const rows = [
+        ["只有 L1", [["L1 命中", h1, "info"], ["访问内存", m1 / 100 * mem, "yellow"]], `4 + ${m1}% × ${mem}`],
+        ["L1 + L2", [["L1 命中", h1, "info"], ["访问 L2", m1 / 100 * l2, "violet"], ["访问内存", m1 / 100 * m2 / 100 * mem, "yellow"]], `4 + ${m1}% × (12 + ${m2}% × ${mem})`]
+      ];
+      const tots = rows.map(r => r[1].reduce((a, p) => a + p[1], 0));
+      const sc = 520 / Math.max(...tots);
+      rows.forEach(([name, parts, f], i) => {
+        const y = 20 + i * 62;
+        let x = 110;
+        V.text(svg, 100, y + 16, name, "sm b", "end");
+        parts.forEach(([n, v, c]) => {
+          const w = v * sc;
+          if (w >= 1) V.rect(svg, x, y, Math.max(1, w - 2), 32, c, 4);
+          if (w > 70) V.text(svg, x + w / 2, y + 16, n + " " + v.toFixed(1), "xs b");
+          x += w;
+        });
+        V.text(svg, x + 6, y + 16, tots[i].toFixed(1) + " 周期", "sm b", "start");
+        V.text(svg, 110, y + 46, "= " + f, "xs mono mute", "start");
+      });
+      V.text(svg, 390, 156, `加入 L2 后平均访存时间缩短为原来的 ${(tots[1] / tots[0] * 100).toFixed(0)}%`, "sm b acc");
+      [["L1 命中", "info"], ["访问 L2", "violet"], ["访问内存", "yellow"]].forEach(([n, c], i) => { V.rect(svg, 250 + i * 110, 180, 14, 14, c, 3); V.text(svg, 270 + i * 110, 187, n, "xs", "start"); });
+    }
+    draw();
+  })();
+
+  /* 5.7 TLB */
+  (function () {
+    const host = V.$("#viz-tlb");
+    const svg = V.svg(host, 790, 330);
+    const PT = { 0: 5, 1: 9, 2: 3, 3: 12, 4: 7, 5: 2, 7: 20 };
+    const seq = [0x0004, 0x0A10, 0x1F00, 0x0008, 0x2004, 0x1004, 0x3000, 0x4000, 0x0010, 0x2FF8, 0x6000];
+    const steps = [{ k: -1, tlb: [], text: "TLB 一开始是空的。页表在内存中（右侧），VPN 6 没有映射。" }];
+    let tlb = [];
+    seq.forEach((va, k) => {
+      const vpn = va >>> 12, off = va & 0xFFF;
+      const e = tlb.find(x => x.vpn === vpn);
+      let text, kind, ev = null;
+      if (e) { e.t = k; kind = "hit"; text = `VA 0x${va.toString(16).toUpperCase().padStart(4, "0")}：VPN ${vpn}，<b>TLB 命中</b> → PPN ${e.ppn}，物理地址 0x${((e.ppn << 12) | off).toString(16).toUpperCase()}。`; }
+      else if (PT[vpn] == null) { kind = "fault"; text = `VA 0x${va.toString(16).toUpperCase().padStart(4, "0")}：VPN ${vpn}，TLB 缺失，查页表发现<b>没有映射</b> → 触发缺页异常，交给操作系统处理（「操作系统」第 4 章）。`; }
+      else {
+        kind = "miss";
+        if (tlb.length === 4) { let m = 0; tlb.forEach((x, i) => { if (x.t < tlb[m].t) m = i; }); ev = tlb[m].vpn; tlb.splice(m, 1); }
+        tlb.push({ vpn, ppn: PT[vpn], t: k });
+        text = `VA 0x${va.toString(16).toUpperCase().padStart(4, "0")}：VPN ${vpn}，<b>TLB 缺失</b> → 访问内存中的页表，得到 PPN ${PT[vpn]}，填入 TLB` + (ev != null ? `（淘汰最久未用的 VPN ${ev}）` : "") + `。物理地址 0x${((PT[vpn] << 12) | off).toString(16).toUpperCase()}。`;
+      }
+      steps.push({ k, va, vpn, off, kind, tlb: JSON.parse(JSON.stringify(tlb)), text });
+    });
+    const res = [];
+    steps.forEach((s, i) => { s.res = steps.slice(1, i + 1).map(x => x.kind); });
+    V.stepper(host, { steps, auto: 1400, render(S) {
+      V.clear(svg);
+      // 序列
+      seq.forEach((va, k) => {
+        const x = 20 + k * 68, r = S.res[k];
+        V.rect(svg, x, 10, 62, 28, k === S.k ? "hl" : r ? (r === "hit" ? "ok" : r === "miss" ? "yellow" : "bad") : "ghost", 4);
+        V.text(svg, x + 31, 24, "0x" + va.toString(16).toUpperCase().padStart(4, "0"), "xs mono b");
+      });
+      V.text(svg, 770, 52, "绿 = TLB 命中　黄 = TLB 缺失　红 = 缺页", "xs mute", "end");
+      // VA 拆分
+      if (S.va != null) {
+        V.text(svg, 20, 82, "虚拟地址", "xs b mute", "start");
+        V.box(svg, 20, 90, 80, 36, { label: "VPN " + S.vpn, cls: "violet", labelCls: "b sm mono" });
+        V.box(svg, 102, 90, 90, 36, { label: "偏移 0x" + S.off.toString(16).toUpperCase().padStart(3, "0"), cls: "yellow", labelCls: "b xs mono" });
+        V.arrow(svg, 100, 128, 270, 150, { cls: "thin", label: "查 TLB", ly: 14 });
+        if (S.kind !== "fault") {
+          const ppn = PT[S.vpn];
+          V.text(svg, 20, 248, "物理地址", "xs b mute", "start");
+          V.box(svg, 20, 256, 80, 36, { label: "PPN " + ppn, cls: "ok", labelCls: "b sm mono" });
+          V.box(svg, 102, 256, 90, 36, { label: "偏移 0x" + S.off.toString(16).toUpperCase().padStart(3, "0"), cls: "yellow", labelCls: "b xs mono" });
+          V.text(svg, 106, 308, "= 0x" + ((ppn << 12) | S.off).toString(16).toUpperCase(), "sm mono b acc");
+          V.text(svg, 196, 274, "偏移原样保留", "xs mute", "start");
+        } else V.box(svg, 20, 256, 172, 36, { label: "缺页异常 → 操作系统", cls: "bad", labelCls: "b xs" });
+      }
+      // TLB
+      V.text(svg, 340, 82, "TLB（4 项，全相联）", "xs b mute");
+      V.text(svg, 300, 100, "VPN", "xs mute"); V.text(svg, 380, 100, "PPN", "xs mute");
+      for (let i = 0; i < 4; i++) {
+        const e = S.tlb[i], y = 108 + i * 38, cur = e && e.vpn === S.vpn;
+        V.rect(svg, 260, y, 160, 32, cur ? (S.kind === "hit" ? "ok" : "yellow") : e ? "fill" : "ghost", 4);
+        if (e) { V.text(svg, 300, y + 16, e.vpn, "sm mono b"); V.text(svg, 380, y + 16, e.ppn, "sm mono b"); }
+      }
+      // 页表
+      V.text(svg, 620, 82, "页表（在内存中）", "xs b mute");
+      for (let v = 0; v < 8; v++) {
+        const y = 92 + v * 28, on = S.kind !== "hit" && S.vpn === v && S.va != null;
+        V.rect(svg, 560, y, 120, 24, on ? (S.kind === "fault" ? "bad" : "yellow") : "", 3);
+        V.text(svg, 590, y + 12, v, "xs mono b"); V.text(svg, 650, y + 12, PT[v] != null ? PT[v] : "无", "xs mono" + (PT[v] != null ? " b" : " mute"));
+      }
+      V.text(svg, 590, 322, "VPN", "xs mute"); V.text(svg, 650, 322, "PPN", "xs mute");
+      if (S.va != null && S.kind !== "hit") V.arrow(svg, 424, 170, 556, 92 + S.vpn * 28 + 12, { cls: S.kind === "fault" ? "bad" : "hl", dash: true, label: "TLB 缺失：走页表", ly: -8 });
+    } });
+  })();
+
+  /* 5.8 遍历顺序 */
+  (function () {
+    const host = V.$("#viz-trav");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 330);
+    let order = "row";
+    function sim() {
+      const cache = []; const res = []; const steps = [{ k: 0, res: [], cache: [], text: "开始：缓存为空。" }];
+      for (let k = 0; k < 64; k++) {
+        const r = order === "row" ? k >> 3 : k & 7, c = order === "row" ? k & 7 : k >> 3;
+        const addr = r * 8 + c, ln = addr >> 2;
+        const f = cache.find(x => x.ln === ln);
+        let ev = null;
+        if (f) f.t = k; else { if (cache.length === 4) { let m = 0; cache.forEach((x, i) => { if (x.t < cache[m].t) m = i; }); ev = cache[m].ln; cache.splice(m, 1); } cache.push({ ln, t: k }); }
+        res.push({ r, c, hit: !!f });
+        const hits = res.filter(x => x.hit).length;
+        steps.push({ k: k + 1, r, c, hit: !!f, res: res.slice(), cache: cache.map(x => x.ln), text: `访问 a[${r}][${c}]（第 ${ln} 个缓存行）：${f ? "命中" : "缺失，调入整行 a[" + r + "][" + (c & ~3) + "…" + ((c & ~3) + 3) + "]" + (ev != null ? "，淘汰行 " + ev : "")}。命中率 ${hits}/${k + 1} = ${Math.round(hits / (k + 1) * 100)}%。` });
+      }
+      return steps;
+    }
+    let st;
+    V.seg(row, [["row", "按行：a[i][j]，j 在内层"], ["col", "按列：a[i][j]，i 在内层"]], order, v => { order = v; st.setSteps(sim(), 0); });
+    st = V.stepper(host, { steps: sim(), auto: 160, render(S) {
+      V.clear(svg);
+      const x0 = 60, y0 = 30, cs = 34;
+      for (let c = 0; c < 8; c++) V.text(svg, x0 + c * cs + cs / 2, y0 - 10, c, "xs mono mute");
+      for (let r = 0; r < 8; r++) V.text(svg, x0 - 10, y0 + r * cs + cs / 2, r, "xs mono mute", "end");
+      const m = {}; S.res.forEach(x => m[x.r * 8 + x.c] = x.hit);
+      for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+        const cur = S.r === r && S.c === c && S.k > 0;
+        const v = m[r * 8 + c];
+        V.rect(svg, x0 + c * cs + 1, y0 + r * cs + 1, cs - 2, cs - 2, cur ? "hl" : v == null ? "" : v ? "ok" : "bad", 3);
+      }
+      for (let r = 0; r < 8; r++) for (let h = 0; h < 2; h++) V.rect(svg, x0 + h * 4 * cs, y0 + r * cs, 4 * cs, cs, "", 0).setAttribute("style", "fill:none;stroke:var(--text-2);stroke-width:1.6");
+      V.text(svg, x0 + 4 * cs, y0 + 8 * cs + 18, "粗框 = 一个缓存行（4 个元素，内存中相邻）", "xs mute");
+      V.text(svg, 470, y0 - 10, "缓存（4 行）", "xs b mute", "start");
+      for (let i = 0; i < 4; i++) {
+        const ln = S.cache[i], y = y0 + i * 44;
+        V.rect(svg, 470, y, 180, 36, ln == null ? "ghost" : "info", 5);
+        if (ln != null) V.text(svg, 560, y + 18, `a[${ln >> 1}][${(ln & 1) * 4}…${(ln & 1) * 4 + 3}]`, "sm mono b");
+      }
+      const hits = S.res.filter(x => x.hit).length, n = S.res.length;
+      V.text(svg, 560, y0 + 4 * 44 + 30, n ? `命中率 ${Math.round(hits / n * 100)}%` : "", "lg b " + (n && hits / n > 0.5 ? "ok" : "bad"));
+      V.text(svg, 560, y0 + 4 * 44 + 60, order === "row" ? "每行缺失 1 次，接下来 3 次都命中" : "每列跨越 8 个不同的行，缓存装不下", "xs mute");
+    } });
+  })();
+});
+</script>
+</body>
+</html>

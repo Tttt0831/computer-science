@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 2 章 线性结构与哈希表 · 数据结构与算法 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="02" data-chapter="2">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">数据结构与算法 · 第 2 章</p>
+  <h1>线性结构与哈希表</h1>
+  <p class="lead">数据排成一列，是最朴素的组织方式。但“一列”有两种实现：挨着存放（数组），或用指针串起来（链表）。在它们之上加一些限制，得到栈和队列；再加一个计算地址的函数，得到几乎无处不在的哈希表。</p>
+  <p class="question"><b>核心问题</b>怎样组织数据，才能让我们最常做的操作变便宜？</p>
+  <div class="chips"><span class="chip">约 100 分钟</span><span class="chip">8 节</span><span class="chip">交互：数组搬移 · 链表反转 · 括号匹配 · 环形队列 · 哈希表 · LRU</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>数组：连续内存与随机访问</h2>
+<div class="key"><b>数组</b>把元素存放在一段<b>连续</b>的内存中。第 i 个元素的地址 = 起始地址 + i × 元素大小，一次乘法加法就能算出，所以<b>按下标访问是 O(1)</b>。代价是：在中间插入或删除，后面的元素都要挪动，<b>O(n)</b>。</div>
+<div class="viz" id="viz-arr">
+  <p class="viz-title">在数组中间插入 / 删除</p>
+  <p class="viz-hint">格子下方是每个元素的内存地址（每个元素 8 字节）。注意插入时从<b>后往前</b>挪，删除时从<b>前往后</b>挪。</p>
+</div>
+<table>
+  <thead><tr><th>操作</th><th>代价</th><th>原因</th></tr></thead>
+  <tbody>
+    <tr><td>按下标读写 <code>a[i]</code></td><td>O(1)</td><td>地址直接算出</td></tr>
+    <tr><td>末尾追加 / 删除</td><td>均摊 O(1)</td><td>不用挪动；偶尔扩容（第 1 章均摊分析）</td></tr>
+    <tr><td>在位置 i 插入 / 删除</td><td>O(n − i)</td><td>i 之后的元素都要挪一格</td></tr>
+    <tr><td>按值查找</td><td>O(n)</td><td>只能逐个比较（除非有序，见第 3 章）</td></tr>
+  </tbody>
+</table>
+<p>Python 的 list、C++ 的 <code>std::vector</code> 都是<b>动态数组</b>。顺带一提，连续存放还有一个隐藏的好处：CPU 读内存时会把相邻的数据一起搬进缓存，所以顺序遍历数组极快（「计算机组成」第 5 章）。</p>
+</section>
+
+<section class="sec">
+<h2>链表：用指针串起来</h2>
+<div class="key"><b>链表</b>的每个节点存放一个值和指向下一个节点的<b>指针</b>，节点可以散落在内存各处。已知某个节点时，在它后面插入或删除只需改几个指针，<b>O(1)</b>；但要找到第 i 个节点，只能从头一个个走过去，<b>O(n)</b>。</div>
+<pre data-lang="py">
+class Node:
+    def __init__(self, val, next=None):
+        self.val = val
+        self.next = next
+
+head = Node(1, Node(2, Node(4)))      # 1 → 2 → 4
+</pre>
+<div class="viz" id="viz-ll">
+  <p class="viz-title">链表操作：插入、删除、反转</p>
+  <p class="viz-hint">选择操作后单步执行。橙色是本步改动的指针。</p>
+</div>
+<pre data-lang="py" data-title="原地反转链表">
+def reverse(head):
+    prev, cur = None, head
+    while cur:
+        nxt = cur.next        # 1. 先记住下一个节点，否则改完指针就找不到它了
+        cur.next = prev       # 2. 让当前节点指向前一个
+        prev, cur = cur, nxt  # 3. 两个指针一起前进
+    return prev               # prev 是新的头节点
+</pre>
+<div class="warn">链表代码最常见的 bug 是<b>改指针的顺序错了</b>：插入时如果先写 <code>a.next = new</code>，原来 a 后面的节点就丢了。动手前画图，标出每一步改哪个指针。</div>
+<details class="deep"><summary>双向链表与哨兵节点</summary><div class="body">
+<p><b>双向链表</b>的节点同时有 prev 和 next 指针，可以向两个方向走，已知节点时可以 O(1) 删除它自己（单向链表需要知道它的前驱）。代价是每个节点多一个指针。</p>
+<p><b>哨兵节点</b>（dummy head/tail）是不存数据的假节点，放在链表两端。有了它，“在头部插入”“删除最后一个节点”这些特殊情况就和一般情况一样处理，代码里不再需要 <code>if head is None</code> 之类的判断。本章最后的 LRU 缓存会用到这两个技巧。</p>
+</div></details>
+</section>
+
+<section class="sec">
+<h2>数组还是链表</h2>
+<div class="key">数组胜在<b>随机访问</b>和<b>内存局部性</b>；链表胜在<b>已知位置时的插入删除</b>和不需要整体搬家。实践中数组（动态数组）几乎总是默认选择，链表多作为其他结构的组成部分出现。</div>
+<table>
+  <thead><tr><th></th><th>数组（动态数组）</th><th>链表</th></tr></thead>
+  <tbody>
+    <tr><td>访问第 i 个</td><td><b>O(1)</b></td><td>O(n)</td></tr>
+    <tr><td>头部插入 / 删除</td><td>O(n)</td><td><b>O(1)</b></td></tr>
+    <tr><td>末尾插入</td><td>均摊 O(1)</td><td>O(1)（若维护尾指针）</td></tr>
+    <tr><td>已知节点后插入 / 删除</td><td>O(n)</td><td><b>O(1)</b></td></tr>
+    <tr><td>额外内存</td><td>少量空闲容量</td><td>每个元素一个（或两个）指针</td></tr>
+    <tr><td>遍历速度（实际）</td><td><b>快</b>：连续内存，缓存友好</td><td>慢：每个节点可能触发一次缓存缺失</td></tr>
+  </tbody>
+</table>
+<p>大 O 相同的两个操作，实际速度可能差 10 倍以上。顺序遍历 100 万个元素，数组和链表都是 O(n)，但数组通常快得多——这就是“常数因子”在现实中的分量。</p>
+</section>
+
+<section class="sec">
+<h2>栈：后进先出</h2>
+<div class="key"><b>栈</b>只允许在一端（栈顶）放入（push）和取出（pop），<b>后进先出</b>（LIFO）。限制操作反而让它成为强大的工具：凡是“最近的先处理”“需要回退”的问题，都可以用栈。</div>
+<p>Python 直接用 list 当栈：<code>append</code> 是 push，<code>pop()</code> 是 pop，都是 O(1)。C++ 用 <code>std::stack</code> 或 <code>std::vector</code>。</p>
+<div class="viz" id="viz-stack">
+  <p class="viz-title">用栈检查括号是否匹配</p>
+  <p class="viz-hint">遇到左括号入栈；遇到右括号，栈顶必须是与之配对的左括号，弹出。可以修改输入。</p>
+</div>
+<pre data-lang="py">
+def balanced(s):
+    pairs = {")": "(", "]": "[", "}": "{"}
+    stack = []
+    for ch in s:
+        if ch in "([{":
+            stack.append(ch)
+        elif ch in pairs:
+            if not stack or stack.pop() != pairs[ch]:
+                return False
+    return not stack           # 最后栈必须为空
+</pre>
+<p>栈的其他典型应用：函数调用栈（「程序设计」第 2 章）、编辑器的撤销、浏览器的后退、表达式求值、深度优先搜索（第 5 章）。</p>
+</section>
+
+<section class="sec">
+<h2>队列与环形缓冲区</h2>
+<div class="key"><b>队列</b>在一端（队尾）进、另一端（队头）出，<b>先进先出</b>（FIFO）。用数组实现时，把数组首尾相接成一个环，用 head 和 tail 两个下标追逐，入队出队都是 O(1)，这叫<b>环形缓冲区</b>。</div>
+<div class="viz" id="viz-ring">
+  <p class="viz-title">环形缓冲区（容量 8）</p>
+  <p class="viz-hint">反复入队、出队，观察 head 和 tail 怎样绕圈。下标用 (i + 1) % 8 前进。</p>
+</div>
+<pre data-lang="py">
+from collections import deque
+q = deque()
+q.append("a"); q.append("b")     # 入队
+q.popleft()                      # 出队 → "a"，O(1)
+</pre>
+<div class="warn" data-label="易错 · 用 list 当队列"><code>list.pop(0)</code> 要把后面所有元素前移一格，是 O(n)。用 list 实现队列，n 次出队就是 O(n²)。用 <code>collections.deque</code>（双端队列，两端操作都是 O(1)）。</div>
+<p>队列无处不在：操作系统的就绪队列（「操作系统」第 2 章）、网络路由器的分组缓冲（「计算机网络」）、生产者-消费者之间的缓冲区、广度优先搜索（第 5 章）。</p>
+</section>
+
+<section class="sec">
+<h2>哈希表：用计算代替查找</h2>
+<div class="key"><b>哈希表</b>用一个<b>哈希函数</b>把键直接算成数组下标（桶号），于是查找不用逐个比较，平均 <b>O(1)</b>。Python 的 dict / set、C++ 的 <code>unordered_map</code> 都是哈希表。</div>
+<p>思路很简单：准备 m 个桶，键 k 放进第 <code>hash(k) % m</code> 个桶。查找时同样算一次，直接去那个桶里找。问题在于不同的键可能算出同一个桶——<b>冲突</b>。最直接的处理办法是让每个桶挂一条链表，冲突的键都放在链表里，这叫<b>拉链法</b>。</p>
+<div class="viz" id="viz-hash">
+  <p class="viz-title">拉链法哈希表</p>
+  <p class="viz-hint">输入一个键插入或查找。哈希函数：h = h × 31 + 字符编码（逐字符），再对桶数取余。负载因子超过 1 时自动扩容为 2 倍。</p>
+</div>
+<p>平均查找代价取决于<b>负载因子</b> α = 元素数 / 桶数——平均每条链的长度。保持 α 不超过某个常数（如 0.75 或 1），每次查找就只需比较常数个元素。</p>
+<div class="def" data-label="好的哈希函数">① 确定性：同一个键永远得到同一个值；② 均匀：把键尽量均匀地分散到各个桶；③ 计算快。相等的对象必须有相等的哈希值——这就是为什么 Python 中可变对象（list）不能作为字典的键：它的内容变了，哈希值就变了，就再也找不到原来的桶。</div>
+</section>
+
+<section class="sec">
+<h2>冲突处理与扩容</h2>
+<div class="key">除了拉链法，还有<b>开放寻址法</b>：所有元素都存在数组本身，冲突时按固定规则（如往后一格）探测下一个空位。它更省内存、缓存更友好，但负载因子必须保持较低，删除也更麻烦。Python 的 dict 用的就是开放寻址。</div>
+<div class="viz" id="viz-probe">
+  <p class="viz-title">线性探测：h(k) = k mod 11</p>
+  <p class="viz-hint">依次插入 22, 5, 16, 27, 38, 7, 49。冲突时检查下一格，直到找到空位。</p>
+</div>
+<p>注意聚集现象：5、16、27、38 都映射到 5 号桶，形成一段连续的占用区；之后映射到 7 号的键 7 也被卷入，越来越长。<b>负载因子越高，聚集越严重</b>，查找要探测的格子迅速增多。所以开放寻址的哈希表通常在 α 达到 2/3 左右时就扩容。</p>
+<h3>扩容（rehash）</h3>
+<p>负载因子超过阈值时，申请一个更大（通常 2 倍）的桶数组，把所有元素按新的桶数<b>重新计算位置</b>放进去。单次扩容是 O(n)，但和动态数组一样，按比例扩容使得插入的均摊代价仍是 O(1)。</p>
+<details class="deep"><summary>最坏情况与哈希洪水攻击</summary><div class="body">
+<p>如果所有键恰好落在同一个桶，哈希表退化成一条链表，查找变成 O(n)。正常数据很少出现这种情况，但攻击者可以故意构造大量哈希值相同的键发给服务器，使其 CPU 耗尽——这叫<b>哈希洪水（hash flooding）攻击</b>。</p>
+<p>防御方法是让哈希函数带上一个每次启动随机生成的“盐”，攻击者无法预知哪些键会冲突。Python 从 3.3 起对字符串哈希做了随机化（所以同一个字符串在两次运行中 <code>hash()</code> 值不同）；Java 的 HashMap 在单个桶过长时把链表换成红黑树，把最坏情况限制在 O(log n)。</p>
+</div></details>
+</section>
+
+<section class="sec">
+<h2>综合：LRU 缓存</h2>
+<div class="key"><b>LRU 缓存</b>（最近最少使用）容量有限，满了就淘汰<b>最久没被访问</b>的项。要求 get 和 put 都是 O(1)：用<b>哈希表</b>按键 O(1) 找到节点，用<b>双向链表</b>维护访问顺序，O(1) 把节点移到最前或删掉最后一个。</div>
+<div class="viz" id="viz-lru">
+  <p class="viz-title">LRU 缓存（容量 3）</p>
+  <p class="viz-hint">链表从左（最近使用）到右（最久未用）。每次访问都把节点移到最左边；满了就淘汰最右边的节点。</p>
+</div>
+<pre data-lang="py">
+from collections import OrderedDict
+
+class LRUCache:
+    def __init__(self, capacity):
+        self.cap = capacity
+        self.data = OrderedDict()           # 哈希表 + 双向链表
+
+    def get(self, key):
+        if key not in self.data:
+            return None
+        self.data.move_to_end(key)           # 命中：标记为最近使用
+        return self.data[key]
+
+    def put(self, key, value):
+        self.data[key] = value
+        self.data.move_to_end(key)
+        if len(self.data) &gt; self.cap:
+            self.data.popitem(last=False)    # 淘汰最久未用的
+</pre>
+<p>这个设计体现了一个通用思路：<b>一种数据结构满足不了所有操作的要求时，把两种结构组合起来</b>，各自负责自己擅长的操作，并在每次修改时同步维护两者。LRU 思想在 CPU 缓存（「计算机组成」第 5 章）、操作系统页面置换（「操作系统」第 4 章）和数据库缓冲池中反复出现。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>数组</b>连续存放，下标访问 O(1)；中间插删 O(n)；缓存友好。</div>
+  <div><b>链表</b>指针串联，已知位置插删 O(1)；访问第 i 个 O(n)。改指针注意顺序。</div>
+  <div><b>栈</b>后进先出。括号匹配、调用栈、撤销、DFS。</div>
+  <div><b>队列</b>先进先出。环形缓冲区或 deque 实现 O(1)；不要用 list.pop(0)。</div>
+  <div><b>哈希表</b>哈希函数算出桶号，平均 O(1)；负载因子决定链长。</div>
+  <div><b>冲突</b>拉链法 vs 开放寻址；超过阈值按比例扩容，均摊 O(1)。</div>
+  <div><b>组合结构</b>LRU = 哈希表 + 双向链表，各取所长。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>对下面每个需求，选择最合适的结构（数组、链表、栈、队列、哈希表），并说明理由：① 浏览器的“后退”按钮；② 打印机按提交顺序处理任务；③ 统计一篇文章中每个单词出现的次数；④ 频繁按下标读取的成绩表。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>① 栈：后退到的是最近访问的页面。② 队列：先提交先打印。③ 哈希表：单词 → 次数，每次 O(1) 更新。④ 数组：O(1) 随机访问。</div></details></li>
+  <li><p>只用两个栈实现一个队列（支持入队、出队），并分析出队操作的均摊代价。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="py">
+class Queue:
+    def __init__(self):
+        self.inbox, self.outbox = [], []
+    def push(self, x):
+        self.inbox.append(x)
+    def pop(self):
+        if not self.outbox:                  # 只有出栈为空时才倒腾
+            while self.inbox:
+                self.outbox.append(self.inbox.pop())
+        return self.outbox.pop()
+</pre>每个元素一生中最多被 push 进 inbox 一次、移到 outbox 一次、从 outbox 弹出一次，共 3 次操作，所以均摊每次 O(1)，尽管某次 pop 可能要搬 n 个元素。</div></details></li>
+  <li><p>用快慢指针判断一个单链表是否有环：慢指针每次走 1 步，快指针每次走 2 步。为什么有环时它们一定会相遇？需要多少额外空间？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>两个指针都进入环后，快指针每轮比慢指针多走 1 步，即两者在环上的距离每轮缩小 1，环长有限，所以一定在有限步内距离变为 0，即相遇。若无环，快指针会先走到 None。只需两个指针，O(1) 额外空间（用集合记录访问过的节点则需 O(n)）。</div></details></li>
+  <li><p>Python 中 <code>d = {[1, 2]: "x"}</code> 会报什么错？为什么 tuple 可以作为键而 list 不行？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>TypeError: unhashable type: 'list'。键放进哈希表后，位置由当时的哈希值决定；如果键的内容之后被修改，哈希值改变，就再也无法在正确的桶里找到它。tuple 不可变，哈希值永远不变，所以可以作为键（前提是它包含的元素也都不可变）。</div></details></li>
+  <li><p>给定一个整数数组和目标值 target，找出两个和为 target 的元素的下标。先写出 O(n²) 的解法，再用哈希表写出 O(n) 的解法。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div><pre data-lang="py">
+def two_sum(nums, target):
+    seen = {}                          # 值 → 下标
+    for i, x in enumerate(nums):
+        if target - x in seen:         # O(1) 查找“另一半”
+            return seen[target - x], i
+        seen[x] = i
+    return None
+</pre>暴力法枚举所有数对是 O(n²)。哈希表版本对每个元素只做一次 O(1) 查找，总共 O(n)，用 O(n) 空间换时间。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/linked_reverse.py">linked_reverse.py</a> <span class="muted">— 链表反转</span></li>
+  <li><a href="代码示例/stack_queue.py">stack_queue.py</a> <span class="muted">— 栈与队列</span></li>
+  <li><a href="代码示例/frequency.py">frequency.py</a> <span class="muted">— 用字典计数</span></li>
+  <li><a href="代码示例/lru_cache.py">lru_cache.py</a> <span class="muted">— LRU 缓存</span></li>
+  <li><b>延伸</b> <span class="muted">— 《算法》（Sedgewick）1.3 节“背包、队列和栈”、3.4 节“散列表”；《算法导论》第 10、11 章。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 210,
+    groups: [{ x: 8, y: 10, w: 420, h: 190, label: "两种基本实现" }, { x: 440, y: 10, w: 412, h: 190, label: "在其上构建" }],
+    nodes: [
+      { s: 1, x: 90, y: 70, t: "数组", w: 120 },
+      { s: 2, x: 90, y: 150, t: "链表", w: 120 },
+      { s: 3, x: 300, y: 110, t: "数组还是链表", w: 150 },
+      { s: 4, x: 530, y: 60, t: "栈", w: 110 },
+      { s: 5, x: 530, y: 150, t: "队列 / 环形缓冲", w: 150 },
+      { s: 6, x: 700, y: 60, t: "哈希表", w: 120 },
+      { s: 7, x: 700, y: 150, t: "冲突与扩容", w: 130 },
+      { s: 8, x: 790, y: 105, t: "LRU", w: 80, cls: "accent" }
+    ],
+    edges: [{ a: 1, b: 3 }, { a: 2, b: 3 }, { a: 6, b: 7 }, { a: 6, b: 8 }]
+  });
+
+  /* 2.1 数组插入删除 */
+  (function () {
+    const host = V.$("#viz-arr");
+    const row = V.controls(host);
+    const svg = V.svg(host, 620, 130);
+    let mode = "ins", st;
+    V.seg(row, [["ins", "在下标 2 插入 7"], ["del", "删除下标 1"]], mode, v => { mode = v; st.setSteps(mk()); });
+    const addr = i => "0x" + (0x100 + i * 8).toString(16);
+    function mk() {
+      const a = [2, 5, 8, 11, 14, null, null, null];
+      const steps = [{ a: a.slice(), n: 5, mv: [], text: mode === "ins" ? "数组中有 5 个元素，容量 8。要在下标 2 插入 7，下标 2 及之后的元素都要右移一格。" : "数组中有 5 个元素。要删除下标 1 的 5，它后面的元素都要左移一格。" }];
+      if (mode === "ins") {
+        for (let i = 4; i >= 2; i--) { a[i + 1] = a[i]; steps.push({ a: a.slice(), n: 5, mv: [i + 1], from: i, text: `a[${i + 1}] = a[${i}]：把 ${a[i]} 右移。必须从最后一个开始，否则会覆盖还没挪的元素。` }); }
+        a[2] = 7; steps.push({ a: a.slice(), n: 6, mv: [2], put: true, text: "a[2] = 7。共挪动 3 个元素：在位置 i 插入要挪 n − i 个，最坏（插在开头）O(n)。" });
+      } else {
+        for (let i = 1; i < 4; i++) { a[i] = a[i + 1]; steps.push({ a: a.slice(), n: 5, mv: [i], from: i + 1, text: `a[${i}] = a[${i + 1}]：把 ${a[i]} 左移。` }); }
+        a[4] = null; steps.push({ a: a.slice(), n: 4, mv: [], text: "长度减为 4。删除下标 i 要挪 n − i − 1 个元素。" });
+      }
+      return steps;
+    }
+    st = V.stepper(host, { steps: mk(), auto: 1100, render(s) {
+      V.clear(svg);
+      V.drawArray(svg, s.a, { x: 30, y: 48, w: 66, h: 40, gap: 4, index: i => addr(i), label: v => v == null ? "" : v, cls: (i, v) => s.mv.includes(i) ? (s.put ? "ok" : "hl") : v == null ? "ghost" : "" });
+      V.text(svg, 30, 24, "a", "b mono mute", "start");
+      if (s.from != null) {
+        const x1 = 30 + s.from * 70 + 33, x2 = 30 + s.mv[0] * 70 + 33;
+        V.arrow(svg, x1, 44, x2, 44, { cls: "hl", curve: x2 > x1 ? -18 : 18 });
+      }
+      V.text(svg, 590, 24, "len = " + s.n, "sm mono b", "end");
+    } });
+  })();
+
+  /* 2.2 链表 */
+  (function () {
+    const host = V.$("#viz-ll");
+    const row = V.controls(host);
+    const svg = V.svg(host, 740, 200);
+    let mode = "rev", st;
+    V.seg(row, [["ins", "在 2 之后插入 3"], ["del", "删除 2"], ["rev", "反转整个链表"]], mode, v => { mode = v; st.setSteps(mk()); });
+    const X = i => 130 + i * 140;
+    function mk() {
+      if (mode === "ins") {
+        const N = { a: { v: 1, x: X(0), y: 120 }, b: { v: 2, x: X(1), y: 120 }, d: { v: 4, x: X(2), y: 120 } };
+        const N2 = Object.assign({}, N, { c: { v: 3, x: (X(1) + X(2)) / 2, y: 40 } });
+        return [
+          { N, nx: { a: "b", b: "d", d: null }, ptr: { head: "a" }, text: "链表 1 → 2 → 4。要在节点 2 之后插入 3。" },
+          { N: N2, nx: { a: "b", b: "d", d: null, c: null }, ptr: { head: "a", new: "c" }, hlN: ["c"], text: "创建新节点 new = Node(3)。" },
+          { N: N2, nx: { a: "b", b: "d", d: null, c: "d" }, ptr: { head: "a", new: "c" }, hlE: ["c"], text: "<b>先</b>让 new.next = node2.next，新节点指向 4。" },
+          { N: N2, nx: { a: "b", b: "c", d: null, c: "d" }, ptr: { head: "a", new: "c" }, hlE: ["b"], text: "<b>再</b>让 node2.next = new。完成，只改了 2 个指针，O(1)。如果两步顺序颠倒，节点 4 会丢失。" }
+        ];
+      }
+      if (mode === "del") {
+        const N = { a: { v: 1, x: X(0), y: 120 }, b: { v: 2, x: X(1), y: 120 }, c: { v: 3, x: X(2), y: 120 }, d: { v: 4, x: X(3), y: 120 } };
+        return [
+          { N, nx: { a: "b", b: "c", c: "d", d: null }, ptr: { head: "a", prev: "a" }, text: "要删除节点 2，需要知道它的<b>前驱</b>（节点 1）。" },
+          { N, nx: { a: "c", b: "c", c: "d", d: null }, ptr: { head: "a", prev: "a" }, hlE: ["a"], dimN: ["b"], text: "prev.next = prev.next.next：让 1 直接指向 3，跳过 2。" },
+          { N: { a: N.a, c: N.c, d: N.d }, nx: { a: "c", c: "d", d: null }, ptr: { head: "a" }, text: "节点 2 不再被引用，Python 会自动回收它（C++ 要手动 delete 或用智能指针）。" }
+        ];
+      }
+      const N = { a: { v: 1, x: X(0), y: 110 }, b: { v: 2, x: X(1), y: 110 }, c: { v: 3, x: X(2), y: 110 }, d: { v: 4, x: X(3), y: 110 } };
+      const ids = ["a", "b", "c", "d"], nx = { a: "b", b: "c", c: "d", d: null };
+      const steps = [{ N, nx: Object.assign({}, nx), ptr: { prev: null, cur: "a" }, text: "prev = None，cur = head。" }];
+      let prev = null, cur = "a";
+      while (cur) {
+        const nxt = nx[cur];
+        steps.push({ N, nx: Object.assign({}, nx), ptr: { prev, cur, nxt }, text: `nxt = cur.next：先记住 ${nxt ? "节点 " + N[nxt].v : "None"}。` });
+        nx[cur] = prev;
+        steps.push({ N, nx: Object.assign({}, nx), ptr: { prev, cur, nxt }, hlE: [cur], text: `cur.next = prev：节点 ${N[cur].v} 改为指向 ${prev ? "节点 " + N[prev].v : "None"}。` });
+        prev = cur; cur = nxt;
+        steps.push({ N, nx: Object.assign({}, nx), ptr: { prev, cur }, text: `prev, cur = cur, nxt：两个指针前进一格。${cur ? "" : "cur 为 None，循环结束，<b>返回 prev</b>（节点 4）作为新头。"}` });
+      }
+      return steps;
+    }
+    st = V.stepper(host, { steps: mk(), auto: 1100, render(s) {
+      V.clear(svg);
+      const W = 64, H = 40;
+      // None 标记：反转模式左右各一个，其余只在右侧
+      const yN = mode === "rev" ? 110 : 120;
+      if (mode === "rev") V.text(svg, 34, yN, "None", "sm mono mute");
+      V.text(svg, X(mode === "ins" ? 3 : 4) - 30, yN, "None", "sm mono mute");
+      Object.keys(s.nx).forEach(id => {
+        if (!s.N[id]) return;
+        const A = s.N[id], t = s.nx[id], hl = (s.hlE || []).includes(id);
+        const cls = hl ? "hl" : "";
+        if (t == null) {
+          if (id === "c" && mode === "ins") return;          // 新节点尚未连接
+          if (mode === "rev" && id === "a") V.arrow(svg, A.x - W / 2, A.y, 58, A.y, { cls });
+          else V.arrow(svg, A.x + W / 2, A.y, A.x + W / 2 + 34, A.y, { cls });
+          return;
+        }
+        const B = s.N[t];
+        if (B.x > A.x) V.arrow(svg, A.x + W / 2, A.y, B.x - W / 2 - 2, B.y, { cls, curve: B.y !== A.y ? 0 : 0 });
+        else V.arrow(svg, A.x - W / 2 + 6, A.y + H / 2, B.x + W / 2 - 6, B.y + H / 2, { cls, curve: -26 });
+      });
+      Object.keys(s.N).forEach(id => {
+        const A = s.N[id];
+        const cls = (s.hlN || []).includes(id) ? "ok" : (s.dimN || []).includes(id) ? "dim" : "";
+        V.rect(svg, A.x - W / 2, A.y - H / 2, W, H, cls, 6);
+        V.line(svg, A.x + 10, A.y - H / 2, A.x + 10, A.y + H / 2, "thin");
+        V.text(svg, A.x - 11, A.y, A.v, "b mono");
+        V.circle(svg, A.x + 21, A.y, 3, "acc");
+      });
+      const cnt = {};
+      Object.entries(s.ptr || {}).forEach(([name, id]) => {
+        const x = id ? s.N[id].x : name === "prev" ? 34 : X(4) - 30, y = id ? s.N[id].y : 110;
+        cnt[x] = (cnt[x] || 0) + 1;
+        const k = cnt[x] - 1;
+        const cls = name === "cur" ? "hl" : name === "prev" ? "blue" : name === "nxt" ? "violet" : "acc";
+        V.text(svg, x - 8 + k * 0, y - 34 - k * 16, name, "sm b mono " + cls);
+      });
+    } });
+  })();
+
+  /* 2.4 括号匹配 */
+  (function () {
+    const host = V.$("#viz-stack");
+    const row = V.controls(host);
+    let input = "{[()()]}(";
+    V.input(row, "输入：", input, v => { input = v.slice(0, 16); st.setSteps(mk()); }, { style: "width:12em;font-family:var(--mono)" });
+    const svg = V.svg(host, 640, 240);
+    const pairs = { ")": "(", "]": "[", "}": "{" };
+    function mk() {
+      const stack = [], steps = [{ i: -1, stack: [], text: "从左到右扫描字符串，栈初始为空。" }];
+      let ok = true;
+      for (let i = 0; i < input.length; i++) {
+        const ch = input[i];
+        if ("([{".includes(ch)) { stack.push(ch); steps.push({ i, stack: stack.slice(), act: "push", text: `“${ch}” 是左括号，入栈。` }); }
+        else if (pairs[ch]) {
+          if (!stack.length) { steps.push({ i, stack: [], bad: true, text: `“${ch}” 是右括号，但栈为空：没有可配对的左括号，<b>不匹配</b>。` }); ok = false; break; }
+          const top = stack[stack.length - 1];
+          if (top !== pairs[ch]) { steps.push({ i, stack: stack.slice(), bad: true, text: `“${ch}” 需要栈顶是 “${pairs[ch]}”，但栈顶是 “${top}”，<b>不匹配</b>。` }); ok = false; break; }
+          stack.pop(); steps.push({ i, stack: stack.slice(), act: "pop", good: true, text: `“${ch}” 与栈顶 “${top}” 配对，弹出。` });
+        } else steps.push({ i, stack: stack.slice(), text: `“${ch}” 不是括号，跳过。` });
+      }
+      if (ok) steps.push({ i: input.length, stack: stack.slice(), end: true, bad: stack.length > 0, text: stack.length ? `扫描结束，栈中还剩 ${stack.length} 个左括号没有配对：<b>不匹配</b>。` : "扫描结束且栈为空：<b>括号完全匹配</b>。" });
+      return steps;
+    }
+    const st = V.stepper(host, { steps: mk(), auto: 900, render(s) {
+      V.clear(svg);
+      [...input].forEach((ch, i) => {
+        V.rect(svg, 20 + i * 34, 24, 30, 36, i === s.i ? (s.bad ? "bad" : "hl") : i < s.i ? "dim" : "", 5);
+        V.text(svg, 35 + i * 34, 42, ch, "b mono lg");
+      });
+      V.text(svg, 20, 10, "输入", "xs mute", "start");
+      // 栈
+      const bx = 470, by = 220;
+      V.path(svg, `M${bx},${by - 160} V${by} H${bx + 90} V${by - 160}`, "");
+      s.stack.forEach((ch, k) => V.box(svg, bx + 8, by - 34 - k * 32, 74, 28, { label: ch, cls: k === s.stack.length - 1 ? (s.act === "push" ? "hl" : "accent") : "", labelCls: "b mono" }));
+      V.text(svg, bx + 45, by + 12, "栈", "xs mute");
+      if (s.stack.length) V.text(svg, bx + 100, by - 20 - (s.stack.length - 1) * 32, "← 栈顶", "xs mute", "start");
+      if (s.end || s.bad) V.text(svg, 220, 150, s.bad ? "✗ 不匹配" : "✓ 匹配", "lg b " + (s.bad ? "bad" : "ok"));
+    } });
+  })();
+
+  /* 2.5 环形缓冲区 */
+  (function () {
+    const host = V.$("#viz-ring");
+    const row = V.controls(host);
+    const svg = V.svg(host, 640, 280);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const CAP = 8; let buf = Array(CAP).fill(null), head = 0, tail = 0, count = 0, next = 1, msg = "空队列：head == tail。";
+    V.button(row, "入队", () => { if (count === CAP) msg = "队列已满，无法入队（count == 容量）。"; else { buf[tail] = next++; msg = `把 ${buf[tail]} 放在 tail = ${tail}，tail 前进到 ${(tail + 1) % CAP}。`; tail = (tail + 1) % CAP; count++; } draw(); }, "primary");
+    V.button(row, "出队", () => { if (!count) msg = "队列为空，无法出队。"; else { const v = buf[head]; buf[head] = null; msg = `从 head = ${head} 取出 ${v}，head 前进到 ${(head + 1) % CAP}。`; head = (head + 1) % CAP; count--; } draw(); });
+    V.button(row, "⟲ 重置", () => { buf = Array(CAP).fill(null); head = tail = count = 0; next = 1; msg = "已重置。"; draw(); });
+    function draw() {
+      V.clear(svg);
+      const cx = 150, cy = 140, R = 92;
+      for (let i = 0; i < CAP; i++) {
+        const a = -Math.PI / 2 + i * 2 * Math.PI / CAP, x = cx + R * Math.cos(a), y = cy + R * Math.sin(a);
+        V.box(svg, x - 24, y - 18, 48, 36, { label: buf[i] == null ? "" : buf[i], cls: buf[i] == null ? "ghost" : "accent", labelCls: "b mono" });
+        V.text(svg, cx + (R + 38) * Math.cos(a), cy + (R + 38) * Math.sin(a), i, "xs mono mute");
+      }
+      const mark = (i, label, cls, off) => { const a = -Math.PI / 2 + i * 2 * Math.PI / CAP; V.arrow(svg, cx + (R - 62) * Math.cos(a) + off, cy + (R - 62) * Math.sin(a), cx + (R - 28) * Math.cos(a), cy + (R - 28) * Math.sin(a), { cls }); V.text(svg, cx + (R - 74) * Math.cos(a) + off, cy + (R - 74) * Math.sin(a), label, "xs b " + cls); };
+      if (head === tail) mark(head, "head=tail", "acc", 0); else { mark(head, "head", "blue", 0); mark(tail, "tail", "hl", 0); }
+      // 线性视图
+      V.text(svg, 330, 70, "同一个数组的线性视图", "xs mute", "start");
+      V.drawArray(svg, buf, { x: 330, y: 90, w: 34, h: 34, gap: 2, label: v => v == null ? "" : v, cls: (i, v) => v == null ? "ghost" : "accent", pointers: head === tail ? [{ i: head, label: "head=tail", cls: "acc", tcls: "acc", below: true }] : [{ i: head, label: "head", cls: "blue", tcls: "blue", below: true }, { i: tail, label: "tail", cls: "hl", tcls: "hl", below: true }] });
+      V.text(svg, 330, 250, `count = ${count} / ${CAP}`, "sm mono b", "start");
+      out.innerHTML = msg;
+    }
+    draw();
+  })();
+
+  /* 2.6 拉链法哈希表 */
+  (function () {
+    const host = V.$("#viz-hash");
+    const row = V.controls(host);
+    let m = 4, table = Array.from({ length: m }, () => []), n = 0, hlKey = null, hlB = null, msg = "";
+    const H = k => { let h = 0; for (const c of k) h = (h * 31 + c.codePointAt(0)) >>> 0; return h; };
+    const inp = V.input(row, "键：", "pear", () => {}, { style: "width:8em;font-family:var(--mono)" });
+    function insert(k, quiet) {
+      const h = H(k), b = h % m;
+      hlB = b; hlKey = k;
+      if (table[b].includes(k)) { msg = `hash("${k}") = ${h}，${h} % ${m} = <b>${b}</b>。桶 ${b} 中已有该键，不重复插入。`; return; }
+      table[b].push(k); n++;
+      msg = `hash("${k}") = ${h}，${h} % ${m} = <b>${b}</b>。挂到桶 ${b} 的链表上${table[b].length > 1 ? "（<b>冲突</b>：该桶已有键）" : ""}。`;
+      if (n / m > 1) {
+        const old = [].concat(...table); m *= 2; table = Array.from({ length: m }, () => []);
+        old.forEach(x => table[H(x) % m].push(x)); hlB = H(k) % m;
+        msg += `<br>负载因子 ${n}/${m / 2} &gt; 1，<b>扩容</b>到 ${m} 个桶，所有键按 % ${m} 重新分配。`;
+      }
+    }
+    V.button(row, "插入", () => { const k = inp.value.trim(); if (k) { insert(k); draw(); } }, "primary");
+    V.button(row, "查找", () => {
+      const k = inp.value.trim(); if (!k) return;
+      const h = H(k), b = h % m; hlB = b; hlKey = k;
+      const pos = table[b].indexOf(k);
+      msg = `hash("${k}") % ${m} = <b>${b}</b>。在桶 ${b} 的链表中逐个比较：${pos >= 0 ? `第 ${pos + 1} 个就是，<b>找到</b>。` : `比较了 ${table[b].length} 个，<b>不存在</b>。`}只看了一个桶，没有扫描整个表。`;
+      draw();
+    });
+    V.button(row, "批量插入 6 个水果", () => { ["apple", "banana", "cherry", "date", "fig", "grape"].forEach(k => insert(k)); msg = "插入了 6 个键。" + (m > 4 ? "期间发生了扩容。" : ""); hlKey = null; hlB = null; draw(); });
+    V.button(row, "⟲ 清空", () => { m = 4; table = Array.from({ length: m }, () => []); n = 0; hlB = hlKey = null; msg = "已清空。"; draw(); });
+    const svg = V.svg(host, 680, 100);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function draw() {
+      const rh = 34;
+      svg.setAttribute("viewBox", `0 0 680 ${m * rh + 36}`);
+      V.clear(svg);
+      V.text(svg, 10, 14, `${m} 个桶，${n} 个键，负载因子 α = ${(n / m).toFixed(2)}`, "sm b", "start");
+      for (let b = 0; b < m; b++) {
+        const y = 28 + b * rh;
+        V.box(svg, 10, y, 46, rh - 6, { label: b, cls: b === hlB ? "hl" : "fill", labelCls: "b mono sm" });
+        let x = 70;
+        table[b].forEach((k, j) => {
+          V.arrow(svg, x - 12, y + (rh - 6) / 2, x - 2, y + (rh - 6) / 2, { cls: "thin" });
+          const w = Math.max(54, k.length * 9 + 14);
+          V.box(svg, x, y, w, rh - 6, { label: k, cls: k === hlKey ? "ok" : "accent", labelCls: "mono sm" });
+          x += w + 16;
+        });
+        if (!table[b].length) V.text(svg, 72, y + (rh - 6) / 2, "∅", "mute", "start");
+      }
+      out.innerHTML = msg || "输入一个键，点击“插入”或“查找”。";
+    }
+    ["pear", "kiwi"].forEach(k => insert(k)); msg = ""; hlB = hlKey = null;
+    draw();
+  })();
+
+  /* 2.7 线性探测 */
+  (function () {
+    const host = V.$("#viz-probe");
+    const svg = V.svg(host, 720, 130);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const keys = [22, 5, 16, 27, 38, 7, 49], M = 11;
+    const T = Array(M).fill(null), steps = [{ T: T.slice(), text: "空表，11 个槽。" }];
+    keys.forEach(k => {
+      let i = k % M, probes = 1;
+      steps.push({ T: T.slice(), at: i, key: k, ok: T[i] == null, text: `插入 ${k}：${k} mod 11 = ${i}。` + (T[i] == null ? "空位，放入。" : `槽 ${i} 被 ${T[i]} 占用，冲突。`) });
+      while (T[i] != null) { i = (i + 1) % M; probes++; steps.push({ T: T.slice(), at: i, key: k, ok: T[i] == null, text: `探测下一格 ${i}：` + (T[i] == null ? `空位，放入。共探测 ${probes} 次。` : `被 ${T[i]} 占用，继续。`) }); }
+      T[i] = k; steps[steps.length - 1].T = T.slice();
+    });
+    steps.push({ T: T.slice(), text: "完成。槽 5–10 连成一片“聚集区”，之后任何映射到 5–10 的键都要沿着这片区域一路探测。" });
+    V.stepper(host, { steps, auto: 900, render(s) {
+      V.clear(svg);
+      V.drawArray(svg, s.T, { x: 40, y: 52, w: 54, h: 40, gap: 4, label: v => v == null ? "" : v, cls: (i, v) => i === s.at ? (s.ok ? "ok" : "bad") : v == null ? "ghost" : "accent" });
+      if (s.key != null) V.text(svg, 40 + s.at * 58 + 27, 26, "↓ " + s.key, "b mono hl");
+    } });
+  })();
+
+  /* 2.8 LRU */
+  (function () {
+    const host = V.$("#viz-lru");
+    const svg = V.svg(host, 720, 210);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const ops = [["put", 1, "A"], ["put", 2, "B"], ["get", 1], ["put", 3, "C"], ["put", 4, "D"], ["get", 2], ["get", 3], ["put", 5, "E"]];
+    let list = [], data = {};
+    const steps = [{ list: [], data: {}, text: "空缓存，容量 3。" }];
+    ops.forEach(([op, k, v]) => {
+      let text, ev = null, hit = null;
+      if (op === "put") {
+        if (data[k] != null) list = list.filter(x => x !== k);
+        data[k] = v; list.unshift(k);
+        text = `put(${k}, ${v})：新节点放到最前（最近使用）。`;
+        if (list.length > 3) { ev = list.pop(); delete data[ev]; text += ` 超出容量，<b>淘汰最右边的 ${ev}</b>（最久未用），同时从哈希表删除。`; }
+      } else {
+        if (data[k] != null) { list = list.filter(x => x !== k); list.unshift(k); hit = true; text = `get(${k})：哈希表中找到 → 返回 ${data[k]}，<b>命中</b>。把节点移到最前。`; }
+        else { hit = false; text = `get(${k})：哈希表中没有，<b>未命中</b>（它已被淘汰）。`; }
+      }
+      steps.push({ list: list.slice(), data: Object.assign({}, data), cur: k, ev, hit, op: `${op}(${k}${v ? ", " + v : ""})`, text });
+    });
+    V.stepper(host, { steps, auto: 1300, render(s) {
+      V.clear(svg);
+      // 哈希表
+      V.text(svg, 70, 16, "哈希表 key → 节点", "xs b mute");
+      [1, 2, 3, 4, 5].forEach((k, i) => {
+        const y = 30 + i * 34, has = s.data[k] != null;
+        V.box(svg, 20, y, 40, 28, { label: k, cls: k === s.cur ? "hl" : has ? "fill" : "ghost", labelCls: "b mono sm" });
+        V.box(svg, 64, y, 60, 28, { label: has ? "●" : "—", cls: has ? "" : "ghost", labelCls: "sm " + (has ? "acc" : "mute") });
+      });
+      // 双向链表
+      const x0 = 230, gap = 130;
+      V.box(svg, x0 - 70, 80, 56, 40, { label: "head", cls: "dim", labelCls: "xs mono" });
+      s.list.forEach((k, i) => {
+        const x = x0 + i * gap;
+        V.box(svg, x, 72, 90, 56, { label: `${k}: ${s.data[k]}`, sub: i === 0 ? "最近使用" : i === s.list.length - 1 ? "最久未用" : "", cls: k === s.cur ? (s.hit === false ? "bad" : "hl") : "accent", labelCls: "b mono" });
+        if (i) V.arrow(svg, x - gap + 92, 100, x - 2, 100, { cls: "thin", both: true });
+        const hy = 30 + [1, 2, 3, 4, 5].indexOf(k) * 34 + 14;
+        V.path(svg, `M126,${hy} C 170,${hy} ${x + 45 - 40},${72 - 30} ${x + 45},${70}`, "thin dash");
+      });
+      V.arrow(svg, x0 - 12, 100, x0 - 2, 100, { cls: "thin", both: true });
+      const xe = x0 + Math.max(s.list.length, 1) * gap - 40;
+      V.box(svg, xe + 4, 80, 56, 40, { label: "tail", cls: "dim", labelCls: "xs mono" });
+      if (s.ev != null) V.text(svg, xe + 32, 150, `淘汰 ${s.ev} ✗`, "sm b bad");
+      if (s.op) V.text(svg, 440, 190, s.op, "lg b mono acc");
+    } });
+  })();
+});
+</script>
+</body>
+</html>

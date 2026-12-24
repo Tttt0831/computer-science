@@ -1,0 +1,515 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 3 章 复现、检查点与迁移学习 · 训练、验证与复现 · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="03" data-chapter="3">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">训练、验证与复现 · 第 3 章</p>
+  <h1>复现、检查点与迁移学习</h1>
+  <p class="lead">前两章的数字都“来自真实运行”。可是再跑一次，数字还一样吗？这一章先弄清训练里的随机性从哪里来、怎样固定、固定以后不同种子之间还差多少；再学会保存检查点，让训练中断后能一步不差地接着跑；然后学会站在别人训练好的模型上开始（迁移学习）；最后用几十行代码把每次实验的配置和结果记下来。</p>
+  <p class="question"><b>核心问题</b>怎样让实验可以重复、可以中断续跑、可以站在已有模型上开始？</p>
+  <div class="chips"><span class="chip">约 90 分钟</span><span class="chip">6 节</span><span class="chip">交互：随机性来源 · 种子之间的差异 · 检查点里有什么 · 断点续训 · 冻结与微调</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>随机性从哪里来</h2>
+<div class="key">一次训练至少有五处用到随机数：<b>数据划分、每个 epoch 的打乱顺序、数据增强、参数初始化、Dropout</b>。这些都来自伪随机数生成器，固定种子就能固定。还有一处种子管不住：<b>GPU 上的部分算子</b>，它们的浮点加法顺序每次都可能不同。</div>
+<div class="viz" id="viz-random">
+  <p class="viz-title">训练中的随机来源</p>
+  <p class="viz-hint">点击任一方框看它由什么控制；用上方按钮分出“种子能管住的”和“还要额外设置的”。</p>
+</div>
+<p>为什么“加法顺序”会影响结果？因为浮点加法不满足结合律，每一步都有舍入：</p>
+<pre data-lang="out" data-title="randomness.py 的输出（第 2、3 部分）">
+2) 浮点加法的顺序
+   (0.1 + 0.2) + 0.3 = 0.6000000000000001    0.1 + (0.2 + 0.3) = 0.6
+3) index_add_ 同样的输入算 20 次，得到 20 个不同的结果，例如 405.4153 405.4157 405.4158
+   打开 use_deterministic_algorithms 后：1 个结果 405.4182
+</pre>
+<p><code>index_add_</code> 把 100 万个数按索引加到 10 个位置上。GPU 用成千上万个线程同时做加法，谁先加完不固定，于是同样的输入算 20 次，得到 20 个不同的结果（这个数字本身每次运行也会变，另外两次运行得到的是 18 和 19 个）。差别只在小数点后第 3 位，但训练会把这种微小差异一步步放大：几百步之后，两次训练的权重就明显不同了。</p>
+<div class="note" data-label="哪些算子不确定">在 GPU 上不确定的主要是用到原子加法的算子：<code>index_add_</code>、<code>scatter_add_</code>、<code>index_put_(accumulate=True)</code>、部分卷积和插值的反向传播等。打开 <code>torch.use_deterministic_algorithms(True)</code> 后，PyTorch 会改用确定的实现；没有确定实现的算子会直接报错，而不是悄悄给出不可复现的结果。</div>
+</section>
+
+<section class="sec">
+<h2>固定种子与确定性</h2>
+<div class="key">固定种子让“同一份代码、同一台机器”能得到完全相同的结果，这是排查 bug 和对比实验的前提。但固定种子<b>不等于</b>结果可信：换一个种子，结果就会变，而这个变化常常和你想验证的“改进”一样大。比较两个设置时，要跑多个种子，看平均值和波动。</div>
+<pre data-lang="py" data-title="复现所需的设置">
+import os, random
+import numpy as np
+import torch
+
+# 确定性的矩阵乘法需要这个环境变量，要在用到 GPU 之前设置
+os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+
+def seed_everything(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)                       # CPU 和所有 GPU
+
+seed_everything(0)
+torch.use_deterministic_algorithms(True)          # 只用确定的算子实现，没有就报错
+torch.backends.cudnn.benchmark = False            # 不让 cuDNN 每次挑不同的算法
+
+# 多进程加载时，给每个 worker 的 NumPy 和 random 设种子
+def seed_worker(worker_id):
+    s = torch.initial_seed() % 2**32
+    np.random.seed(s)
+    random.seed(s)
+
+g = torch.Generator().manual_seed(0)              # 打乱顺序单独用一个生成器
+loader = DataLoader(train_ds, batch_size=128, shuffle=True, num_workers=4,
+                    worker_init_fn=seed_worker, generator=g)
+</pre>
+<p>这些设置能保证同一台机器、同一个软件版本上结果一致。换了 GPU 型号、CUDA 或 PyTorch 版本，底层实现可能不同，结果仍可能有细微差别，官方也不保证跨平台逐位相同。确定性算法通常更慢，所以很多人只在调试和最终复核时打开。</p>
+<p>下面这组实验把种子之外的一切都固定：同一个划分、同一个模型（带 Dropout 的 784-256-128-10 MLP）、Adam、训练 3 个 epoch。只比较学习率 1e-3 和 2e-3，每个学习率跑 10 个种子。</p>
+<div class="viz" id="viz-seeds">
+  <p class="viz-title">10 个种子：两个学习率哪个好？</p>
+  <p class="viz-hint">每个点是一次完整训练的验证准确率，同一个种子的两个点用线连起来。切到“只跑一个种子”，拖动滑块看看单次实验会让你得出什么结论。</p>
+</div>
+<pre data-lang="out" data-title="randomness.py 的输出（第 1、4 部分）">
+1) 初始化
+   不固定种子，两次相同吗： False
+   固定种子 0，两次相同吗： True [-0.0043, 0.3097, -0.4752]
+4) 同一种子跑两次： 0.8648 0.8648
+   lr=0.001  10 个种子：0.8648 0.8694 0.8616 0.8732 0.8714 0.8694 0.8722 0.8726 0.8776 0.8622
+            平均 0.8694  标准差 0.0051  最低 0.8616  最高 0.8776
+   lr=0.002  10 个种子：0.8730 0.8664 0.8636 0.8740 0.8768 0.8650 0.8756 0.8722 0.8754 0.8576
+            平均 0.8700  标准差 0.0064  最低 0.8576  最高 0.8768
+   同一个种子下，lr=2e-3 赢了 5 / 10 次
+</pre>
+<p>同一个种子跑两次，准确率一模一样（0.8648），复现做到了。但只换种子，同一个学习率的准确率就在 0.8616 到 0.8776 之间变化，相差 1.6 个百分点。两个学习率的平均值只差约 0.05 个百分点，配对比较 5 胜 5 负：这组数据不支持“哪个更好”的结论。如果只跑了种子 0，你会看到 0.8730 对 0.8648，得出“2e-3 好 0.8 个百分点”的错误结论。</p>
+<div class="warn">报告“我的改进提高了 0.5 个百分点”之前，先看看种子之间的标准差是多少。至少跑 3 个种子，报告“平均值 ± 标准差”；两个设置用同一组种子，按种子配对比较。</div>
+</section>
+
+<section class="sec">
+<h2>检查点：保存什么</h2>
+<div class="key">只存模型权重（<code>model.state_dict()</code>）够用来推理，不够用来<b>继续训练</b>。继续训练还需要：优化器状态（Adam 为每个参数记的两个滑动平均）、学习率调度器状态、当前训练到第几个 epoch / step、随机数生成器的状态；用了混合精度还要加上 <code>GradScaler</code> 的状态（阶段 05）。</div>
+<div class="viz" id="viz-ckpt">
+  <p class="viz-title">一个完整检查点里有什么</p>
+  <p class="viz-hint">checkpoint_resume.py 中模型的实际大小（23.5 万个参数）。把鼠标移到各段上看说明。</p>
+</div>
+<pre data-lang="py" data-title="保存与加载">
+def save_checkpoint(path, model, opt, sched, epoch):
+    ckpt = {
+        "epoch": epoch,
+        "model": model.state_dict(),
+        "optimizer": opt.state_dict(),
+        "scheduler": sched.state_dict(),
+        "rng_cpu": torch.get_rng_state(),
+        "rng_cuda": torch.cuda.get_rng_state_all(),
+    }
+    tmp = str(path) + ".tmp"
+    torch.save(ckpt, tmp)
+    os.replace(tmp, path)          # 先写临时文件再改名：保存到一半断电，旧检查点也还在
+
+def load_checkpoint(path, model, opt, sched):
+    ckpt = torch.load(path, map_location="cpu")     # 默认 weights_only=True
+    model.load_state_dict(ckpt["model"])
+    opt.load_state_dict(ckpt["optimizer"])
+    sched.load_state_dict(ckpt["scheduler"])
+    torch.set_rng_state(ckpt["rng_cpu"])
+    torch.cuda.set_rng_state_all(ckpt["rng_cuda"])
+    return ckpt["epoch"]                            # 从这个 epoch 接着训练
+</pre>
+<div class="warn"><b>只加载可信来源的检查点。</b><code>torch.save</code> 用的是 Python 的 pickle 格式，加载时可以执行任意代码。PyTorch 2.6 起 <code>torch.load</code> 默认 <code>weights_only=True</code>：只允许张量、数字、字符串、列表、字典这些基本类型，上面的检查点完全满足。如果加载时报 “Weights only load failed”，说明文件里有别的 Python 对象（比如 NumPy 的随机数状态）。除非确认文件来源可信，否则不要用 <code>weights_only=False</code> 绕过，应该把这些对象改存成张量或基本类型。</div>
+<div class="tip">常见做法是保存两份：<code>last.pt</code> 每个 epoch 覆盖一次，用来断点续训；<code>best.pt</code> 在验证指标刷新时保存，用来部署和报告。大模型的检查点很大，只保留最近几个。</div>
+</section>
+
+<section class="sec">
+<h2>中断后恢复训练</h2>
+<div class="key">恢复训练的目标是：<b>中断再恢复，和从没中断过，结果完全一样</b>。checkpoint_resume.py 把同一个训练（6 个 epoch，余弦学习率）跑三遍：A 一口气跑完；B 在第 3 个 epoch 结束时保存完整检查点，模拟进程崩溃后再恢复；C 只保存了模型权重。</div>
+<div class="viz" id="viz-resume">
+  <p class="viz-title">三种跑法的训练损失</p>
+  <p class="viz-hint">每 43 步取一次平均训练损失（每个 epoch 10 个点）。B 和 A 完全重合。可以切到“放大恢复前后”。</p>
+</div>
+<pre data-lang="out" data-title="checkpoint_resume.py 的输出">
+A 一口气跑完：      验证损失 0.3056
+B 完整检查点恢复：  验证损失 0.3056   参数与 A 完全相同：True
+C 只恢复模型权重：  验证损失 0.3260
+恢复后第 1 段（43 步）平均训练损失：A 0.2998  B 0.2998  C 0.3308
+中断前最后一段：0.3385
+
+参数个数 235,146（float32 共 918.5 KB）
+  model         921.2 KB
+  optimizer    1842.7 KB
+  scheduler       1.4 KB
+  rng_cpu         6.5 KB
+  rng_cuda        1.5 KB
+  epoch           1.2 KB
+  完整检查点   2768.6 KB；只存权重 921.2 KB
+优化器状态里每个参数存了： ['exp_avg', 'exp_avg_sq', 'step']
+调度器状态： {'last_epoch': 3, '_last_lr': [0.0005]}
+</pre>
+<p><b>B 和 A 的参数逐位相同。</b>恢复时故意把新进程的随机种子设成了别的值（1234），但随机数状态从检查点里恢复了，所以之后每个 epoch 的打乱顺序、每一步的 Dropout 掩码都和 A 一样。</p>
+<p><b>C 从恢复那一刻起就和 A 分道扬镳</b>：恢复后第一段损失是 0.3308，A 是 0.2998，最终验证损失 0.3260，比 A 差。原因有两个：</p>
+<ul>
+  <li>调度器重新开始了。余弦调度在第 4 个 epoch 本该把学习率降到 5e-4（输出里的 <code>_last_lr</code>），C 却从 1e-3 重新开始，后三个 epoch 的学习率一直偏大。</li>
+  <li>Adam 的两个滑动平均清零了。它们记录的是“每个参数的梯度通常有多大”，清零后要重新积累，最初一段步长的大小不再合适。</li>
+</ul>
+<div class="note" data-label="在 epoch 中间中断">本章的例子在 epoch 结束时保存。如果每隔若干步就保存（大模型训练一个 epoch 可能要好几天），检查点里还要记下当前 epoch 已经处理到第几个批次，恢复时跳过已经用过的数据，否则这部分数据会被多训练一次。</div>
+</section>
+
+<section class="sec">
+<h2>迁移学习：冻结与微调</h2>
+<div class="key">别人已经在海量数据上训练好的模型，前面的层学到了比较通用的特征：边缘、纹理、形状。<b>迁移学习</b>就是拿它当起点：换掉最后的输出层，换成你的类别。数据很少时只训练新的输出层，其余部分<b>冻结</b>；数据多一些时<b>全部微调</b>，预训练部分用较小的学习率，免得把学到的东西一下子冲掉。</div>
+<p>实验：torchvision 里在 ImageNet（128 万张自然照片、1000 个类别）上训练好的 ResNet-18，用到 FashionMNIST 上，每类只给 5 到 500 张标注图片。三种做法都训练 300 步、批大小 64，在同样的 5000 张验证图片上评估。ResNet 的结构在阶段 04 才讲，这里把它当成一个现成的“特征提取器”。</p>
+<div class="viz" id="viz-transfer">
+  <p class="viz-title">从头训练、冻结特征、全部微调</p>
+  <p class="viz-hint">上方选择做法：方框显示哪些层被训练、用什么学习率；下方是不同数据量下的验证准确率（横轴是对数刻度）。</p>
+</div>
+<pre data-lang="py" data-title="torchvision 预训练模型的标准用法（transfer_learning.py 节选）">
+from torchvision.models import resnet18, ResNet18_Weights
+
+model = resnet18(weights=ResNet18_Weights.DEFAULT)      # 第一次运行会下载约 45 MB 权重
+model.fc = nn.Linear(model.fc.in_features, 10)          # 换掉原来 1000 类的输出层
+
+# 做法一：冻结特征，只训练 fc
+for name, p in model.named_parameters():
+    p.requires_grad = name.startswith("fc.")
+opt = torch.optim.Adam(model.fc.parameters(), lr=1e-3)
+
+# 做法二：全部微调，预训练部分的学习率小 10 倍
+body = [p for n, p in model.named_parameters() if not n.startswith("fc.")]
+opt = torch.optim.Adam([{"params": body, "lr": 1e-4},
+                        {"params": model.fc.parameters(), "lr": 1e-3}])
+</pre>
+<pre data-lang="out" data-title="transfer_learning.py 的输出">
+从头训练：可训练参数 11,181,642 / 11,181,642
+冻结特征：可训练参数      5,130 / 11,181,642
+全部微调：可训练参数 11,181,642 / 11,181,642
+
+每类样本数    从头训练    冻结特征    全部微调    （2 个种子平均的验证准确率）
+     5（共   50 张）      0.583      0.634      0.643
+    20（共  200 张）      0.758      0.769      0.788
+   100（共 1000 张）      0.808      0.819      0.846
+   500（共 5000 张）      0.841      0.837      0.883
+</pre>
+<ul>
+  <li><b>全部微调在每个数据量上都最好</b>，比从头训练高 3.0 到 6.0 个百分点。每类 500 张时，0.883 对 0.841。</li>
+  <li><b>冻结特征只训练 5,130 个参数</b>（占 0.05%），数据很少时比从头训练好（每类 5 张：0.634 对 0.583），但上限低：每类 500 张时只有 0.837，已经被从头训练追上。</li>
+  <li>冻结特征上限低，是因为<b>源任务和目标任务差别很大</b>：ImageNet 是彩色自然照片，FashionMNIST 是放大后的 28 × 28 灰度商品图。差别越大，现成的特征越不合用，越需要微调。如果目标任务也是自然照片（比如区分几种花），冻结特征通常就好用得多。</li>
+</ul>
+<div class="warn">冻结时，除了 <code>requires_grad = False</code>，还要让被冻结部分的 BatchNorm 处于 <code>eval()</code> 模式。<code>requires_grad</code> 只管梯度，不管 BN 的 <code>running_mean</code> / <code>running_var</code>：在训练模式下它们仍会被新数据改写，“冻结”的特征就悄悄变了。transfer_learning.py 在冻结做法里每一步都调用 <code>model.eval()</code>（新的 fc 层里没有 BN 和 Dropout，所以不受影响）。</div>
+<div class="note" data-label="预处理要和预训练时一致">预训练模型“习惯”了它训练时见过的输入：3 通道、按 ImageNet 的均值和方差归一化。所以要把灰度图复制成 3 通道，再用 <code>[0.485, 0.456, 0.406]</code> / <code>[0.229, 0.224, 0.225]</code> 归一化。torchvision 的每个权重都带着它需要的预处理：<code>ResNet18_Weights.DEFAULT.transforms()</code>。</div>
+</section>
+
+<section class="sec">
+<h2>实验记录</h2>
+<div class="key">一个实验结果要能回答：<b>用哪份代码、哪组配置、什么环境、哪个种子跑出来的？</b>最少记录五样东西：配置、运行环境、逐轮指标、最终结果、检查点的位置。TensorBoard、Weights &amp; Biases、MLflow 这些工具，本质上都是把这几样东西存下来，再加一个看曲线、做对比的界面。</div>
+<p>experiment_log.py 用 30 行左右写了一个最小的记录器：每次运行建一个目录，配置和环境写成 JSON，指标每个 epoch 追加一行。然后用它跑了三个学习率，最后从磁盘读回来做对比：</p>
+<pre data-lang="out" data-title="experiment_log.py 的输出">
+runs/ 目录下的一次运行：
+  20261224-001456-lr0.003/config.json       89 字节
+  20261224-001456-lr0.003/env.json         202 字节
+  20261224-001456-lr0.003/metrics.jsonl    414 字节
+  20261224-001456-lr0.003/summary.json      58 字节
+
+metrics.jsonl 的前两行：
+  {"epoch":1,"train_loss":0.4603,"val_loss":0.3895,"val_acc":0.8594,"seconds":0.67}
+  {"epoch":2,"train_loss":0.3581,"val_loss":0.3893,"val_acc":0.8654,"seconds":0.64}
+
+所有运行（按最好验证准确率排序）：
+  运行                              lr      最好      最终
+  20261224-001456-lr0.003      0.003  0.8798  0.8706
+  20261224-001452-lr0.001      0.001  0.8778  0.8778
+  20261224-001445-lr0.0003    0.0003  0.8778  0.8758
+</pre>
+<pre data-lang="out" data-title="env.json 的内容">
+{
+  "python": "3.12.10",
+  "torch": "2.7.1+cu118",
+  "cuda": "11.8",
+  "gpu": "NVIDIA GeForce RTX 3050 Laptop GPU",
+  "command": "python.exe experiment_log.py",
+  "start": "2026-12-24T00:14:56"
+}
+</pre>
+<p>注意对比表：三个学习率的“最好”准确率只差 0.2 个百分点，比上一节种子之间的标准差（约 0.5 个百分点）还小，而且每个设置只跑了一个种子。这张表说明不了哪个学习率更好。记录让你能回头查证；结论是否站得住，还要靠多种子和配对比较。</p>
+<table>
+<thead><tr><th>记录什么</th><th>为什么</th><th>怎样做</th></tr></thead>
+<tbody>
+<tr><td>配置（全部超参数、种子）</td><td>复现实验、比较不同运行</td><td>所有超参数集中在一个字典或配置文件里，启动时整份存下来</td></tr>
+<tr><td>代码版本</td><td>配置相同、代码不同，结果也会不同</td><td>记下 <code>git rev-parse HEAD</code>，并标出是否有未提交的修改</td></tr>
+<tr><td>环境</td><td>换版本可能改变结果</td><td>Python、PyTorch、CUDA 版本，GPU 型号，启动命令</td></tr>
+<tr><td>逐轮指标</td><td>画曲线、诊断过拟合、事后选早停点</td><td>追加写入 JSONL 或 CSV，中断了也不丢前面的记录</td></tr>
+<tr><td>最终结果与检查点路径</td><td>汇总对比、找回最好的模型</td><td>训练结束时写 summary；检查点放在同一个目录里</td></tr>
+<tr><td>失败的运行</td><td>知道哪些路走不通，避免重复踩坑</td><td>不要删除，标记失败原因即可</td></tr>
+</tbody>
+</table>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>随机来源</b>划分、打乱、增强、初始化、Dropout 靠种子；GPU 原子加法算子要靠确定性设置。</div>
+  <div><b>种子与确定性</b>固定种子才能复现和调试；比较设置要多跑种子，看平均值 ± 标准差，按种子配对。</div>
+  <div><b>检查点</b>模型 + 优化器 + 调度器 + 进度 + 随机数状态；先写临时文件再改名；只加载可信文件。</div>
+  <div><b>恢复训练</b>完整恢复与从未中断逐位相同；只恢复权重会重置学习率和 Adam 的状态。</div>
+  <div><b>迁移学习</b>换输出层；数据少先冻结，数据多就微调（预训练部分用小学习率）；冻结也要管住 BN。</div>
+  <div><b>实验记录</b>配置、代码版本、环境、逐轮指标、结果；每次运行一个目录，失败的也留着。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>checkpoint_resume.py 用的是 <code>CosineAnnealingLR(T_max=6)</code>，初始学习率 1e-3。分别写出 A 和 C 在第 4、5、6 个 epoch 的学习率。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>余弦调度第 e 个 epoch（从 0 数）的学习率是 0.5 × 1e-3 × (1 + cos(πe / 6))。A 的第 4、5、6 个 epoch 对应 e = 3、4、5：5.0e-4、2.5e-4、6.7e-5。C 的调度器从头开始，对应 e = 0、1、2：1.0e-3、9.3e-4、7.5e-4，每个 epoch 都是 A 的 2 到 11 倍。这是 C 恢复后损失变高的主要原因之一。</div></details></li>
+  <li><p>如果比较两个学习率时只跑了种子 9，会得出什么结论？只跑种子 4 呢？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>种子 9：lr=1e-3 得 0.8622，lr=2e-3 得 0.8576，结论是“1e-3 好 0.46 个百分点”。种子 4：0.8714 对 0.8768，结论是“2e-3 好 0.54 个百分点”。两个结论相反，而 10 个种子的平均值只差约 0.05 个百分点。单次实验的差距落在种子波动范围内时，什么也说明不了。</div></details></li>
+  <li><p>一个 70 亿参数的模型用 FP32 和 Adam 训练，一个完整检查点大约多大？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>权重 7×10<sup>9</sup> × 4 字节 = 28 GB；Adam 的 exp_avg 和 exp_avg_sq 各 28 GB，共 56 GB；合计约 84 GB，是只存权重的 3 倍，和本章小模型里“优化器状态是模型两倍”的比例一致。混合精度训练（阶段 05）通常还要存一份 FP32 的主权重。所以大模型训练只保留最近几个检查点，部署时只导出权重（还可以转成 FP16，只要 14 GB）。</div></details></li>
+  <li><p>冻结特征时，如果忘了让 BN 处于 <code>eval()</code>，训练 300 步后，被冻结的部分还和预训练时一样吗？为什么？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>不一样。<code>requires_grad = False</code> 让卷积权重和 BN 的 γ、β 不再被优化器更新，但 BN 的 <code>running_mean</code> 和 <code>running_var</code> 是缓冲区（buffer），不是参数，它们在训练模式下的每次前向都会按 0.9 / 0.1 的比例向当前批次的统计量靠拢。300 步后，它们基本变成了 FashionMNIST 的统计量，评估时特征的尺度和预训练时不同。有时这反而有帮助（相当于适应了新数据），但它已经不是“冻结”了，做对比实验时要说清楚。</div></details></li>
+  <li><p>你想证明“数据增强能提高 ResNet 在你的数据集上的准确率”。设计这个实验：跑多少次、怎样比较、记录什么、怎样报告？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>一种做法：① 固定数据划分，测试集全程不碰；② 两个设置（有 / 无增强）除增强外完全相同，各跑同一组种子，比如 5 个；③ 每次运行一个目录，记录配置、代码版本、环境、逐轮指标；④ 用验证集早停选模型，最后各在测试集上评估一次；⑤ 报告两组的平均值 ± 标准差，以及按种子配对的差值（5 个差值的平均值和符号是否一致）。如果 5 个配对差值都为正，平均提高明显大于种子之间的标准差，结论才站得住；否则如实报告“没有观察到显著差异”。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/randomness.py">randomness.py</a> <span class="muted">— 随机来源、浮点加法顺序、GPU 原子加法、10 个种子的方差</span></li>
+  <li><a href="代码示例/checkpoint_resume.py">checkpoint_resume.py</a> <span class="muted">— 完整检查点与只存权重的对比，各部分大小</span></li>
+  <li><a href="代码示例/transfer_learning.py">transfer_learning.py</a> <span class="muted">— ImageNet 预训练的 ResNet-18：从头训练、冻结特征、全部微调</span></li>
+  <li><a href="代码示例/experiment_log.py">experiment_log.py</a> <span class="muted">— 30 行左右的实验记录器</span></li>
+  <li><a href="https://pytorch.org/docs/stable/notes/randomness.html" target="_blank" rel="noopener">PyTorch 文档：Reproducibility</a> <span class="muted">— 种子、确定性算法、DataLoader 的完整说明</span></li>
+  <li><a href="https://pytorch.org/tutorials/beginner/saving_loading_models.html" target="_blank" rel="noopener">PyTorch 教程：Saving and Loading Models</a></li>
+  <li><a href="https://pytorch.org/tutorials/beginner/transfer_learning_tutorial.html" target="_blank" rel="noopener">PyTorch 教程：Transfer Learning for Computer Vision</a></li>
+  <li><a href="https://arxiv.org/abs/1411.1792" target="_blank" rel="noopener">Yosinski 等：How transferable are features in deep neural networks?</a> <span class="muted">— 哪些层的特征通用、哪些层专用</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script src="../assets/pt.js"></script>
+<script>
+const SEEDS = { "1e-3": [0.8648, 0.8694, 0.8616, 0.8732, 0.8714, 0.8694, 0.8722, 0.8726, 0.8776, 0.8622], "2e-3": [0.8730, 0.8664, 0.8636, 0.8740, 0.8768, 0.8650, 0.8756, 0.8722, 0.8754, 0.8576] };
+const CK = {"A":[0.9789,0.5854,0.527,0.4818,0.465,0.4269,0.4405,0.443,0.4121,0.3904,0.3988,0.3649,0.3721,0.382,0.3718,0.3849,0.3576,0.3628,0.3649,0.3476,0.3257,0.3301,0.3435,0.3344,0.3412,0.3193,0.335,0.3237,0.3139,0.3385,0.2998,0.3051,0.3039,0.2832,0.3107,0.2881,0.2904,0.287,0.3006,0.2991,0.2599,0.2654,0.2775,0.2815,0.2612,0.2721,0.2725,0.2689,0.2608,0.2824,0.2623,0.2441,0.2575,0.2605,0.2411,0.2537,0.2585,0.2512,0.2485,0.2485],"B":[0.9789,0.5854,0.527,0.4818,0.465,0.4269,0.4405,0.443,0.4121,0.3904,0.3988,0.3649,0.3721,0.382,0.3718,0.3849,0.3576,0.3628,0.3649,0.3476,0.3257,0.3301,0.3435,0.3344,0.3412,0.3193,0.335,0.3237,0.3139,0.3385,0.2998,0.3051,0.3039,0.2832,0.3107,0.2881,0.2904,0.287,0.3006,0.2991,0.2599,0.2654,0.2775,0.2815,0.2612,0.2721,0.2725,0.2689,0.2608,0.2824,0.2623,0.2441,0.2575,0.2605,0.2411,0.2537,0.2585,0.2512,0.2485,0.2485],"C":[0.9789,0.5854,0.527,0.4818,0.465,0.4269,0.4405,0.443,0.4121,0.3904,0.3988,0.3649,0.3721,0.382,0.3718,0.3849,0.3576,0.3628,0.3649,0.3476,0.3257,0.3301,0.3435,0.3344,0.3412,0.3193,0.335,0.3237,0.3139,0.3385,0.3308,0.3328,0.3132,0.3309,0.3281,0.3259,0.3128,0.3215,0.3222,0.322,0.2975,0.315,0.2887,0.302,0.3111,0.303,0.2868,0.2995,0.2964,0.288,0.2769,0.2613,0.2783,0.2837,0.2738,0.2726,0.2929,0.2639,0.2706,0.2744]};
+const TR = { n: [5, 20, 100, 500], "从头训练": [0.583, 0.758, 0.808, 0.841], "冻结特征": [0.634, 0.769, 0.819, 0.837], "全部微调": [0.643, 0.788, 0.846, 0.883] };
+V.ready(function () {
+  const top0 = row => { row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0"; return row; };
+  const HALO = { style: "paint-order:stroke;stroke:var(--surface);stroke-width:5px" };
+
+  V.chapterMap("#map", { w: 860, h: 230,
+    groups: [{ x: 8, y: 10, w: 272, h: 210, label: "可重复" }, { x: 292, y: 10, w: 272, h: 210, label: "可中断" }, { x: 576, y: 10, w: 276, h: 210, label: "可借用 · 可追溯" }],
+    nodes: [
+      { s: 1, x: 144, y: 72, t: "随机性从哪里来", w: 190 },
+      { s: 2, x: 144, y: 168, t: "种子与确定性", w: 190, cls: "accent" },
+      { s: 3, x: 428, y: 72, t: "检查点", w: 160, cls: "accent" },
+      { s: 4, x: 428, y: 168, t: "恢复训练", w: 160 },
+      { s: 5, x: 714, y: 72, t: "迁移学习", w: 170, cls: "accent" },
+      { s: 6, x: 714, y: 168, t: "实验记录", w: 170 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 3, b: 4 }, { a: 5, b: 6, dash: true }, { a: 2, b: 4, dash: true }, { a: 3, b: 5 }]
+  });
+
+  /* ---------- 随机来源 ---------- */
+  (function () {
+    const host = V.$("#viz-random");
+    const row = top0(V.controls(host));
+    const INFO = {
+      split: ["数据划分", "训练 / 验证 / 测试如果每次随机划分，验证集每次都不同，分数没法比。用固定种子的 <code>torch.Generator</code> 划分一次，最好把划分出的索引存成文件。<b>种子能管住。</b>"],
+      shuffle: ["打乱顺序", "<code>DataLoader(shuffle=True)</code> 每个 epoch 打乱一次。默认用全局随机数，和初始化、Dropout 共用一个随机数流：模型里多一次随机调用，后面的顺序就全变了。给它单独传一个 <code>generator</code> 更稳。<b>种子能管住。</b>"],
+      aug: ["数据增强", "增强通常在 DataLoader 的工作进程（worker）里执行。PyTorch 会根据主进程的随机数给每个 worker 设种子；官方的复现说明仍建议用 <code>worker_init_fn</code> 显式设置 NumPy 和 random 的种子，并给 DataLoader 传 <code>generator</code>。<b>要额外设置。</b>"],
+      init: ["参数初始化", "<code>nn.Linear</code> 等层在创建时用全局随机数初始化。<code>torch.manual_seed</code> 能管住它，但模型的创建顺序也要一致：前面多建一个层，后面所有层的初始值都会变。<b>种子能管住。</b>"],
+      drop: ["Dropout", "每一步的丢弃掩码来自随机数流（模型在 GPU 上时是 CUDA 的随机数流）。<code>torch.manual_seed</code> 同时设置 CPU 和所有 GPU 的种子。<b>种子能管住。</b>"],
+      gpu: ["GPU 算子", "种子管不住它：<code>index_add_</code>、<code>scatter_add_</code> 和部分反向传播在 GPU 上用原子加法，线程完成的先后不固定，浮点加法的顺序就不固定。cuDNN 的自动调优（<code>benchmark=True</code>）还可能每次挑不同的算法。用 <code>torch.use_deterministic_algorithms(True)</code> 和 <code>cudnn.benchmark = False</code> 关掉这些。<b>要额外设置。</b>"],
+      out: ["训练结果", "上面任何一处不同，最终的权重和指标都会不同。下一节看看：全部固定以后，只换种子，差别有多大。"]
+    };
+    const SEED = ["split", "shuffle", "init", "drop"], EXTRA = ["aug", "gpu"];
+    const out = { t: null };
+    const click = n => { out.t.innerHTML = `<b>${INFO[n.id][0]}</b>：${INFO[n.id][1]}`; };
+    const D = V.diagram(host, { w: 900, h: 250,
+      groups: [{ x: 16, y: 14, w: 650, h: 108, label: "数据这一侧" }, { x: 16, y: 132, w: 650, h: 108, label: "模型这一侧" }],
+      nodes: [
+        { id: "split", x: 128, y: 80, w: 180, h: 52, label: "数据划分", sub: "Generator", onclick: click },
+        { id: "shuffle", x: 340, y: 80, w: 180, h: 52, label: "打乱顺序", sub: "DataLoader(generator=…)", onclick: click },
+        { id: "aug", x: 552, y: 80, w: 180, h: 52, label: "数据增强", sub: "worker_init_fn", onclick: click },
+        { id: "init", x: 128, y: 196, w: 180, h: 52, label: "参数初始化", sub: "torch.manual_seed", onclick: click },
+        { id: "drop", x: 340, y: 196, w: 180, h: 52, label: "Dropout", sub: "torch.manual_seed", onclick: click },
+        { id: "gpu", x: 552, y: 196, w: 180, h: 52, label: "GPU 算子", sub: "use_deterministic_algorithms", onclick: click },
+        { id: "out", x: 790, y: 138, w: 170, h: 56, label: "训练结果", sub: "权重、指标", cls: "accent", onclick: click }
+      ],
+      edges: [{ a: "split", b: "shuffle" }, { a: "shuffle", b: "aug" }, { a: "init", b: "drop" }, { a: "drop", b: "gpu" }, { a: "aug", b: "out" }, { a: "gpu", b: "out" }]
+    });
+    out.t = V.stepText(host);
+    function mode(m) {
+      ["split", "shuffle", "aug", "init", "drop", "gpu"].forEach(id => D.set(id, m === "seed" && SEED.includes(id) ? "ok" : m === "extra" && EXTRA.includes(id) ? "hl" : null));
+      out.t.innerHTML = m === "seed" ? "绿色的四处都来自伪随机数生成器，<code>torch.manual_seed</code>（加上 Python 和 NumPy 的种子）就能固定。"
+        : m === "extra" ? "黄色的两处只设种子不够：多进程加载要 <code>worker_init_fn</code> 和 <code>generator</code>，GPU 算子要打开确定性算法。"
+        : "点击任一方框看说明。";
+    }
+    V.seg(row, [["all", "全部来源"], ["seed", "种子能管住的"], ["extra", "还要额外设置的"]], "all", mode);
+    mode("all");
+  })();
+
+  /* ---------- 10 个种子 ---------- */
+  (function () {
+    const host = V.$("#viz-seeds");
+    const row = top0(V.controls(host));
+    let m = "all", sd = 0;
+    V.seg(row, [["all", "10 个种子全部"], ["one", "只跑一个种子"]], m, v => { m = v; sl.parentNode.style.display = m === "one" ? "" : "none"; draw(); });
+    const sl = V.slider(row, "种子", 0, 9, sd, 1, v => { sd = +v; draw(); }, v => v);
+    sl.parentNode.style.display = "none";
+    const svg = V.svg(host, 900, 320), g = V.g(svg), out = V.stepText(host);
+    const A = SEEDS["1e-3"], B = SEEDS["2e-3"];
+    const mean = a => a.reduce((s, v) => s + v, 0) / a.length;
+    const std = a => { const mu = mean(a); return Math.sqrt(a.reduce((s, v) => s + (v - mu) ** 2, 0) / (a.length - 1)); };
+    const y0 = 30, H = 250, lo = 0.855, hi = 0.880, sy = v => y0 + H - (v - lo) / (hi - lo) * H;
+    const xa = 260, xb = 520;
+    function draw() {
+      V.clear(g);
+      for (let v = 0.855; v <= 0.8801; v += 0.005) { V.s("line", { x1: 150, x2: 640, y1: sy(v), y2: sy(v), cls: "v-grid" }, g); V.text(g, 142, sy(v), v.toFixed(3), "xs mute mono", "end"); }
+      V.text(g, 60, y0 + H / 2, "验证准确率", "sm mute", "middle", { transform: `rotate(-90 60 ${y0 + H / 2})` });
+      V.text(g, xa, y0 + H + 22, "lr = 1e-3", "sm b"); V.text(g, xb, y0 + H + 22, "lr = 2e-3", "sm b");
+      const idx = m === "all" ? V.range(10) : [sd];
+      idx.forEach(i => {
+        const win = B[i] > A[i];
+        V.s("line", { x1: xa, y1: sy(A[i]), x2: xb, y2: sy(B[i]), cls: "v-line", style: `stroke:var(${win ? "--green" : "--red"});opacity:${m === "all" ? 0.55 : 1}`, "stroke-width": m === "all" ? 1.5 : 2.5 }, g);
+      });
+      idx.forEach(i => {
+        V.s("circle", { cx: xa, cy: sy(A[i]), r: 6, cls: "v-fill-1", stroke: "var(--surface)", "stroke-width": 2 }, g);
+        V.s("circle", { cx: xb, cy: sy(B[i]), r: 6, cls: "v-fill-2", stroke: "var(--surface)", "stroke-width": 2 }, g);
+        if (m === "one") { V.text(g, xa - 14, sy(A[i]), A[i].toFixed(4), "sm mono b", "end", HALO); V.text(g, xb + 14, sy(B[i]), B[i].toFixed(4), "sm mono b", "start", HALO); }
+      });
+      if (m === "all") {
+        [[xa, A], [xb, B]].forEach(([x, a]) => {
+          const mu = mean(a), s = std(a);
+          V.s("rect", { x: x - 40, y: sy(mu + s), width: 80, height: sy(mu - s) - sy(mu + s), style: "fill:var(--text-3);opacity:.12" }, g);
+          V.s("line", { x1: x - 40, x2: x + 40, y1: sy(mu), y2: sy(mu), style: "stroke:var(--text);stroke-width:2.5" }, g);
+        });
+        V.text(g, xa - 48, sy(mean(A)), "平均", "xs b", "end", HALO);
+      }
+      // 右侧说明
+      const px = 680;
+      if (m === "all") {
+        const wins = V.range(10).filter(i => B[i] > A[i]).length;
+        V.text(g, px, 60, "10 个种子", "sm b", "start");
+        V.text(g, px, 90, `1e-3：${mean(A).toFixed(4)} ± ${std(A).toFixed(4)}`, "sm mono", "start");
+        V.text(g, px, 114, `2e-3：${mean(B).toFixed(4)} ± ${std(B).toFixed(4)}`, "sm mono", "start");
+        V.text(g, px, 150, `配对比较：2e-3 赢 ${wins} 次，输 ${10 - wins} 次`, "sm", "start");
+        V.text(g, px, 186, "灰色带：平均值 ± 1 个标准差", "xs mute", "start");
+        V.text(g, px, 206, "绿线：2e-3 更好；红线：1e-3 更好", "xs mute", "start");
+        out.innerHTML = `两个学习率的平均值只差 ${((mean(B) - mean(A)) * 100).toFixed(2)} 个百分点，而同一个学习率换种子就能差 1.6 个百分点。这组数据不能说明哪个学习率更好。`;
+      } else {
+        const d = (B[sd] - A[sd]) * 100;
+        V.text(g, px, 60, `只跑了种子 ${sd}`, "sm b", "start");
+        V.text(g, px, 90, `1e-3：${A[sd].toFixed(4)}`, "sm mono", "start");
+        V.text(g, px, 114, `2e-3：${B[sd].toFixed(4)}`, "sm mono", "start");
+        V.text(g, px, 150, d > 0 ? `“2e-3 好 ${d.toFixed(2)} 个百分点”` : d < 0 ? `“1e-3 好 ${(-d).toFixed(2)} 个百分点”` : "“两者一样”", "sm b " + (d > 0 ? "ok" : "bad"), "start");
+        out.innerHTML = `只看种子 ${sd}，你会得出结论：${d > 0 ? "2e-3 更好" : d < 0 ? "1e-3 更好" : "两者一样"}（差 ${Math.abs(d).toFixed(2)} 个百分点）。拖动滑块换个种子，结论可能正好相反。`;
+      }
+    }
+    draw();
+  })();
+
+  /* ---------- 检查点组成 ---------- */
+  (function () {
+    const host = V.$("#viz-ckpt");
+    const PARTS = [
+      ["model", "模型权重", 921.2, "info", "每层的 weight 和 bias，共 235,146 个 float32 数（918.5 KB），加上少量格式开销。推理只需要这一部分。"],
+      ["optimizer", "优化器状态", 1842.7, "accent", "Adam 为每个参数记两个和参数同样形状的张量：exp_avg（梯度的滑动平均）和 exp_avg_sq（梯度平方的滑动平均），还有步数 step。所以是模型的两倍。用带动量的 SGD 时是一倍，普通 SGD 几乎为零。"],
+      ["rest", "其他", 10.6, "violet", "调度器状态 1.4 KB（当前 epoch、当前学习率），CPU 随机数状态 6.5 KB，CUDA 随机数状态 1.5 KB，epoch 编号 1.2 KB（几乎全是文件格式的开销）。体积很小，但少了它们就做不到逐位复现。"]
+    ];
+    const svg = V.svg(host, 900, 210), g = V.g(svg), out = V.stepText(host);
+    const x0 = 120, W = 640, total = PARTS.reduce((s, p) => s + p[2], 0), k = W / total;
+    function draw(sel) {
+      V.clear(g);
+      V.text(g, x0 - 12, 62, "完整检查点", "sm b", "end");
+      V.text(g, x0 - 12, 150, "只存权重", "sm b", "end");
+      let x = x0;
+      PARTS.forEach(([id, name, kb, cls], i) => {
+        const w = Math.max(kb * k, 6);
+        const r = V.rect(g, x, 40, w - 2, 44, cls + (sel === id ? " hl" : ""), 4);
+        r.style.cursor = "pointer";
+        r.addEventListener("mouseenter", () => { draw(id); out.innerHTML = `<b>${name}（${kb} KB）</b>：${PARTS[i][4]}`; });
+        if (w > 120) { V.text(g, x + w / 2, 56, name, "sm b"); V.text(g, x + w / 2, 72, kb.toFixed(1) + " KB", "xs mono"); }
+        else { V.s("line", { x1: x + w / 2, x2: x - 8, y1: 40, y2: 24, cls: "v-line thin" }, g); V.text(g, x - 12, 22, "调度器 + 随机数 + epoch：10.6 KB", "xs", "end"); }
+        x += w;
+      });
+      V.text(g, x + 10, 62, "2768.6 KB", "sm mono b", "start");
+      V.rect(g, x0, 128, 921.2 * k - 2, 44, "info", 4);
+      V.text(g, x0 + 921.2 * k / 2, 144, "模型权重", "sm b"); V.text(g, x0 + 921.2 * k / 2, 160, "921.2 KB", "xs mono");
+      V.text(g, x0 + 921.2 * k + 10, 150, "够推理，不够续训", "xs mute", "start");
+      V.text(g, x0, 200, "各部分是单独保存时的大小，合在一个文件里时共享一部分格式开销，所以加起来略大于 2768.6 KB。", "xs mute", "start");
+    }
+    draw(null);
+    out.innerHTML = "把鼠标移到上面的各段，看它们存了什么。";
+  })();
+
+  /* ---------- 断点续训 ---------- */
+  (function () {
+    const host = V.$("#viz-resume");
+    const row = top0(V.controls(host));
+    const box = V.h("div"); host.appendChild(box);
+    const xs = V.range(60).map(i => +((i + 1) * 0.1).toFixed(1));
+    let z = "all";
+    V.seg(row, [["all", "全程"], ["zoom", "放大恢复前后"]], z, v => { z = v; draw(); });
+    function draw() {
+      box.innerHTML = "";
+      const zoom = z === "zoom";
+      const keep = i => !zoom || xs[i] >= 2;
+      const pts = key => xs.map((x, i) => [x, CK[key][i]]).filter((p, i) => keep(i));
+      V.chart(box, { w: 860, h: 300, margin: { r: 130 },
+        x: zoom ? { min: 2, max: 6, label: "epoch", ticks: [2, 3, 4, 5, 6], name: "epoch" } : { min: 0, max: 6, label: "epoch", ticks: [0, 1, 2, 3, 4, 5, 6], name: "epoch" },
+        y: zoom ? { min: 0.22, max: 0.40, label: "训练损失", ticks: [0.22, 0.26, 0.30, 0.34, 0.38], tipFmt: v => v.toFixed(4) } : { min: 0.2, max: 1.0, label: "训练损失", ticks: [0.2, 0.4, 0.6, 0.8, 1.0], tipFmt: v => v.toFixed(4) },
+        vlines: [{ x: 3, label: "第 3 个 epoch 结束：中断，恢复" }],
+        series: [{ name: "C 只恢复权重", slot: 2, pts: pts("C") }, { name: "A 一口气跑完", slot: 1, pts: pts("A"), width: 4 }, { name: "B 完整恢复", slot: 3, dash: true, pts: pts("B") }] });
+    }
+    draw();
+  })();
+
+  /* ---------- 迁移学习 ---------- */
+  (function () {
+    const host = V.$("#viz-transfer");
+    const row = top0(V.controls(host));
+    const M = ["从头训练", "冻结特征", "全部微调"];
+    let m = "全部微调";
+    V.seg(row, M.map(v => [v, v]), m, v => { m = v; draw(); });
+    const svg = V.svg(host, 900, 170), g = V.g(svg);
+    const box = V.h("div"); host.appendChild(box);
+    const out = V.stepText(host);
+    const BL = [["conv1", "9,536"], ["layer1", "147,968"], ["layer2", "525,568"], ["layer3", "2,099,712"], ["layer4", "8,393,728"], ["fc", "5,130"]];
+    function draw() {
+      V.clear(g);
+      V.box(g, 10, 44, 88, 60, { cls: "ghost", label: "输入", sub: "3×64×64" });
+      const bw = 118, gap = 16;
+      BL.forEach(([name, n], i) => {
+        const x = 118 + i * (bw + gap), isFc = name === "fc";
+        let cls, st;
+        if (m === "从头训练") { cls = "violet"; st = "随机初始化 · 训练"; }
+        else if (isFc) { cls = "accent"; st = "新建 · 训练 lr 1e-3"; }
+        else if (m === "冻结特征") { cls = "ghost"; st = "预训练 · 冻结 🔒"; }
+        else { cls = "info"; st = "预训练 · 训练 lr 1e-4"; }
+        V.box(g, x, 40, bw, 68, { cls, label: name, sub: n + " 参数" });
+        V.text(g, x + bw / 2, 126, st, "xs" + (cls === "ghost" ? " mute" : " b"));
+        V.arrow(g, i === 0 ? 100 : x - gap, 74, x - 2, 74, {});
+      });
+      V.text(g, 118 + 5 * (bw + gap) + bw / 2, 22, "1000 类 → 10 类", "xs mute");
+      V.text(g, 118 + 2.5 * (bw + gap) - gap / 2, 22, "特征提取部分（ImageNet 上预训练）", "xs mute");
+      V.text(g, 450, 156, m === "冻结特征" ? "可训练参数 5,130（0.05%）" : "可训练参数 11,181,642（全部）", "sm b");
+      box.innerHTML = "";
+      V.chart(box, { w: 860, h: 280, margin: { r: 100 }, x: { min: 4, max: 600, log: true, label: "每类标注样本数（对数刻度）", ticks: [5, 20, 100, 500], name: "每类样本" },
+        y: { min: 0.55, max: 0.9, label: "验证准确率", ticks: [0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9], tipFmt: v => (v * 100).toFixed(1) + "%" },
+        series: M.map((k, i) => ({ name: k, slot: [3, 4, 1][i], width: k === m ? 3.5 : 1.6, pts: TR.n.map((n, j) => [n, TR[k][j]]), marks: k === m ? TR.n.map((n, j) => [n, TR[k][j]]) : [] })) });
+      const t = TR[m];
+      out.innerHTML = `<b>${m}</b>：每类 5 / 20 / 100 / 500 张时，验证准确率 ${t.map(v => (v * 100).toFixed(1) + "%").join(" / ")}。` +
+        (m === "从头训练" ? "1100 多万个参数全部从随机值开始，数据少时学不出好特征。" : m === "冻结特征" ? "只训练最后一层：数据少时占优，但特征是为自然照片学的，上限低。" : "从预训练权重出发再整体调整：每个数据量上都最好。");
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

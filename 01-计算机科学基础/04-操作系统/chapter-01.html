@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 章 操作系统与系统调用 · 操作系统 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="04" data-chapter="1">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">操作系统 · 第 1 章</p>
+  <h1>操作系统与系统调用</h1>
+  <p class="lead">你写的程序从来没有直接碰过硬件：打开文件、在屏幕上输出、分配内存、联网，最终都是在请操作系统代劳。这一章回答操作系统是什么、它凭什么能管住所有程序、程序又怎样请它办事，最后看看开机时它怎样启动起来，以及虚拟机和容器又在它之上加了哪一层。</p>
+  <p class="question"><b>核心问题</b>程序为什么不能直接操作硬件？操作系统站在中间做了什么？</p>
+  <div class="chips"><span class="chip">约 90 分钟</span><span class="chip">7 节</span><span class="chip">交互：内核结构 · 特权指令实验 · 系统调用全过程 · 中断分类 · 启动流程 · 宏内核与微内核 · 虚拟机与容器</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>操作系统做三件事</h2>
+<div class="key">操作系统是管理硬件、并为程序提供服务的软件。它做三件事：<b>虚拟化</b>——把一个 CPU、一块内存变成许多个，让每个程序以为自己独占机器；<b>并发</b>——让许多执行流安全地同时运行、共享数据；<b>持久化</b>——让数据在断电后依然保存在磁盘上。它常驻内存、拥有最高权限的核心部分叫<b>内核</b>。</div>
+<div class="viz" id="viz-layers">
+  <p class="viz-title">从应用到硬件</p>
+  <p class="viz-hint">点击内核中的各个模块，查看它负责什么、在本课程哪一章展开。</p>
+</div>
+<p>从程序员的角度看，操作系统提供的是一组<b>抽象</b>：进程（而不是 CPU）、地址空间（而不是物理内存）、文件（而不是磁盘扇区）、套接字（而不是网卡）。抽象让程序可移植、易编写；内核则负责把这些抽象高效、安全地映射到真实硬件上——并在多个程序之间公平地分配。</p>
+</section>
+
+<section class="sec">
+<h2>用户态与内核态</h2>
+<div class="key">如果任何程序都能随意关中断、改页表、读写磁盘，操作系统就无法保护自己，也无法隔离程序。为此 CPU 提供了至少两种<b>特权级</b>：<b>内核态</b>可以执行所有指令、访问所有内存；<b>用户态</b>只能执行普通指令、访问自己的内存。CPU 中有一个模式位记录当前特权级；在用户态执行特权指令，硬件会拒绝并触发异常，把控制权交给内核。</div>
+<div class="viz" id="viz-priv">
+  <p class="viz-title">在不同特权级下尝试执行指令</p>
+  <p class="viz-hint">选择当前模式，再点击一条指令，看硬件怎么反应。</p>
+</div>
+<p>x86 有 4 个特权级（Ring 0–3），但主流操作系统只用 Ring 0（内核）和 Ring 3（用户）；ARM 用 EL0–EL3，RISC-V 用 U / S / M 模式。名字不同，思想一样：<b>危险的操作只有内核能做</b>。程序要做这些事，只能通过一个受控的入口去请求内核——这就是系统调用。</p>
+</section>
+
+<section class="sec">
+<h2>系统调用：跨越边界</h2>
+<div class="key"><b>系统调用</b>是用户程序请求内核服务的唯一正规途径。程序把系统调用号和参数放进约定的寄存器，执行一条特殊指令（x86-64 的 <code>syscall</code>、RISC-V 的 <code>ecall</code>）。这条指令同时完成两件事：切换到内核态，并跳到内核预先设置好的入口地址——程序无法选择跳到内核的任意位置。内核检查参数、完成工作，再把结果放回寄存器，返回用户态。</div>
+<div class="viz" id="viz-syscall">
+  <p class="viz-title">一次 write(1, "hi\n", 3) 的旅程</p>
+  <p class="viz-hint">单步跟踪：从 C 库函数到内核，再回到用户程序。上半部分是用户态，下半部分是内核态。</p>
+</div>
+<pre data-lang="sh" data-title="Linux：用 strace 观察一个程序发出的全部系统调用">
+$ strace -c python3 -c "print('hi')"     # -c：统计每种系统调用的次数和耗时
+$ strace -e trace=openat,write ls       # 只看打开文件和写的调用
+write(1, "a.txt  b.txt\n", 13)          = 13
+</pre>
+<p>常见的系统调用不过几百个：进程类（fork、execve、exit、wait）、文件类（open、read、write、close）、内存类（mmap、brk）、网络类（socket、connect）等。Python 的 <code>open()</code>、<code>print()</code>，C 的 <code>printf()</code>、<code>malloc()</code>，最终都落到这些调用上。系统调用比普通函数调用贵得多（要切换模式、保存寄存器、检查参数），所以标准库会做<b>缓冲</b>：<code>printf</code> 攒满一块再调用一次 write（第 5 章）。</p>
+</section>
+
+<section class="sec">
+<h2>中断与异常</h2>
+<div class="key">CPU 除了按顺序执行指令，还会被三类事件打断，转去执行内核的处理程序：<b>中断</b>——外部设备发来的信号（时钟、键盘、网卡），与当前指令无关，是<b>异步</b>的；<b>异常</b>——当前指令自己引发的，是<b>同步</b>的，包括<b>陷阱</b>（有意为之，如系统调用）、<b>故障</b>（可能修复，如缺页）和<b>终止</b>（无法恢复的硬件错误）。CPU 用事件编号查<b>中断向量表</b>，找到对应的处理程序。</div>
+<div class="viz" id="viz-irq">
+  <p class="viz-title">一个事件发生之后</p>
+  <p class="viz-hint">选择一种事件，看它属于哪一类、内核怎样处理、处理完回到哪里。</p>
+</div>
+<p><b>时钟中断</b>尤其重要：内核让硬件定时器每隔几毫秒中断一次 CPU。无论用户程序在做什么，哪怕陷入死循环，内核都能借此夺回控制权，决定是否切换到别的程序。这是操作系统能“同时”运行多个程序的基础（第 2 章）。</p>
+</section>
+
+<section class="sec">
+<h2>从开机到第一个进程</h2>
+<div class="key">按下电源后，CPU 从一个固定地址开始执行主板上<b>固件</b>（UEFI 或老式 BIOS）的代码；固件检测硬件后，从磁盘找到<b>引导加载程序</b>；引导程序把<b>内核</b>载入内存并跳过去；内核初始化内存管理、中断、驱动，挂载根文件系统，最后创建第一个用户进程（Linux 上是 <b>PID 1</b>，通常是 systemd）。此后所有进程都是它的子孙。</div>
+<div class="viz" id="viz-boot">
+  <p class="viz-title">Linux 的启动链</p>
+  <p class="viz-hint">单步执行。注意每一步“谁在运行”以及 CPU 处于什么模式。</p>
+</div>
+<pre data-lang="sh" data-title="Linux：查看进程树与启动耗时">
+$ pstree -p | head        # 所有进程都挂在 PID 1 之下
+$ systemd-analyze blame   # 各个服务的启动耗时
+$ dmesg | head            # 内核启动时打印的日志
+</pre>
+</section>
+
+<section class="sec">
+<h2>内核的组织方式</h2>
+<div class="key">内核里该放多少东西？<b>宏内核</b>（Linux、传统 Unix）把文件系统、驱动、网络协议栈都放在内核态，组件之间直接函数调用，速度快，但任何一个驱动的错误都可能让整个系统崩溃。<b>微内核</b>（seL4、QNX、MINIX 3）只在内核里保留最基本的功能——地址空间、线程、进程间通信——其余服务都作为用户态进程运行，更可靠、更安全，但服务之间要靠消息传递，开销更大。Windows 和 macOS 的内核介于两者之间，常被称为<b>混合内核</b>。</div>
+<div class="viz" id="viz-kernel">
+  <p class="viz-title">同一次“读文件”，在两种内核中的路径</p>
+  <p class="viz-hint">切换内核结构，数一数跨越用户态 / 内核态边界的次数。</p>
+</div>
+<p>Linux 通过<b>可加载内核模块</b>获得一部分灵活性：驱动可以在运行时加载卸载，但它们仍然运行在内核态，拥有全部权限。近年流行的 <b>eBPF</b> 则提供了另一种思路：用户可以把经过验证器检查的小程序放进内核运行，既安全又高效，被广泛用于网络、跟踪和安全监控。</p>
+</section>
+
+<section class="sec">
+<h2>虚拟机与容器</h2>
+<div class="key">操作系统虚拟化硬件给进程用；<b>虚拟机</b>更进一步，由 <b>Hypervisor</b> 把整台机器虚拟化给多个完整的操作系统用，隔离性强，但每台虚拟机都要运行自己的内核。<b>容器</b>则不虚拟化硬件：所有容器共享宿主机的同一个内核，内核用 <b>namespace</b> 让每个容器看到独立的进程号、文件系统、网络，用 <b>cgroup</b> 限制它们的 CPU 和内存用量。容器更轻、启动只需毫秒级，但隔离性弱于虚拟机。</div>
+<div class="viz" id="viz-virt">
+  <p class="viz-title">三种部署方式的软件栈</p>
+  <p class="viz-hint">切换查看。同色的层是同一份软件；注意“内核”出现了几次。</p>
+</div>
+<table>
+  <thead><tr><th></th><th>虚拟机</th><th>容器</th></tr></thead>
+  <tbody>
+    <tr><td>虚拟化的对象</td><td>硬件</td><td>操作系统（内核提供的视图）</td></tr>
+    <tr><td>每个实例包含</td><td>完整的操作系统 + 应用</td><td>应用 + 它依赖的库</td></tr>
+    <tr><td>启动时间</td><td>数十秒</td><td>毫秒到秒</td></tr>
+    <tr><td>隔离性</td><td>强（不同内核）</td><td>较弱（共享内核，内核漏洞可能影响所有容器）</td></tr>
+    <tr><td>例子</td><td>KVM、VMware、Hyper-V、云服务器</td><td>Docker、Kubernetes 中的 Pod</td></tr>
+  </tbody>
+</table>
+<p>现代 CPU 提供了专门的硬件虚拟化支持（Intel VT-x、AMD-V），让客户机操作系统的大部分指令直接在 CPU 上运行，只有敏感操作才陷入 Hypervisor，开销已经很小。云计算中，两者常常叠加使用：在云服务商的虚拟机里，再运行你的容器。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>三件事</b>虚拟化、并发、持久化；向程序提供进程、地址空间、文件等抽象。</div>
+  <div><b>特权级</b>内核态可执行一切；用户态执行特权指令会触发异常。</div>
+  <div><b>系统调用</b>寄存器传参 + syscall 指令；只能进入内核预设的入口。</div>
+  <div><b>中断与异常</b>中断异步来自设备；异常同步来自指令：陷阱、故障、终止。</div>
+  <div><b>启动</b>固件 → 引导程序 → 内核 → PID 1 → 所有其他进程。</div>
+  <div><b>内核结构</b>宏内核快、微内核可靠；Linux 是宏内核 + 可加载模块。</div>
+  <div><b>虚拟机与容器</b>虚拟机虚拟化硬件；容器共享内核，靠 namespace + cgroup 隔离。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>下面哪些操作需要系统调用？(a) 计算两个数组的点积；(b) 读取一个文件；(c) 调用 Python 的 <code>len()</code>；(d) 获取当前时间；(e) 给一个大列表排序；(f) 创建一个线程。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>需要：(b) read / open；(d) 一般需要 clock_gettime（Linux 有 vDSO 优化，可以不真正进入内核）；(f) clone。不需要：(a)(c)(e) 都只是在自己的内存里计算——不过 (e) 如果需要分配新内存，可能间接触发 mmap / brk。</div></details></li>
+  <li><p>为什么 <code>syscall</code> 指令不允许程序指定要跳转到内核的哪个地址？如果允许会怎样？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>如果程序能指定地址，就能跳过内核的参数检查、权限检查，直接跳到内核中某段“已经处于特权状态”的代码中间执行任意操作，特权隔离就形同虚设。所以入口地址由内核在启动时写入 CPU 的专用寄存器，用户态无法修改。</div></details></li>
+  <li><p>程序执行一条访问地址 0 的指令（空指针解引用）。按本章的分类，这是什么事件？内核通常怎样处理？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>这是一个<b>故障</b>（缺页 / 保护错误）：同步发生，由当前指令引起。内核的缺页处理程序发现地址 0 不在进程任何合法的内存区域内，无法修复，于是向进程发送 SIGSEGV 信号，默认行为是终止进程，也就是我们看到的“段错误”。</div></details></li>
+  <li><p>一个用户程序写了 <code>while (1) {}</code> 死循环，从不进行系统调用。操作系统怎样夺回 CPU？如果硬件没有定时器会怎样？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>依靠时钟中断：定时器到期后硬件强制打断 CPU，跳到内核的中断处理程序，内核的调度器可以借机切换到别的进程。如果没有定时器中断，内核只有在程序主动发起系统调用或出错时才能获得控制权（这叫“协作式”多任务，早期的 Windows 3.x 和 Mac OS 9 就是这样），一个死循环的程序就能卡死整个系统。</div></details></li>
+  <li><p>你需要在一台服务器上运行 20 个互不信任的客户的代码。选虚拟机还是容器？如果是自己团队的 20 个微服务呢？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>互不信任的客户代码优先用虚拟机（或 gVisor、Firecracker 这类“轻量虚拟机 / 沙箱化容器”）：容器共享内核，一旦存在内核漏洞，一个容器可能逃逸并影响他人。自己团队的微服务彼此信任，主要诉求是隔离依赖、方便部署、快速扩缩容，容器更合适，开销也更小。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">延伸阅读</h2>
+<ul class="resources">
+  <li><b>动手</b> <span class="muted">— 在 Linux 上运行 <code>strace -f python3 -c "open('x.txt','w').write('hi')"</code>，找出 openat、write、close 这几次调用；再用 <code>cat /proc/self/status</code> 看看一个进程在内核眼中长什么样。</span></li>
+  <li><b>教材</b> <span class="muted">— OSTEP 第 2 章（导论）、第 6 章（受限直接执行）；xv6 讲义第 2–4 章（系统调用、陷阱与中断的真实代码）。</span></li>
+  <li><b>参考</b> <span class="muted">— Linux 手册页 <code>man 2 syscalls</code>、<code>man 7 namespaces</code>、<code>man 7 cgroups</code>。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 210,
+    groups: [{ x: 8, y: 10, w: 290, h: 190, label: "边界" }, { x: 310, y: 10, w: 270, h: 190, label: "运转" }, { x: 592, y: 10, w: 260, h: 190, label: "结构" }],
+    nodes: [
+      { s: 1, x: 80, y: 105, t: "三件事", w: 110 },
+      { s: 2, x: 225, y: 62, t: "用户态 / 内核态", w: 130 },
+      { s: 3, x: 225, y: 150, t: "系统调用", w: 130, cls: "accent" },
+      { s: 4, x: 445, y: 62, t: "中断与异常", w: 130 },
+      { s: 5, x: 445, y: 150, t: "开机到 PID 1", w: 130 },
+      { s: 6, x: 722, y: 62, t: "内核的组织", w: 140 },
+      { s: 7, x: 722, y: 150, t: "虚拟机与容器", w: 140 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 2, b: 4 }, { a: 4, b: 5 }, { a: 4, b: 6 }, { a: 6, b: 7 }]
+  });
+
+  /* 1.1 分层结构 */
+  (function () {
+    const host = V.$("#viz-layers");
+    const out = V.h("div", { class: "viz-out" });
+    const info = {
+      proc: ["进程管理与调度", "创建、销毁进程和线程，决定下一个在 CPU 上运行谁。→ 第 2 章"],
+      sync: ["同步原语", "锁、信号量、条件变量、futex，让多个执行流安全地共享数据。→ 第 3 章"],
+      mem: ["内存管理", "为每个进程维护页表，处理缺页，在内存不足时换出页面。→ 第 4 章"],
+      fs: ["文件系统", "把磁盘上的块组织成文件和目录，管理页缓存，保证崩溃后的一致性。→ 第 5 章"],
+      net: ["网络协议栈", "实现 TCP/IP，把套接字上的读写变成网卡收发的数据包。→「计算机网络」"],
+      drv: ["设备驱动", "与具体硬件打交道的代码，占 Linux 内核源码的一大半。处理中断、发起 DMA。→ 本章 1.4"]
+    };
+    const show = id => { out.innerHTML = `<b>${info[id][0]}</b>：${info[id][1]}`; Object.keys(info).forEach(k => D.set(k, k === id ? "hl" : "accent")); };
+    const ks = Object.keys(info);
+    const D = V.diagram(host, { w: 790, h: 340,
+      groups: [{ x: 20, y: 90, w: 750, h: 158, label: "内核（内核态）" }],
+      nodes: [
+        { id: "app", x: 395, y: 36, w: 600, h: 44, label: "应用程序：浏览器 · 编辑器 · Python 解释器 · 你的程序", cls: "fill" },
+        { id: "sys", x: 395, y: 134, w: 700, h: 30, label: "系统调用接口：open · read · write · fork · mmap · socket …", cls: "violet", labelCls: "b sm" },
+        ...ks.map((k, i) => ({ id: k, x: 95 + i * 120, y: 200, w: 110, h: 54, label: info[k][0].replace("与调度", "").replace("协议栈", ""), cls: "accent", labelCls: "b sm", onclick: () => show(k) })),
+        { id: "hw", x: 395, y: 300, w: 700, h: 44, label: "硬件：CPU · 内存 · 磁盘 / SSD · 网卡 · 显示器 · 键盘", cls: "yellow" }
+      ],
+      edges: [{ a: "app", b: "sys", both: true }]
+    });
+    host.appendChild(out);
+    show("proc");
+  })();
+
+  /* 1.2 特权指令实验 */
+  (function () {
+    const host = V.$("#viz-priv");
+    const row = V.controls(host), row2 = V.controls(host);
+    let mode = "user";
+    const out = V.h("div", { class: "viz-out" });
+    const svg = V.svg(host, 790, 150);
+    host.appendChild(out);
+    V.seg(row, [["user", "当前：用户态"], ["kernel", "当前：内核态"]], mode, v => { mode = v; draw(null); });
+    const ins = [
+      ["add  t0, t1, t2", false, "普通算术指令。"],
+      ["lw   t0, 0(sp)", false, "读自己栈上的数据。"],
+      ["lw   t0, 0(内核地址)", "mem", "读取内核所在的内存页（页表项标记为仅内核可访问）。"],
+      ["cli（关中断）", true, "关闭中断：之后时钟中断无法打断这段代码。"],
+      ["写页表基址寄存器", true, "切换页表，等于换掉整个地址空间。"],
+      ["in / out（访问 I/O 端口）", true, "直接读写设备寄存器，比如磁盘控制器。"],
+      ["hlt（停机）", true, "让 CPU 停下来等待中断。"]
+    ];
+    ins.forEach((x, i) => V.button(row2, x[0], () => draw(i)));
+    function draw(k) {
+      V.clear(svg);
+      V.box(svg, 20, 20, 200, 60, { label: mode === "user" ? "用户态" : "内核态", sub: "模式位 = " + (mode === "user" ? "3（用户）" : "0（内核）"), cls: mode === "user" ? "info" : "violet", labelCls: "b" });
+      if (k == null) { out.innerHTML = "点击上方的一条指令。"; return; }
+      const [t, priv, d] = ins[k];
+      const ok = mode === "kernel" || !priv;
+      V.box(svg, 270, 20, 220, 60, { label: t, labelCls: "b sm mono", cls: "fill" });
+      V.arrow(svg, 222, 50, 266, 50, { cls: "thin" });
+      V.arrow(svg, 492, 50, 536, 50, { cls: ok ? "ok" : "bad" });
+      V.box(svg, 540, 20, 230, 60, { label: ok ? "正常执行" : (priv === "mem" ? "页错误（保护违例）" : "一般保护异常"), sub: ok ? "" : "陷入内核 → 通常终止进程", cls: ok ? "ok" : "bad", labelCls: "b sm" });
+      V.text(svg, 395, 116, ok ? "" : "硬件在执行前检查特权级：这一步完全由 CPU 完成，不需要操作系统事先检查程序", "xs mute");
+      out.innerHTML = d + (ok ? (priv ? " 在内核态，这是允许的。" : " 任何模式下都可以执行。") : ` 在用户态执行会被硬件拒绝：CPU 触发异常，转入内核，内核通常向进程发送信号（Linux 上是 SIGSEGV），把它终止。`);
+    }
+    draw(null);
+  })();
+
+  /* 1.3 系统调用旅程 */
+  (function () {
+    const host = V.$("#viz-syscall");
+    const svg = V.svg(host, 790, 330);
+    const N = {
+      prog: [90, 60, "你的程序", "write(1, \"hi\\n\", 3)"],
+      libc: [290, 60, "C 库（libc）", "包装函数 write()"],
+      ins: [490, 60, "syscall 指令", "切换到内核态"],
+      ret: [690, 60, "回到用户态", "返回值 3"],
+      entry: [290, 230, "内核入口", "保存用户寄存器"],
+      table: [490, 230, "系统调用表", "表[1] = sys_write"],
+      write: [690, 230, "sys_write", "检查参数 → 终端驱动"]
+    };
+    const steps = [
+      { on: ["prog"], reg: {}, text: "程序调用 write(1, \"hi\\n\", 3)：向文件描述符 1（标准输出）写 3 个字节。这看起来像普通函数调用。" },
+      { on: ["libc"], reg: { rax: "1", rdi: "1", rsi: "buf", rdx: "3" }, text: "C 库的 write() 是一个薄包装：把系统调用号 1（x86-64 Linux 中 write 的编号）放入 rax，参数放入 rdi、rsi、rdx。" },
+      { on: ["ins"], reg: { rax: "1", rdi: "1", rsi: "buf", rdx: "3" }, text: "执行 syscall 指令：CPU 切换到内核态，保存返回地址，跳到内核启动时设置好的入口地址。" },
+      { on: ["entry"], reg: { rax: "1", rdi: "1", rsi: "buf", rdx: "3" }, text: "内核入口代码把用户态的寄存器保存到这个进程的内核栈上，以便之后原样恢复。" },
+      { on: ["table"], reg: { rax: "1", rdi: "1", rsi: "buf", rdx: "3" }, text: "用 rax 中的编号查系统调用表，找到处理函数 sys_write。编号越界则直接返回错误。" },
+      { on: ["write"], reg: { rax: "1", rdi: "1", rsi: "buf", rdx: "3" }, text: "sys_write 检查：fd 1 是否打开？buf 是否真的位于用户可读的内存中？然后交给终端驱动输出。内核永远不信任来自用户的指针。" },
+      { on: ["ret"], reg: { rax: "3" }, text: "返回值（写入的字节数 3，出错时为负的错误码）放入 rax，恢复寄存器，执行 sysret 回到用户态，继续执行 write() 后面的代码。" }
+    ];
+    V.stepper(host, { steps, auto: 1500, render(S) {
+      V.clear(svg);
+      V.rect(svg, 10, 10, 770, 110, "region", 10); V.text(svg, 22, 24, "用户态", "xs b mute", "start");
+      V.rect(svg, 10, 175, 770, 110, "region", 10); V.text(svg, 22, 189, "内核态", "xs b mute", "start");
+      V.line(svg, 10, 148, 780, 148, "dash"); V.text(svg, 22, 140, "特权边界", "xs mute", "start");
+      Object.entries(N).forEach(([k, [x, y, l, sub]]) => V.box(svg, x - 85, y - 28, 170, 56, { label: l, sub, cls: S.on.includes(k) ? "hl" : y > 150 ? "violet" : "info", labelCls: "b sm", subCls: "xs mono" }));
+      V.arrow(svg, 177, 60, 203, 60, { cls: "thin" }); V.arrow(svg, 377, 60, 403, 60, { cls: "thin" });
+      V.arrow(svg, 490, 90, 320, 200, { cls: "hl" });
+      V.arrow(svg, 377, 230, 403, 230, { cls: "thin" }); V.arrow(svg, 577, 230, 603, 230, { cls: "thin" });
+      V.arrow(svg, 690, 200, 690, 90, { cls: "ok", label: "sysret", lx: -30, ly: 0 });
+      V.text(svg, 22, 306, "寄存器：", "xs b mute", "start");
+      ["rax", "rdi", "rsi", "rdx"].forEach((r, i) => { V.box(svg, 80 + i * 110, 292, 100, 28, { label: r + " = " + (S.reg[r] || "…"), cls: S.reg[r] ? "fill" : "ghost", labelCls: "xs mono b" }); });
+    } });
+  })();
+
+  /* 1.4 中断与异常 */
+  (function () {
+    const host = V.$("#viz-irq");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 230);
+    const E = {
+      timer: ["时钟中断", "中断", "异步，来自定时器", "调度器检查当前进程的时间片是否用完，可能切换到另一个进程", "被打断的那条指令之后（或另一个进程）"],
+      key: ["按下键盘", "中断", "异步，来自键盘控制器", "驱动读出按键码，放入缓冲区，唤醒等待输入的进程", "被打断的那条指令之后"],
+      sys: ["执行 syscall", "陷阱", "同步，程序有意触发", "按编号执行对应的系统调用", "syscall 的下一条指令"],
+      pf: ["访问尚未调入的页", "故障", "同步，指令执行失败", "缺页处理程序从磁盘调入该页，更新页表（第 4 章）", "重新执行出错的那条指令"],
+      div: ["整数除以零", "故障", "同步，指令执行失败", "无法修复：向进程发送 SIGFPE，默认终止进程", "不返回（进程被终止）"],
+      mc: ["内存硬件校验错误", "终止", "同步，严重硬件错误", "记录错误，可能直接让系统崩溃（内核恐慌）", "不返回"]
+    };
+    let cur = "timer";
+    V.seg(row, Object.keys(E).map(k => [k, E[k][0]]), cur, v => { cur = v; draw(); });
+    function draw() {
+      V.clear(svg);
+      const e = E[cur];
+      const cls = { "中断": "info", "陷阱": "ok", "故障": "yellow", "终止": "bad" }[e[1]];
+      V.box(svg, 20, 20, 170, 70, { label: e[0], sub: e[2], cls: "fill", labelCls: "b sm", subCls: "xs" });
+      V.arrow(svg, 192, 55, 226, 55, {});
+      V.box(svg, 230, 20, 120, 70, { label: e[1], sub: e[1] === "中断" ? "异步" : "同步（异常）", cls, labelCls: "b", subCls: "xs" });
+      V.arrow(svg, 352, 55, 386, 55, {});
+      V.box(svg, 390, 20, 380, 70, { label: "内核处理程序", sub: e[3], cls: "violet", labelCls: "b sm", subCls: "xs" });
+      V.arrow(svg, 580, 92, 580, 130, {});
+      V.box(svg, 390, 134, 380, 50, { label: "处理完回到：" + e[4], cls: e[4].startsWith("不返回") ? "bad" : "ok", labelCls: "b sm" });
+      V.text(svg, 20, 130, "CPU 自动完成：", "xs b mute", "start");
+      V.text(svg, 20, 150, "1. 切换到内核态", "xs", "start");
+      V.text(svg, 20, 168, "2. 保存被打断时的 PC 等状态", "xs", "start");
+      V.text(svg, 20, 186, "3. 按事件编号查中断向量表", "xs", "start");
+      V.text(svg, 20, 204, "4. 跳到对应处理程序", "xs", "start");
+    }
+    draw();
+  })();
+
+  /* 1.5 启动 */
+  (function () {
+    const host = V.$("#viz-boot");
+    const svg = V.svg(host, 790, 170);
+    const S = [
+      ["上电", "CPU 复位", "CPU 从固定地址开始执行，指向主板闪存中的固件。"],
+      ["固件", "UEFI / BIOS", "自检硬件（POST），初始化内存控制器，按启动顺序找到可引导的磁盘分区。"],
+      ["引导程序", "GRUB 等", "让你选择系统，把内核镜像和初始内存盘（initramfs）读入内存，跳到内核入口。"],
+      ["内核初始化", "内核态", "建立页表、开启虚拟内存，设置中断向量表，初始化调度器，探测并加载驱动。"],
+      ["挂载根文件系统", "内核态", "借助 initramfs 中的驱动找到真正的根分区，把它挂载到 /。"],
+      ["PID 1", "systemd", "内核创建第一个用户进程，切换到用户态。它按配置启动所有系统服务。"],
+      ["登录与 shell", "用户态", "图形界面或终端登录后，你的 shell 和程序都是 PID 1 的子孙进程。"]
+    ];
+    const steps = S.map((s, i) => ({ i, text: `<b>${s[0]}</b>：${s[2]}` }));
+    V.stepper(host, { steps, auto: 1500, render(st) {
+      V.clear(svg);
+      S.forEach((s, i) => {
+        const x = 15 + i * 110, cls = i === st.i ? "hl" : i < st.i ? (i >= 5 ? "info" : i >= 3 ? "violet" : "fill") : "ghost";
+        V.box(svg, x, 14, 98, 64, { label: s[0], sub: s[1], cls, labelCls: "b sm", subCls: "xs" });
+        if (i < S.length - 1) V.arrow(svg, x + 99, 46, x + 109, 46, { cls: "thin" });
+      });
+      V.rect(svg, 15, 100, 98 * 3 + 20, 26, "fill", 4); V.text(svg, 15 + (98 * 3 + 20) / 2, 113, "固件与引导程序", "xs b");
+      V.rect(svg, 345, 100, 208, 26, "violet", 4); V.text(svg, 449, 113, "内核", "xs b");
+      V.rect(svg, 565, 100, 208, 26, "info", 4); V.text(svg, 669, 113, "用户进程", "xs b");
+      V.text(svg, 395, 150, "下方色条：每个阶段由谁在运行", "xs mute");
+    } });
+  })();
+
+  /* 1.6 宏内核与微内核 */
+  (function () {
+    const host = V.$("#viz-kernel");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 300);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let mode = "mono";
+    V.seg(row, [["mono", "宏内核"], ["micro", "微内核"]], mode, v => { mode = v; draw(); });
+    function draw() {
+      V.clear(svg);
+      V.rect(svg, 10, 10, 770, 120, "region", 10); V.text(svg, 22, 26, "用户态", "xs b mute", "start");
+      V.rect(svg, 10, 170, 770, 120, "region", 10); V.text(svg, 22, 186, "内核态", "xs b mute", "start");
+      V.line(svg, 10, 150, 780, 150, "dash");
+      const app = [100, 70];
+      V.box(svg, app[0] - 70, app[1] - 25, 140, 50, { label: "应用程序", sub: "read(fd, buf, n)", cls: "fill", labelCls: "b sm", subCls: "xs mono" });
+      const num = (x, y, t, c) => V.text(svg, x, y, t, "sm b " + (c || "hl"), "start");
+      if (mode === "mono") {
+        V.rect(svg, 200, 192, 560, 84, "violet", 8); V.text(svg, 748, 206, "一个大内核：所有服务在同一个地址空间", "xs b", "end");
+        [["文件系统", 300], ["磁盘驱动", 480], ["网络 · 内存 · 调度…", 660]].forEach(([n, x]) => V.box(svg, x - 75, 222, 150, 40, { label: n, cls: "accent", labelCls: "b sm" }));
+        V.arrow(svg, 120, 96, 290, 220, { cls: "hl" }); num(214, 130, "① 系统调用");
+        V.arrow(svg, 376, 242, 404, 242, { cls: "hl" }); num(352, 212, "② 函数调用");
+        V.arrow(svg, 480, 220, 172, 72, { cls: "ok", curve: 50 }); num(420, 110, "③ 返回", "ok");
+        out.innerHTML = "宏内核：一次系统调用进入内核，文件系统直接用<b>函数调用</b>请驱动读盘。跨越边界 <b>2 次</b>（进、出）。快，但驱动里的一个空指针就可能让整个内核崩溃。";
+      } else {
+        [["文件系统服务", 360], ["磁盘驱动服务", 620]].forEach(([n, x]) => V.box(svg, x - 80, 45, 160, 50, { label: n, sub: "用户态进程", cls: "accent", labelCls: "b sm", subCls: "xs" }));
+        V.box(svg, 200, 200, 560, 60, { label: "微内核", sub: "只有：地址空间 · 线程 · IPC 消息传递", cls: "violet", labelCls: "b", subCls: "xs" });
+        const A = [[110, 96, 230, 198, "①"], [310, 198, 330, 97, "②"], [390, 97, 410, 198, "③"], [570, 198, 590, 97, "④"], [650, 97, 670, 198, "⑤"]];
+        A.forEach(([x1, y1, x2, y2, t]) => { V.arrow(svg, x1, y1, x2, y2, { cls: "hl" }); num((x1 + x2) / 2 + 8, (y1 + y2) / 2, t); });
+        V.text(svg, 480, 284, "⑥ ⑦ ⑧：结果再经内核转发两次，沿原路回到应用", "xs b ok");
+        out.innerHTML = "微内核：应用发消息给文件系统服务，文件系统服务再发消息给驱动服务，每条消息都要经过内核转发。跨越边界 <b>约 8 次</b>。慢一些，但驱动崩溃只会让驱动进程重启，内核和其他服务安然无恙。";
+      }
+    }
+    draw();
+  })();
+
+  /* 1.7 虚拟机与容器 */
+  (function () {
+    const host = V.$("#viz-virt");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 280);
+    let mode = "vm";
+    V.seg(row, [["bare", "直接运行"], ["vm", "虚拟机"], ["ct", "容器"]], mode, v => { mode = v; draw(); });
+    function draw() {
+      V.clear(svg);
+      const L = (x, y, w, h, t, c) => V.box(svg, x, y, w, h, { label: t, cls: c, labelCls: "b sm" });
+      L(20, 236, 750, 34, "硬件：CPU · 内存 · 磁盘 · 网卡", "yellow");
+      if (mode === "bare") {
+        L(20, 192, 750, 38, "宿主操作系统内核", "violet");
+        [0, 1, 2].forEach(i => { L(20 + i * 252, 100, 246, 86, "应用 " + "ABC"[i] + "（进程）", "info"); });
+        V.text(svg, 395, 60, "所有应用共享一个内核和同一套系统库：依赖冲突、互相可见", "sm mute");
+      } else if (mode === "vm") {
+        L(20, 192, 750, 38, "Hypervisor（KVM / VMware / Hyper-V）", "fill");
+        [0, 1, 2].forEach(i => {
+          const x = 20 + i * 252;
+          V.rect(svg, x, 20, 246, 166, "region", 8); V.text(svg, x + 10, 34, "虚拟机 " + (i + 1), "xs b mute", "start");
+          L(x + 8, 142, 230, 36, "客户机内核（" + ["Linux", "Windows", "Linux"][i] + "）", "violet");
+          L(x + 8, 98, 230, 38, "系统库", "fill");
+          L(x + 8, 44, 230, 48, "应用 " + "ABC"[i], "info");
+        });
+      } else {
+        L(20, 192, 750, 38, "宿主操作系统内核（共享）　namespace 隔离视图 · cgroup 限制资源", "violet");
+        L(20, 150, 750, 36, "容器运行时（Docker / containerd）", "fill");
+        [0, 1, 2].forEach(i => {
+          const x = 20 + i * 252;
+          V.rect(svg, x, 20, 246, 124, "region", 8); V.text(svg, x + 10, 34, "容器 " + (i + 1), "xs b mute", "start");
+          L(x + 8, 96, 230, 40, "自己的库与依赖", "fill");
+          L(x + 8, 44, 230, 46, "应用 " + "ABC"[i], "info");
+        });
+      }
+      V.text(svg, 780, 12, { bare: "内核：1 个", vm: "内核：每台虚拟机各 1 个，另有 Hypervisor", ct: "内核：1 个，所有容器共享" }[mode], "xs b acc", "end");
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

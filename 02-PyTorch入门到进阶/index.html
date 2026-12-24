@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PyTorch 入门到进阶 · 总览</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="assets/cs.css">
+</head>
+<body data-page="home">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">PyTorch 入门到进阶 · 6 个阶段 · 18 章</p>
+  <h1>从一条直线，到一个会写字的 GPT</h1>
+  <p class="lead">第一章不用任何框架，只用几行 Python 让程序从数据里“学会”一条直线。之后每一章都在这个最小原型上加一样东西：张量、自动求导、模块、优化器、数据管道……直到能训练卷积网络和 Transformer，再学怎样让它在 GPU 上跑得快、在多张卡上一起训练、最后变成一个可以调用的服务。</p>
+</header>
+
+<h2 id="loop">全景：训练的一步</h2>
+<p>不管模型多大，训练都是同一个循环在重复：取一批数据，算出预测，算出损失，求梯度，更新参数。这门课的前三个阶段，就是把这一步里的每个零件拆开讲清楚。逐步播放，看每个零件在哪一章学。</p>
+<div class="viz" id="viz-loop">
+  <p class="viz-title">一次训练迭代</p>
+  <p class="viz-hint">橙色是当前步骤；方框可以点击，直接进入对应章节。</p>
+</div>
+
+<h2 id="courses">六个阶段</h2>
+<p>每个阶段 3 章。前三个阶段是所有人都要走的主干；之后的“模型”“规模”“落地”三个阶段可以按需要选读。</p>
+<div class="course-grid" id="course-grid"></div>
+
+<h2 id="route">学习路线</h2>
+<p>箭头表示“先学 A 会让 B 更容易”。实线是强依赖，虚线是有帮助但不必须。</p>
+<div class="viz" id="viz-route">
+  <p class="viz-title">阶段之间的依赖</p>
+  <p class="viz-hint">点击阶段可直接进入。</p>
+</div>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>会写 Python（函数、列表、类）。数学只需要中学的函数和斜率；用到的导数、矩阵乘法都会在正文里从头讲。想打牢基础，可以先看「数学知识」的微积分和线性代数。</p></div>
+  <div><h4>运行环境</h4><p>站点根目录下有装好的课程环境 <code>.venv-pytorch</code>（Python 3.12、PyTorch 2.7、CUDA 11.8）。阶段 01 到 04 的代码都能在 CPU 上运行；阶段 05 的前两章和阶段 06 的第 3 章要测 GPU 的用时和显存，需要一块 NVIDIA 显卡。见<a href="resources.html">环境与资源</a>。</p></div>
+  <div><h4>怎样读</h4><p>每章从一个<b>核心问题</b>开始，每节先读蓝色“要点”，再动手操作交互图：先<b>预测</b>会发生什么，再点按钮验证。然后运行章末列出的代码，自己改几个数字看看结果怎么变。</p></div>
+</div>
+
+<h2 id="extras">配套资源</h2>
+<ul class="resources">
+  <li><a href="resources.html">环境与资源</a> <span class="muted">— 课程环境、全部配套代码一览、官方文档与推荐教材。</span></li>
+  <li><a href="../01-计算机科学基础/index.html">计算机科学基础</a> <span class="muted">— 阶段 05 会用到组成原理（缓存、带宽）和操作系统（进程、内存）；阶段 06 的分页 KV 缓存就是操作系统里的虚拟内存和页表，可以先玩一下那里的<a href="../01-计算机科学基础/04-操作系统/lab.html">虚拟内存实验台</a>。</span></li>
+  <li><a href="../03-工程实践/index.html">工程实践</a> <span class="muted">— 学完以后，把这里的单机脚本变成团队能长期维护的系统：测试、实验管理、数据工程、上线与运维。</span></li>
+</ul>
+
+</main>
+<script src="assets/courses.js"></script>
+<script src="assets/cs.js"></script>
+<script src="assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const href = (c, n) => CS_COURSES[+c - 1].dir + "/chapter-0" + n + ".html";
+
+  /* 训练的一步 */
+  (function () {
+    const host = V.$("#viz-loop");
+    const N = [
+      { id: "data", x: 100, y: 70, w: 160, h: 58, label: "数据集 → DataLoader", sub: "阶段 02 · 第 3 章", href: href("02", 3) },
+      { id: "x", x: 320, y: 70, w: 150, h: 58, label: "一批张量 x, y", sub: "阶段 01 · 第 2 章", href: href("01", 2) },
+      { id: "model", x: 540, y: 70, w: 160, h: 58, label: "模型 model(x)", sub: "阶段 02 · 第 1 章", href: href("02", 1) },
+      { id: "loss", x: 760, y: 70, w: 150, h: 58, label: "损失 loss", sub: "阶段 02 · 第 2 章", href: href("02", 2) },
+      { id: "back", x: 760, y: 210, w: 150, h: 58, label: "loss.backward()", sub: "阶段 01 · 第 3 章", href: href("01", 3) },
+      { id: "grad", x: 540, y: 210, w: 160, h: 58, label: "每个参数的 .grad", sub: "阶段 01 · 第 3 章", href: href("01", 3) },
+      { id: "opt", x: 320, y: 210, w: 150, h: 58, label: "optimizer.step()", sub: "阶段 02 · 第 2 章", href: href("02", 2) },
+      { id: "val", x: 100, y: 210, w: 160, h: 58, label: "验证 · 检查点", sub: "阶段 03", href: href("03", 1) }
+    ];
+    const E = [
+      { a: "data", b: "x" }, { a: "x", b: "model" }, { a: "model", b: "loss", label: "预测" },
+      { a: "loss", b: "back" }, { a: "back", b: "grad" }, { a: "grad", b: "opt" },
+      { a: "opt", b: "model", dash: true, label: "参数变了", lx: -26, ly: 0 }, { a: "opt", b: "val", dash: true, label: "每个 epoch", ly: -12 }
+    ];
+    const D = V.diagram(host, { w: 860, h: 300, nodes: N, edges: E,
+      extra(svg) { V.text(svg, 430, 290, "第四阶段换模型（CNN、Transformer），第五阶段让这一步更快、能用多张卡，第六阶段把训练好的模型拿去推理。", "xs mute"); } });
+    const steps = [
+      { on: ["data", "x"], text: "<b>取一批数据</b>。DataLoader 从数据集里随机取出一小批样本（比如 64 条），拼成两个张量：输入 x 和标签 y。张量就是多维数组，是 PyTorch 里一切数据的形式。" },
+      { on: ["model"], text: "<b>前向计算</b>。把 x 送进模型，得到预测。模型是一个 nn.Module，里面装着所有可学习的参数（权重和偏置），一开始是随机的。" },
+      { on: ["loss"], text: "<b>算损失</b>。把预测和真实标签 y 比较，用一个数衡量“错得有多离谱”。回归常用均方误差，分类常用交叉熵。训练的目标就是让这个数变小。" },
+      { on: ["back", "grad"], text: "<b>反向传播</b>。一行 <code>loss.backward()</code>，autograd 沿着前向计算的路线倒着走一遍，算出损失对每个参数的梯度：参数往哪个方向变，损失下降得最快。" },
+      { on: ["opt", "model"], text: "<b>更新参数</b>。优化器让每个参数沿梯度的反方向走一小步（步长就是学习率）。然后回到第一步，取下一批数据。成千上万次之后，参数就“学会”了。" },
+      { on: ["val"], text: "<b>定期检查</b>。每过一遍数据（一个 epoch），在模型没见过的验证集上测一测，确认它真的学到了规律而不是背答案；顺便保存检查点，断了可以接着训练。" }
+    ];
+    V.stepper(host, { steps, auto: 2600, render(st) { Object.keys(D.nodes).forEach(id => D.set(id, st.on.includes(id) ? "hl" : null)); } });
+  })();
+
+  /* 学习路线 */
+  (function () {
+    const host = V.$("#viz-route");
+    const C = CS_COURSES;
+    const pos = { "01": [110, 70], "02": [330, 70], "03": [550, 70], "04": [770, 70], "05": [550, 210], "06": [770, 210] };
+    const N = C.map(c => ({ id: c.id, x: pos[c.id][0], y: pos[c.id][1], w: 180, h: 62, label: c.id + " " + c.short, sub: c.layer, href: c.dir + "/index.html", cls: +c.id <= 3 ? "accent" : "" }));
+    V.diagram(host, { w: 880, h: 280, nodes: N,
+      groups: [{ x: 10, y: 22, w: 640, h: 96, label: "主干：所有人都要学" }],
+      edges: [{ a: "01", b: "02" }, { a: "02", b: "03" }, { a: "03", b: "04" }, { a: "03", b: "05" }, { a: "04", b: "06" }, { a: "05", b: "06", dash: true }, { a: "04", b: "05", dash: true }] });
+  })();
+});
+</script>
+</body>
+</html>

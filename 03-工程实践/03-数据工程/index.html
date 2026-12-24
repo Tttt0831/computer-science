@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>数据工程 · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="03">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">课程 03 · 数据</p>
+  <h1>数据工程</h1>
+  <p class="lead">模型的上限由数据决定，可是数据上的功夫最容易被跳过：随手存成 CSV，看都不看就开始训练，随机抽 20% 当测试集。这门课用两份真实的数据把这些环节一个个做一遍：FashionMNIST 的 70000 张图，和从本站课件里抽出来的 4872 个段落。先看数据怎样变成字节、怎样存才又小又快；再系统地找出数据里看不见的问题，清洗成一份带数据卡的数据集；最后讲怎样划分才能让评估可信，怎样给数据定版本、让处理过程可以重新跑出一模一样的结果。页面上的每个数字都来自脚本的真实运行。</p>
+</header>
+
+<h2 id="map">课程地图</h2>
+<p>三章共用一份段落数据，前一章的产出就是后一章的输入。第 1 章从课件网页里抽出原始段落，比较各种存法；第 2 章清洗它，交出 paragraphs-clean.jsonl 和数据卡；第 3 章用清洗后的数据训练一个“猜段落属于哪门课”的分类器，比较各种划分方法，再把三章的脚本连成一条有版本、可复现的流水线。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">从字节到一条可复现的数据流水线</p>
+  <p class="viz-hint">点击方框进入对应章节；虚线框是相关的其他课程。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="build">从零写的小工具</h2>
+<p>每一章都有几个从零写的小程序，只用 Python 标准库和 NumPy。它们是 Parquet、MinHash 去重库、数据校验工具、DVC 这些真实工具的极简版：功能少得多，但原理一样，而且每一个都有办法确认它做对了。</p>
+<table>
+  <thead><tr><th>程序</th><th>章</th><th>做什么</th><th>怎样确认它是对的</th></tr></thead>
+  <tbody>
+    <tr><td><a href="代码示例/mcol.py">mcol.py</a></td><td>1</td><td>列式存储格式：行组、按列编码和压缩、文件尾记下每块的位置和最小最大值</td><td>“每门课各有多少段”：从 mcol 读和从 JSONL 读，脚本直接比较两份计数，完全一样；mcol 只读了 7.5 KB，JSONL 要读 1411 KB</td></tr>
+    <tr><td><a href="代码示例/schema_check.py">schema_check.py</a></td><td>2</td><td>模式校验：每条规则是一个函数，逐列检查，报出不合格的行</td><td>它报出的 260 条首尾带空白、212 条小节为空，和 profile_data.py 用另一种写法独立数出来的一致</td></tr>
+    <tr><td><a href="代码示例/minhash.py">minhash.py</a></td><td>2</td><td>近似去重：片段集合、MinHash 签名、LSH 分桶</td><td>和逐对计算 400 万对的结果对照：b=32、r=4 时找到的 23 对和逐对找到的完全相同，用时从 23 秒降到 0.3 秒</td></tr>
+    <tr><td><a href="代码示例/textclf.py">textclf.py</a></td><td>3</td><td>朴素贝叶斯文本分类器：字的 n-gram 计数，稀疏存储</td><td>标签随机打乱以后，正确做法下的成绩在 9% 到 11%，不超过全猜最多一类的 12.5%：它不会从噪声里“学”到东西</td></tr>
+    <tr><td><a href="代码示例/data_version.py">data_version.py</a></td><td>3</td><td>数据版本：清单、由内容算出的版本号、内容寻址的存储</td><td>切回旧版本后，重新计算目录的版本号，和当初记下的完全一致</td></tr>
+    <tr><td><a href="代码示例/pipeline.py">pipeline.py</a></td><td>3</td><td>流水线：拓扑排序、按内容算指纹、跳过与重跑</td><td>六种改动下重跑的阶段都和预期一致；清洗重跑后产出的哈希不变（c63daba585f2，和数据卡上的版本相同）</td></tr>
+  </tbody>
+</table>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>会写 Python，用过 NumPy 的数组。第 1 章讲字节和编码，<a href="../../01-计算机科学基础/03-计算机组成原理/index.html">计算机组成原理</a>第 1 章的二进制和 UTF-8 是很好的背景；第 3 章的内容哈希和<a href="../02-Git与协作/index.html">Git 与协作</a>第 1 章是同一个思路。第 2 章的标签噪声实验训练了一个小网络，读过 PyTorch 入门就够。</p></div>
+  <div><h4>学习环境</h4><p>Python 3.12、NumPy 2.2，第 1 章的分片实验和第 2 章的标签噪声实验用 PyTorch（只用 CPU）。FashionMNIST 用的是 <a href="../../02-PyTorch入门到进阶/index.html">PyTorch 入门到进阶</a>已经下载好的原始文件，段落数据由 make_dataset.py 从本站的课件页面生成，不用联网。</p></div>
+  <div><h4>学习方法</h4><p>按顺序学：第 2 章用第 1 章抽出的数据，第 3 章用第 2 章清洗的结果。每个演示脚本都可以直接运行，输出和页面一致（计时会略有不同）。读完一节，试着改一个参数再运行：去重的阈值、清洗的最短字数、划分的种子，看结果怎样变。会改动 data/ 的只有 make_dataset.py、clean.py、split.py 这几个流水线阶段，其余脚本都在临时目录里做实验。</p></div>
+</div>
+
+<h2 id="code">配套代码</h2>
+<p>都在本课程的 <a href="代码示例/">代码示例/</a> 目录下，用 <code>python 文件名.py</code> 运行（encoding_demo.py 要加 <code>-X utf8</code>）。很多脚本可以多给一个文件名，把结果存成 JSON 给网页画图用，不给也能正常运行。</p>
+<table>
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="代码示例/make_dataset.py">make_dataset.py</a></td><td>1</td><td>从本站课件页面抽出 4872 个段落，生成 data/paragraphs.jsonl</td></tr>
+    <tr><td><a href="代码示例/text_vs_binary.py">text_vs_binary.py</a></td><td>1</td><td>10000 张图存成 CSV、PNG、.npy、.npy + gzip，比大小和读取时间；浮点数写成文本的精度</td></tr>
+    <tr><td><a href="代码示例/formats_demo.py">formats_demo.py</a></td><td>1</td><td>CSV、JSON、JSONL 的引号、类型、截断和读取速度</td></tr>
+    <tr><td><a href="代码示例/mcol.py">mcol.py</a></td><td>1</td><td>从零写的列式存储格式</td></tr>
+    <tr><td><a href="代码示例/columnar_demo.py">columnar_demo.py</a></td><td>1</td><td>按行和按列回答两个查询各读多少字节；排序对跳过行组的影响</td></tr>
+    <tr><td><a href="代码示例/compress_bench.py">compress_bench.py</a></td><td>1</td><td>zlib、bz2、lzma 在文本、图片、浮点数上的压缩率和速度</td></tr>
+    <tr><td><a href="代码示例/shard_shuffle.py">shard_shuffle.py</a></td><td>1</td><td>分片、打乱缓冲区、六种读法各训练一轮；内存映射</td></tr>
+    <tr><td><a href="代码示例/encoding_demo.py">encoding_demo.py</a></td><td>1</td><td>UTF-8、GBK、UTF-16 的字节，乱码与锟斤拷，BOM，Unicode 规范化</td></tr>
+    <tr><td><a href="代码示例/profile_data.py">profile_data.py</a></td><td>2</td><td>数量、类型、长度分布、最常见的值、几条“看不见的问题”</td></tr>
+    <tr><td><a href="代码示例/schema_check.py">schema_check.py</a></td><td>2</td><td>从零写的模式校验；一次 CSV 往返以后的结果</td></tr>
+    <tr><td><a href="代码示例/outliers.py">outliers.py</a></td><td>2</td><td>z 分数、稳健 z、IQR；全体判断与按类别判断</td></tr>
+    <tr><td><a href="代码示例/minhash.py">minhash.py</a></td><td>2</td><td>从零写的 MinHash 和 LSH</td></tr>
+    <tr><td><a href="代码示例/dedup_demo.py">dedup_demo.py</a></td><td>2</td><td>完全重复、逐对比较、三种 LSH 参数，以及找到的是些什么</td></tr>
+    <tr><td><a href="代码示例/label_noise.py">label_noise.py</a></td><td>2</td><td>制造 5% 的标签噪声，用交叉验证的预测概率找出来；系统性噪声的影响</td></tr>
+    <tr><td><a href="代码示例/clean.py">clean.py</a></td><td>2</td><td>清洗流水线，生成 data/paragraphs-clean.jsonl 和 data/clean-log.json</td></tr>
+    <tr><td><a href="代码示例/datacard.py">datacard.py</a></td><td>2</td><td>由数据和日志生成 data/DATACARD.md</td></tr>
+    <tr><td><a href="代码示例/textclf.py">textclf.py</a></td><td>3</td><td>从零写的朴素贝叶斯文本分类器</td></tr>
+    <tr><td><a href="代码示例/split_demo.py">split_demo.py</a></td><td>3</td><td>测试集大小、在测试集上挑超参数、两种泄漏、随机划分与按章划分（约 1.5 分钟）</td></tr>
+    <tr><td><a href="代码示例/data_version.py">data_version.py</a></td><td>3</td><td>从零写的数据版本工具</td></tr>
+    <tr><td><a href="代码示例/version_demo.py">version_demo.py</a></td><td>3</td><td>两个版本的提交、比较、切换；换行符对哈希的影响</td></tr>
+    <tr><td><a href="代码示例/pipeline.py">pipeline.py</a></td><td>3</td><td>从零写的流水线</td></tr>
+    <tr><td><a href="代码示例/pipeline_demo.py">pipeline_demo.py</a></td><td>3</td><td>清洗 → 数据卡、划分 → 训练评测；六种改动各重跑哪些阶段</td></tr>
+    <tr><td><a href="代码示例/split.py">split.py</a>、<a href="代码示例/train_eval.py">train_eval.py</a>、<a href="代码示例/params.json">params.json</a></td><td>3</td><td>流水线里的按章划分、训练评测两个阶段和它们的参数</td></tr>
+    <tr><td><a href="代码示例/repro_demo.py">repro_demo.py</a></td><td>3</td><td>集合顺序与 PYTHONHASHSEED、数据增长时的划分、浮点求和顺序</td></tr>
+  </tbody>
+</table>
+
+<h2 id="extras">学完之后</h2>
+<p>学完这门课，你应该能：根据数据的类型和读法选一种存储格式，说出它为什么快；拿到一份新数据，先做一遍概况分析和模式校验，而不是直接训练；分清异常值是错误还是罕见样本，近似重复是不是真的重复；用交叉验证的预测概率找出可疑的标签；看出一个评估方案里有没有泄漏，按组或按时间划分；用内容哈希给数据定版本，把处理步骤写成能判断“哪些要重跑”的流水线，并且知道固定种子以外还有哪些东西会让结果变化。</p>
+<p>接下来是<a href="../04-实验管理与评测/index.html">实验管理与评测</a>：这门课最后的“运行记录”和划分方法，会在那里扩展成完整的实验记录、指标和统计检验。清洗好的段落数据还会在<a href="../07-项目实践/index.html">项目实践</a>里用来做一个完整的课程段落分类器。</p>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ch = n => "chapter-0" + n + ".html";
+  V.diagram("#course-map", { w: 880, h: 300,
+    nodes: [
+      { id: "co", x: 90, y: 62, w: 150, h: 60, label: "计算机组成原理", sub: "二进制 · UTF-8", cls: "ghost", href: "../../01-计算机科学基础/03-计算机组成原理/index.html" },
+      { id: "git", x: 600, y: 266, w: 150, h: 54, label: "02 Git 与协作", sub: "内容哈希", cls: "ghost", href: "../02-Git与协作/index.html" },
+      { id: "c1", x: 330, y: 62, w: 230, h: 66, label: "1 数据格式与存储", sub: "二进制 · 列式 · 压缩 · 分片 · 编码", href: ch(1), cls: "accent" },
+      { id: "c2", x: 330, y: 238, w: 230, h: 66, label: "2 数据清洗与质量", sub: "校验 · 异常 · 去重 · 标注 · 数据卡", href: ch(2), cls: "accent" },
+      { id: "c3", x: 600, y: 150, w: 230, h: 66, label: "3 划分、泄漏与数据版本", sub: "按组划分 · 泄漏 · 版本 · 流水线", href: ch(3), cls: "accent" },
+      { id: "ex", x: 810, y: 62, w: 120, h: 54, label: "04 实验管理", sub: "评测 · 记录", cls: "ghost", href: "../04-实验管理与评测/index.html" },
+      { id: "pj", x: 810, y: 238, w: 120, h: 54, label: "07 项目实践", sub: "段落分类器", cls: "ghost", href: "../07-项目实践/index.html" }
+    ],
+    edges: [
+      { a: "co", b: "c1", dash: true }, { a: "git", b: "c3", dash: true },
+      { a: "c1", b: "c2", label: "paragraphs.jsonl" },
+      { a: "c2", b: "c3", label: "paragraphs-clean.jsonl", lx: 60, ly: 18 },
+      { a: "c1", b: "c3", label: "分片", lx: 30, ly: -4 },
+      { a: "c3", b: "ex", dash: true }, { a: "c3", b: "pj", dash: true }
+    ]
+  });
+});
+</script>
+</body>
+</html>

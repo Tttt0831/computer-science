@@ -1,0 +1,428 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 3 章 自动微分 · 张量与自动微分 · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="01" data-chapter="3">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">张量与自动微分 · 第 3 章</p>
+  <h1>自动微分</h1>
+  <p class="lead">第 1 章的梯度公式是手推出来的：一条直线、两个参数还好办；一个有上亿参数、几十层的网络，没人能手推。PyTorch 的 <b>autograd</b> 在前向计算时把每一步运算记下来，调用一次 <code>backward()</code>，就沿着记录往回走，用链式法则算出损失对每个参数的梯度。</p>
+  <p class="question"><b>核心问题</b>autograd 是怎样自动算出梯度的？用它时有哪些规则必须遵守？</p>
+  <div class="chips"><span class="chip">约 80 分钟</span><span class="chip">7 节</span><span class="chip">交互：链式法则 · 计算图前向 · 反向传播 · 梯度累加 · detach</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>链式法则：复合函数怎样求导</h2>
+<div class="key">损失是一串简单运算接起来的：先算预测，再算误差，再平方。<b>链式法则</b>说：整条链的导数，等于每一环的<b>局部导数</b>相乘。直观地说，把输入“推一下”，这一下的变化每经过一环就被放大（或缩小、反向）一次，最后的放大倍数就是各环倍数的乘积。</div>
+<div class="viz" id="viz-chain">
+  <p class="viz-title">把 w 推一下，看变化怎样传到损失</p>
+  <p class="viz-hint">只看第 1 章的一个样本：重量 x = 2，运费 y = 13.7，b 取 0。拖动 w，再点“推一下”。</p>
+</div>
+<p>写成公式就是 <span class="math">dL/dw = (dL/dr) · (dr/dp) · (dp/dw)</span>。每个局部导数只和这一环有关：平方的导数是 2r，减常数的导数是 1，乘 2 的导数是 2。只要知道每种基本运算的局部导数，再按顺序乘起来，任意复杂的函数都能求导。这正是 autograd 的全部思路。</p>
+<div class="note" data-label="为什么不用数值方法">第 1 章用 <span class="math">(L(w+h) − L(w−h)) / 2h</span> 检查过梯度。这种方法每个参数要算两遍损失，一亿个参数就要算两亿遍，而且有舍入误差。反向传播只要一次前向、一次反向，就得到所有参数的精确梯度，计算量和前向差不多。</div>
+</section>
+
+<section class="sec">
+<h2>计算图：记下每一步运算</h2>
+<div class="key">当参与运算的张量中有 <code>requires_grad=True</code> 的，PyTorch 就会给结果挂上一个 <code>grad_fn</code>：它记录“我是由什么运算、从哪些输入算出来的”，并保存反向时要用的值。所有 grad_fn 连起来，就是<b>计算图</b>。图是在前向计算时<b>边算边建</b>的，所以 Python 的 if、for 都可以自由使用。</div>
+<div class="viz" id="viz-fwd">
+  <p class="viz-title">前向：一边计算，一边建图</p>
+  <p class="viz-hint">两个样本 x = [1, 2]、y = [8.8, 13.7]，参数 w = 2、b = 1。逐步播放，每个新结果下方是它的 grad_fn。</p>
+</div>
+<pre data-lang="out" data-title="autograd_graph.py 的输出（节选）">
+u = [2.0, 4.0]  grad_fn = MulBackward0
+z = [3.0, 5.0]  grad_fn = AddBackward0
+r = [-5.8, -8.7]  grad_fn = SubBackward0
+s = [33.64, 75.69]  grad_fn = PowBackward0
+L = [54.665]  grad_fn = MeanBackward0
+反向路线: MeanBackward0 -> PowBackward0 -> SubBackward0 ->
+         AddBackward0 -> MulBackward0 -> AccumulateGrad
+</pre>
+<p>最后一行是从 <code>L.grad_fn</code> 出发、沿着每个节点的 <code>next_functions</code> 往回走看到的路线。终点 <code>AccumulateGrad</code> 代表一个叶子参数（这里是 w）：梯度走到这里，就被存进 <code>w.grad</code>。</p>
+</section>
+
+<section class="sec">
+<h2>反向传播：从输出往回算</h2>
+<div class="key">调用 <code>L.backward()</code>，PyTorch 从 L 出发，令 <span class="math">dL/dL = 1</span>，按计算图<b>反着</b>走：每个节点拿到“损失对我的梯度”，乘上自己的局部导数，传给它的输入。一个张量被用了不止一次（或被广播过）时，从各条路径传回来的梯度要<b>相加</b>。</div>
+<div class="viz" id="viz-bwd">
+  <p class="viz-title">反向：梯度一节一节往回传</p>
+  <p class="viz-hint">和上一节是同一张图。橙色数字是“损失对这个量的梯度”，箭头上是这一步乘的局部导数。</p>
+</div>
+<p>注意 b 这一步：b 是一个标量，在前向时被广播给了两个样本，相当于用了两次，所以它的梯度是两份之和 −5.8 + (−8.7) = −14.5。w 也一样：<span class="math">dL/dw = Σ (dL/du)·x = −5.8×1 + (−8.7)×2 = −23.2</span>。<code>autograd_graph.py</code> 用手推公式核对过，两者完全一致。</p>
+<details class="deep"><summary>一个变量用两次，梯度为什么是相加</summary><div class="body">
+<p>看 <span class="math">f = a·a + a</span>。a 沿三条路径影响 f：乘法的左边、乘法的右边、加法。把 a 推一下 Δ，三条路径各自带来 aΔ、aΔ、Δ 的变化，总变化是三者之和 (2a + 1)Δ，所以 <span class="math">df/da = 2a + 1</span>，a = 3 时为 7。<code>autograd_graph.py</code> 的最后一行验证了这一点。网络里同一个参数被很多样本、很多位置共用（比如卷积核、词嵌入），梯度全都是这样加起来的。</p>
+</div></details>
+</section>
+
+<section class="sec">
+<h2>叶子张量与 requires_grad</h2>
+<div class="key">由用户直接创建的张量叫<b>叶子</b>（leaf），比如参数 w、b 和数据 x、y；由运算得到的叫非叶子。<code>backward()</code> 只把梯度存进 <b>requires_grad=True 的叶子</b>的 <code>.grad</code> 里。中间结果的梯度用完就丢，以节省内存。</div>
+<table>
+  <thead><tr><th>张量</th><th>怎么来的</th><th>requires_grad</th><th>is_leaf</th><th>backward 后的 .grad</th></tr></thead>
+  <tbody>
+    <tr><td><code>w</code>、<code>b</code></td><td>用户创建，指定 requires_grad=True</td><td>True</td><td>True</td><td><b>有</b>：−23.2、−14.5</td></tr>
+    <tr><td><code>x</code>、<code>y</code></td><td>用户创建的数据</td><td>False</td><td>True</td><td>None：不需要梯度</td></tr>
+    <tr><td><code>u</code>、<code>z</code>、<code>r</code>、<code>s</code>、<code>L</code></td><td>由运算得到</td><td>True（自动继承）</td><td>False</td><td>None：用完即丢（想看先调 <code>r.retain_grad()</code>）</td></tr>
+  </tbody>
+</table>
+<p>规则很简单：只要某个输入需要梯度，结果就需要梯度。所以只要在参数上设 <code>requires_grad=True</code>，整条计算链都会被记录。到了下一阶段，<code>nn.Module</code> 会自动把模型的所有参数都设成需要梯度，你几乎不用手动写这个参数。</p>
+<div class="warn">对需要梯度的叶子张量做原地修改（如 <code>w -= lr * w.grad</code>）会报错 “a leaf Variable that requires grad is being used in an in-place operation”。更新参数要放在 <code>with torch.no_grad():</code> 里（第 6 节），优化器内部就是这样做的。</div>
+</section>
+
+<section class="sec">
+<h2>梯度累加与清零</h2>
+<div class="key"><code>backward()</code> 不会覆盖 <code>.grad</code>，而是把新算出的梯度<b>加</b>到原有的值上。这是故意的设计：同一个参数从多条路径得到的梯度要相加，多个小批次的梯度也可以先累加再一起更新。代价是：每次更新之后必须<b>清零</b>，否则下一步用的是历史梯度之和。</div>
+<pre data-lang="out" data-title="grad_pitfalls.py：w 不变，连续调用三次 backward">
+第 1 次 backward 后 w.grad = -73.40
+第 2 次 backward 后 w.grad = -146.80
+第 3 次 backward 后 w.grad = -220.20
+</pre>
+<div class="viz" id="viz-accum">
+  <p class="viz-title">第 1 章的训练，忘了清零会怎样</p>
+  <p class="viz-hint">同样的数据、学习率 0.01、训练 100 步。唯一的区别是每步更新后有没有清掉梯度。数据来自 grad_pitfalls.py 的实际运行。</p>
+</div>
+<p>每步清零时，损失平稳下降，100 步后到 2.035。忘了清零时，每一步用的是“到目前为止所有梯度之和”：参数冲过最低点后，累积的梯度还要过好几步才能把方向扭回来，于是在谷底两侧来回摆，损失在 0.5 到 238 之间周期性振荡，永远停不下来，就像一个没有摩擦的钟摆。</p>
+<div class="note" data-label="伏笔">把历史梯度累加起来、但每步乘一个小于 1 的系数让它逐渐“衰减”，就是阶段 02 第 2 章要讲的<b>动量</b>（momentum）。有了衰减，这个钟摆就有了摩擦，在很多问题上反而比普通梯度下降收敛得更快。</div>
+<p>清零有两种写法：<code>w.grad = None</code>（直接扔掉）或 <code>w.grad.zero_()</code>（原地填 0）。下一阶段用优化器后，统一写成 <code>optimizer.zero_grad()</code>，它默认就是设为 None。</p>
+</section>
+
+<section class="sec">
+<h2>关闭追踪：no_grad 与 detach</h2>
+<div class="key">有些计算不需要求梯度：更新参数、在验证集上评估、部署推理。放在 <code>with torch.no_grad():</code> 里，PyTorch 就不建图，省内存也更快。<code>x.detach()</code> 则返回一个和 x 共享数据、但<b>从图上剪下来</b>的张量：梯度不会穿过它，它在反向时被当作常数。</div>
+<div class="viz" id="viz-detach">
+  <p class="viz-title">同一个计算，三种追踪方式</p>
+  <p class="viz-hint">w = 2，h = 3w = 6，out = h × h。切换模式，看图里记下了什么、梯度能流到哪里。</p>
+</div>
+<pre data-lang="out" data-title="grad_pitfalls.py 的输出（节选）">
+no_grad 里算出的 p.requires_grad = False | grad_fn = None
+out = h * h.detach()，dout/dw = 18.0 （不剪断应为 2·h·3 = 36）
+</pre>
+<table>
+  <thead><tr><th>场景</th><th>写法</th><th>原因</th></tr></thead>
+  <tbody>
+    <tr><td>手动更新参数</td><td><code>with torch.no_grad(): w -= lr * w.grad</code></td><td>更新本身不该被记进图里</td></tr>
+    <tr><td>验证、推理</td><td><code>with torch.no_grad():</code> 或 <code>torch.inference_mode()</code></td><td>不需要反向，省掉保存中间值的内存</td></tr>
+    <tr><td>记录损失</td><td><code>total += loss.item()</code></td><td>直接累加 loss 张量会把每一步的计算图都留在内存里</td></tr>
+    <tr><td>转成 NumPy、画图</td><td><code>t.detach().cpu().numpy()</code></td><td>需要梯度的张量不能直接转 NumPy</td></tr>
+    <tr><td>让一部分不参与训练</td><td><code>target = net2(x).detach()</code></td><td>把它当作固定的目标值（强化学习、蒸馏里常见）</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2>动手：用 autograd 重写第 1 章</h2>
+<div class="key">把第 1 章手推梯度的版本和 autograd 版本放在一起对照：模型、损失、更新规则一模一样，变的只有两处：用张量一次算完 8 个样本，以及梯度由 <code>loss.backward()</code> 算出。两份代码的输出逐位相同。</div>
+<div class="code-pair">
+<pre data-lang="py" data-title="fit_line_by_hand.py：手推梯度">
+def grad(w, b):
+    gw = sum(2 * (predict(w, b, x) - y) * x
+             for x, y in zip(xs, ys)) / n
+    gb = sum(2 * (predict(w, b, x) - y)
+             for x, y in zip(xs, ys)) / n
+    return gw, gb
+
+w, b = 0.0, 0.0
+for step in range(101):
+    gw, gb = grad(w, b)
+    w -= lr * gw
+    b -= lr * gb
+</pre>
+<pre data-lang="py" data-title="fit_line_torch.py：autograd">
+w = torch.zeros((), requires_grad=True)
+b = torch.zeros((), requires_grad=True)
+
+for step in range(101):
+    pred = w * x + b               # 前向：建图
+    loss = ((pred - y) ** 2).mean()
+    loss.backward()                # 反向：填好 w.grad、b.grad
+    with torch.no_grad():          # 更新：不记录
+        w -= lr * w.grad
+        b -= lr * b.grad
+    w.grad = None                  # 清零
+    b.grad = None
+</pre>
+</div>
+<pre data-lang="out" data-title="两个版本的输出相同">
+step   0  w= 0.000  b= 0.000  loss= 230.516
+step  20  w= 4.568  b= 4.187  loss=   1.121
+step  40  w= 4.185  b= 5.213  loss=   0.506
+step  60  w= 4.006  b= 5.695  loss=   0.370
+step  80  w= 3.922  b= 5.922  loss=   0.340
+step 100  w= 3.882  b= 6.028  loss=   0.333
+学到的规律：运费 ≈ 6.03 + 3.88 × 重量
+</pre>
+<p>右边这个循环，就是所有 PyTorch 训练代码的骨架：<b>前向 → 算损失 → 反向 → 更新 → 清零</b>。阶段 02 会把其中几块换成标准部件：模型写成 <code>nn.Module</code>，损失用 <code>nn.MSELoss</code>，“更新 + 清零”交给 <code>optimizer.step()</code> 和 <code>optimizer.zero_grad()</code>，数据由 <code>DataLoader</code> 分批送进来。骨架本身不会再变。</p>
+<table>
+  <thead><tr><th>这一步</th><th>本章写法</th><th>阶段 02 的写法</th></tr></thead>
+  <tbody>
+    <tr><td>模型</td><td><code>w * x + b</code></td><td><code>model = nn.Linear(1, 1)</code>；<code>model(x)</code></td></tr>
+    <tr><td>损失</td><td><code>((pred - y) ** 2).mean()</code></td><td><code>nn.MSELoss()(pred, y)</code></td></tr>
+    <tr><td>反向</td><td><code>loss.backward()</code></td><td><code>loss.backward()</code>（不变）</td></tr>
+    <tr><td>更新</td><td><code>with torch.no_grad(): w -= lr * w.grad</code></td><td><code>optimizer.step()</code></td></tr>
+    <tr><td>清零</td><td><code>w.grad = None</code></td><td><code>optimizer.zero_grad()</code></td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>链式法则</b>整条链的导数 = 各环局部导数之积；推一下输入，变化逐环放大。</div>
+  <div><b>计算图</b>前向时边算边建；每个结果的 grad_fn 记下运算和输入。</div>
+  <div><b>反向传播</b>从 dL/dL = 1 出发反着乘局部导数；多条路径或广播时梯度相加。</div>
+  <div><b>叶子</b>只有 requires_grad=True 的叶子张量会在 .grad 里留下梯度。</div>
+  <div><b>累加</b>backward 把梯度加到 .grad 上；每次更新后必须清零。</div>
+  <div><b>no_grad / detach</b>前者整段不建图，后者把一个张量从图上剪下来当常数。</div>
+  <div><b>训练骨架</b>前向 → 损失 → 反向 → 更新 → 清零，之后只是把各块换成标准部件。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>f(a) = (3a + 1)²。用链式法则手算 a = 1 时的 df/da，再用 autograd 验证。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>令 u = 3a + 1 = 4，f = u²。df/du = 2u = 8，du/da = 3，所以 df/da = 24。代码：<code>a = torch.tensor(1.0, requires_grad=True); ((3*a + 1)**2).backward(); a.grad</code> 得到 <code>tensor(24.)</code>。</div></details></li>
+  <li><p>下面的代码运行后，<code>x.grad</code>、<code>w.grad</code>、<code>h.grad</code> 分别是什么？<code>x = torch.ones(3); w = torch.tensor(2.0, requires_grad=True); h = w * x; h.sum().backward()</code><span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div><code>x.grad</code> 是 None（x 不需要梯度）；<code>w.grad</code> 是 3.0（w 被广播给 3 个元素，每份梯度 1 × x = 1，相加得 3）；<code>h.grad</code> 是 None（h 不是叶子，并会给出一条警告），要看它得在 backward 前调用 <code>h.retain_grad()</code>。</div></details></li>
+  <li><p>对同一个 loss 连续调用两次 <code>loss.backward()</code>，第二次会报 “Trying to backward through the graph a second time”。为什么 PyTorch 要这样设计？确实需要时怎么办？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>反向传播用完前向保存的中间值（比如 PowBackward0 保存的 r）后，PyTorch 会立刻释放它们，否则大模型的显存会被这些值占满。一般每一步都会重新前向建一张新图，不需要第二次反向。确实需要时用 <code>loss.backward(retain_graph=True)</code> 保留中间值。</div></details></li>
+  <li><p>有人这样记录每个 epoch 的总损失：<code>total = total + loss</code>。训练能跑，但显存一直涨，最后爆掉。原因是什么？怎么改？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div><code>loss</code> 需要梯度，<code>total + loss</code> 的结果也需要梯度，并且通过 grad_fn 引用着每一步的 loss，而每个 loss 又引用着那一步完整的计算图和保存的中间值。所以一个 epoch 里所有步的计算图都没法释放。改成 <code>total += loss.item()</code>（取出 Python 数），或 <code>loss.detach()</code>。</div></details></li>
+  <li><p>autograd 也能求二阶导数。用 <code>torch.autograd.grad(y, x, create_graph=True)</code> 求 f(x) = x³ 在 x = 3 的一阶导，再对结果求导得到二阶导。为什么第一次要加 <code>create_graph=True</code>？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div><code>x = torch.tensor(3.0, requires_grad=True); g, = torch.autograd.grad(x**3, x, create_graph=True)</code> 得到 27（3x²）；<code>g2, = torch.autograd.grad(g, x)</code> 得到 18（6x）。默认情况下，反向传播本身不建图，得到的梯度是一个“常数”，无法再对它求导；<code>create_graph=True</code> 让反向计算的每一步也被记录下来，梯度就成了 x 的函数。一些优化方法和物理约束网络会用到这一点。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/autograd_graph.py">autograd_graph.py</a> <span class="muted">— 打印每一步的 grad_fn 和反向路线，手推核对 dL/dw、dL/db，验证“用两次梯度相加”</span></li>
+  <li><a href="代码示例/grad_pitfalls.py">grad_pitfalls.py</a> <span class="muted">— 梯度累加、忘了清零的训练、no_grad 与 detach</span></li>
+  <li><a href="代码示例/fit_line_by_hand.py">fit_line_by_hand.py</a> · <a href="代码示例/fit_line_torch.py">fit_line_torch.py</a> <span class="muted">— 第 1 章的两个版本，第 7 节的对照</span></li>
+  <li><a href="https://pytorch.org/tutorials/beginner/blitz/autograd_tutorial.html" target="_blank" rel="noopener">PyTorch 教程：A Gentle Introduction to torch.autograd</a> · <a href="https://pytorch.org/docs/stable/notes/autograd.html" target="_blank" rel="noopener">Autograd mechanics</a></li>
+  <li><a href="https://www.youtube.com/watch?v=VMj-3S1tku0" target="_blank" rel="noopener">Andrej Karpathy：从零写 micrograd</a> <span class="muted">— 用一百来行 Python 实现一个自动微分引擎，强烈推荐</span></li>
+  <li><a href="../../数学知识/02-微积分/index.html">数学知识 · 微积分</a> <span class="muted">— 导数、偏导数与链式法则</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script src="../assets/pt.js"></script>
+<script>
+V.ready(function () {
+  const top0 = row => { row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0"; return row; };
+  const f3 = v => (+v.toFixed(3)).toString().replace("-", "−");
+
+  V.chapterMap("#map", { w: 860, h: 300,
+    groups: [{ x: 8, y: 10, w: 260, h: 280, label: "原理" }, { x: 280, y: 10, w: 340, h: 280, label: "使用规则" }, { x: 632, y: 10, w: 220, h: 280, label: "动手" }],
+    nodes: [
+      { s: 1, x: 138, y: 64, t: "链式法则", w: 170 },
+      { s: 2, x: 138, y: 150, t: "计算图", w: 170, cls: "accent" },
+      { s: 3, x: 138, y: 236, t: "反向传播", w: 170, cls: "accent" },
+      { s: 4, x: 450, y: 64, t: "叶子与 requires_grad", w: 200 },
+      { s: 5, x: 450, y: 150, t: "梯度累加与清零", w: 200 },
+      { s: 6, x: 450, y: 236, t: "no_grad 与 detach", w: 200 },
+      { s: 7, x: 742, y: 150, t: "重写第 1 章", w: 170 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 2, b: 4, dash: true }, { a: 3, b: 5, dash: true }, { a: 3, b: 6, dash: true }, { a: 4, b: 7 }, { a: 5, b: 7 }, { a: 6, b: 7 }]
+  });
+
+  /* 3.1 链式法则 */
+  (function () {
+    const host = V.$("#viz-chain");
+    const row = top0(V.controls(host));
+    let w = 1, nudged = false;
+    V.slider(row, "w", 0, 10, w, 0.1, v => { w = +v; nudged = false; draw(); }, v => (+v).toFixed(1));
+    const btn = V.button(row, "推一下 w（+0.01）", () => { nudged = !nudged; btn.textContent = nudged ? "撤销" : "推一下 w（+0.01）"; draw(); }, "primary");
+    const svg = V.svg(host, 940, 260), out = V.stepText(host);
+    const X = 2, Y = 13.7, D = 0.01;
+    function draw() {
+      if (!nudged) btn.textContent = "推一下 w（+0.01）";
+      V.clear(svg); const g = V.g(svg);
+      const p = X * w, r = p - Y, L = r * r;
+      const p2 = X * (w + D), r2 = p2 - Y, L2 = r2 * r2;
+      const cols = [
+        { x: 30, name: "w", v: w, v2: w + D, d: D },
+        { x: 280, name: "p = 2w", v: p, v2: p2, d: p2 - p, note: "预测的运费" },
+        { x: 530, name: "r = p − 13.7", v: r, v2: r2, d: r2 - r, note: "误差" },
+        { x: 780, name: "L = r²", v: L, v2: L2, d: L2 - L, note: "损失" }
+      ];
+      const ops = [["× 2", "dp/dw = 2"], ["− 13.7", "dr/dp = 1"], ["平方", `dL/dr = 2r = ${f3(2 * r)}`]];
+      cols.forEach((c, i) => {
+        V.box(g, c.x, 40, 130, 60, { label: c.name, sub: f3(c.v), cls: i === 0 ? "info" : i === 3 ? "accent" : "", subCls: "mono" });
+        if (c.note) V.text(g, c.x + 65, 26, c.note, "xs mute");
+        if (nudged) {
+          V.text(g, c.x + 65, 124, `→ ${f3(c.v2)}`, "sm mono");
+          V.rect(g, c.x + 10, 140, 110, 30, "hl", 6);
+          V.text(g, c.x + 65, 155, `Δ ${c.d >= 0 ? "+" : ""}${f3(c.d)}`, "sm b mono");
+        }
+        if (i < 3) {
+          V.arrow(g, c.x + 134, 70, cols[i + 1].x - 4, 70, { label: ops[i][0], ly: -10 });
+          V.text(g, (c.x + 130 + cols[i + 1].x) / 2, 92, ops[i][1], "xs mute");
+          if (nudged) V.text(g, (c.x + 130 + cols[i + 1].x) / 2, 155, `× ${i === 2 ? f3(2 * r) : i === 0 ? 2 : 1}`, "sm b hl");
+        }
+      });
+      const grad = 2 * 1 * 2 * r;
+      V.text(g, 470, 210, `dL/dw = dp/dw × dr/dp × dL/dr = 2 × 1 × ${f3(2 * r)} = ${f3(grad)}`, "b mono");
+      V.text(g, 470, 238, nudged ? `预测：ΔL ≈ ${f3(grad)} × 0.01 = ${f3(grad * D)}；实际 ΔL = ${f3(L2 - L)}，几乎一样。` : "点“推一下”，看 0.01 的变化怎样一环一环被放大。", "sm " + (nudged ? "" : "mute"));
+      out.innerHTML = r < 0 ? `w = ${w.toFixed(1)} 时预测偏低（r = ${f3(r)} < 0），梯度为负：增大 w 会让损失<b>减小</b>，梯度下降就会把 w 往大调。`
+        : r > 0 ? `w = ${w.toFixed(1)} 时预测偏高（r = ${f3(r)} > 0），梯度为正：应该减小 w。`
+        : "预测恰好等于真实值，梯度为 0。";
+    }
+    draw();
+  })();
+
+  /* 3.2 / 3.3 计算图 */
+  const N = {
+    w: { x: 20, y: 24, w: 124, label: "w（参数）", val: "2.0", leaf: 1, rg: 1 },
+    x: { x: 20, y: 226, w: 124, label: "x（数据）", val: "[1, 2]", leaf: 1 },
+    u: { x: 172, y: 124, label: "u = w · x", val: "[2, 4]", fn: "MulBackward0", grad: "[−5.8, −8.7]" },
+    b: { x: 350, y: 12, w: 124, label: "b（参数）", val: "1.0", leaf: 1, rg: 1 },
+    z: { x: 348, y: 124, label: "z = u + b", val: "[3, 5]", fn: "AddBackward0", grad: "[−5.8, −8.7]" },
+    y: { x: 526, y: 226, w: 124, label: "y（标签）", val: "[8.8, 13.7]", leaf: 1 },
+    r: { x: 524, y: 124, label: "r = z − y", val: "[−5.8, −8.7]", fn: "SubBackward0", grad: "[−5.8, −8.7]" },
+    s: { x: 700, y: 124, label: "s = r²", val: "[33.64, 75.69]", fn: "PowBackward0", grad: "[0.5, 0.5]" },
+    L: { x: 876, y: 124, w: 100, label: "L = mean(s)", val: "54.665", fn: "MeanBackward0", grad: "1" }
+  };
+  N.w.grad = "−23.2"; N.b.grad = "−14.5";
+  Object.values(N).forEach(n => { n.w = n.w || 128; n.h = 54; });
+  const HALO = { style: "paint-order:stroke;stroke:var(--surface);stroke-width:5px;stroke-linejoin:round" };
+  const E = [["w", "u"], ["x", "u"], ["u", "z"], ["b", "z"], ["z", "r"], ["y", "r"], ["r", "s"], ["s", "L"]];
+  const LOCAL = { "s-L": "× 1/2", "r-s": "× 2r", "z-r": "× 1", "u-z": "× 1", "b-z": "求和", "w-u": "× x 再求和" };
+  function port(a, b) { // a → b 的连线端点
+    const A = N[a], B = N[b];
+    const ac = [A.x + A.w / 2, A.y + A.h / 2], bc = [B.x + B.w / 2, B.y + B.h / 2];
+    if (Math.abs(A.y - B.y) < 20) return [A.x + A.w + 2, ac[1], B.x - 4, bc[1]];
+    if (A.y < B.y) return [ac[0] + (A.x < B.x - 60 ? 30 : 0), A.y + A.h + 2, bc[0] - (A.x < B.x - 60 ? 30 : 0), B.y - 4];
+    return [ac[0] + (A.x < B.x - 60 ? 30 : 0), A.y - 2, bc[0] - (A.x < B.x - 60 ? 30 : 0), B.y + B.h + 4];
+  }
+  function drawGraph(g, shown, grads, cur) {
+    E.forEach(([a, b]) => {
+      if (!shown.has(a) || !shown.has(b)) return;
+      const [x1, y1, x2, y2] = port(a, b);
+      if (grads && grads.has(a) && grads.has(b) && LOCAL[a + "-" + b]) {
+        V.arrow(g, x2, y2, x1, y1, { cls: "hl" });
+        const horiz = Math.abs(y1 - y2) < 5;
+        V.text(g, (x1 + x2) / 2 + (horiz ? 0 : 10), (y1 + y2) / 2 + (horiz ? -10 : 0), LOCAL[a + "-" + b], "xs b hl", horiz ? "middle" : "start", HALO);
+      } else V.arrow(g, x1, y1, x2, y2, { cls: grads ? "dim" : "" });
+    });
+    Object.entries(N).forEach(([k, n]) => {
+      if (!shown.has(k)) { V.rect(g, n.x, n.y, n.w, n.h, "ghost", 8); return; }
+      const cls = k === cur ? "hl" : n.leaf ? (n.rg ? "info" : "") : "fill";
+      V.box(g, n.x, n.y, n.w, n.h, { label: n.label, sub: n.val, cls, subCls: "sm mono" });
+      // 叶子的注释写在框右侧，运算结果的写在框下方；文字带底色描边，压在连线上也清楚
+      const tx = n.leaf ? n.x + n.w + 8 : n.x + n.w / 2, ty = n.leaf ? n.y + n.h / 2 : n.y + n.h + 15, an = n.leaf ? "start" : "middle";
+      if (!grads) {
+        if (n.fn) V.text(g, tx, ty, n.fn, "xs mono mute", an, HALO);
+        else if (n.rg) V.text(g, tx, ty, "requires_grad=True", "xs mono mute", an, HALO);
+      } else if (grads.has(k)) {
+        if (n.leaf && !n.rg) V.text(g, tx, ty, "不需要梯度，跳过", "xs mute", an, HALO);
+        else V.text(g, tx, ty, (n.leaf ? ".grad = " : "梯度 ") + n.grad, "sm b mono hl", an, HALO);
+      }
+    });
+  }
+  (function () {
+    const host = V.$("#viz-fwd");
+    const svg = V.svg(host, 980, 300);
+    const order = [["w", "x", "b", "y"], ["u"], ["z"], ["r"], ["s"], ["L"]];
+    const T = [
+      "开始时只有四个叶子张量：参数 w、b 设了 requires_grad=True（蓝色），数据 x、y 没有。虚线框是还没算出来的结果。",
+      "u = w · x = [2, 4]。因为 w 需要梯度，u 也需要；PyTorch 给 u 挂上 grad_fn = MulBackward0，并保存 x 的值（反向时 du/dw = x 要用到）。",
+      "z = u + b = [3, 5]。标量 b 被广播给两个样本。grad_fn = AddBackward0。",
+      "r = z − y = [−5.8, −8.7]，两个样本各自的误差。y 不需要梯度，它只是参与计算的常数。",
+      "s = r² = [33.64, 75.69]。PowBackward0 保存了 r，因为平方的局部导数 2r 要用到它。",
+      "L = mean(s) = 54.665。前向结束。从 L 的 grad_fn 出发，沿着记录能一路回到 w 和 b：这就是计算图。"
+    ];
+    V.stepper(host, { steps: T.map((text, i) => ({ i, text })), auto: 1600, render(st) {
+      V.clear(svg); const g = V.g(svg);
+      const shown = new Set(order.slice(0, st.i + 1).flat());
+      drawGraph(g, shown, null, st.i ? order[st.i][0] : null);
+    } });
+  })();
+  (function () {
+    const host = V.$("#viz-bwd");
+    const svg = V.svg(host, 980, 300);
+    const order = [["L"], ["s"], ["r"], ["z", "y"], ["u", "b"], ["w", "x"]];
+    const T = [
+      "从 L 出发：L 对自己的梯度是 1。",
+      "L = (s₁ + s₂) / 2，所以 dL/ds = [0.5, 0.5]：每个样本的平方误差对损失的贡献各占一半。",
+      "s = r²，局部导数 2r。dL/dr = 0.5 × 2 × [−5.8, −8.7] = [−5.8, −8.7]。",
+      "z − y 对 z 的局部导数是 1，梯度原样传给 z。y 不需要梯度，这条路不用算。",
+      "加法把梯度原样传给两个输入：u 得到 [−5.8, −8.7]。b 在前向时被广播给了两个样本，两份梯度要加起来：−5.8 + (−8.7) = −14.5，存进 b.grad。",
+      "乘法的局部导数是另一个输入：dL/dw = Σ (dL/du) · x = −5.8 × 1 + (−8.7) × 2 = −23.2，存进 w.grad。x 不需要梯度，跳过。反向结束，中间结果的梯度随即被释放。"
+    ];
+    V.stepper(host, { steps: T.map((text, i) => ({ i, text })), auto: 1800, render(st) {
+      V.clear(svg); const g = V.g(svg);
+      const grads = new Set(order.slice(0, st.i + 1).flat());
+      drawGraph(g, new Set(Object.keys(N)), grads, order[st.i][0]);
+    } });
+  })();
+
+  /* 3.5 梯度累加 */
+  (function () {
+    const ok = [230.516, 172.469, 129.278, 97.14, 73.223, 55.424, 42.175, 32.313, 24.969, 19.499, 15.424, 12.386, 10.12, 8.427, 7.162, 6.215, 5.505, 4.971, 4.567, 4.261, 4.028, 3.848, 3.709, 3.6, 3.513, 3.443, 3.386, 3.337, 3.296, 3.26, 3.227, 3.198, 3.171, 3.146, 3.122, 3.099, 3.076, 3.055, 3.033, 3.013, 2.992, 2.972, 2.952, 2.933, 2.913, 2.894, 2.875, 2.856, 2.837, 2.819, 2.8, 2.782, 2.764, 2.746, 2.728, 2.71, 2.693, 2.675, 2.658, 2.641, 2.624, 2.607, 2.59, 2.573, 2.557, 2.54, 2.524, 2.508, 2.491, 2.475, 2.46, 2.444, 2.428, 2.413, 2.397, 2.382, 2.367, 2.352, 2.337, 2.322, 2.307, 2.293, 2.278, 2.264, 2.249, 2.235, 2.221, 2.207, 2.193, 2.18, 2.166, 2.152, 2.139, 2.125, 2.112, 2.099, 2.086, 2.073, 2.06, 2.047, 2.035];
+    const bad = [230.516, 172.469, 87.184, 19.917, 6.346, 53.625, 136.584, 211.099, 237.52, 201.725, 122.619, 42.101, 2.815, 25.509, 98.02, 181.735, 232.095, 222.254, 157.339, 71.728, 10.794, 6.82, 61.854, 146.623, 216.079, 233.319, 189.177, 107.094, 30.672, 0.518, 32.686, 110.152, 191.848, 234.473, 215.48, 145.05, 60.679, 7.274, 13.302, 75.674, 161.384, 225.034, 232.934, 180.994, 96.889, 25.369, 4.489, 45.407, 126.456, 204.649, 238.502, 210.061, 134.437, 51.777, 5.955, 21.268, 89.54, 174.462, 230.875, 228.744, 169.113, 83.549, 17.382, 5.638, 54.442, 137.768, 211.259, 235.783, 198.21, 118.389, 38.606, 1.137, 25.798, 99.425, 182.867, 231.773, 220.141, 154.13, 68.785, 9.429, 7.602, 64.309, 149.487, 217.969, 233.462, 187.822, 105.372, 29.989, 1.803, 35.888, 114.258, 195.411, 236.37, 215.496, 143.979, 59.895, 7.985, 15.898, 79.511, 165.112, 227.304];
+    V.chart("#viz-accum", { w: 860, h: 300,
+      x: { min: 0, max: 100, label: "训练步数", ticks: [0, 20, 40, 60, 80, 100] },
+      y: { min: 0, max: 250, label: "损失", ticks: [0, 50, 100, 150, 200, 250], tipFmt: v => v.toFixed(2) },
+      series: [
+        { name: "每步清零", slot: 1, pts: ok.map((v, i) => [i, v]) },
+        { name: "忘了清零", slot: 2, pts: bad.map((v, i) => [i, v]) }
+      ] });
+  })();
+
+  /* 3.6 no_grad / detach */
+  (function () {
+    const host = V.$("#viz-detach");
+    const row = top0(V.controls(host));
+    let mode = "normal";
+    V.seg(row, [["normal", "正常：out = h * h"], ["detach", "out = h * h.detach()"], ["nograd", "在 no_grad 里计算"]], mode, v => { mode = v; draw(); });
+    const svg = V.svg(host, 860, 250), out = V.stepText(host);
+    function draw() {
+      V.clear(svg); const g = V.g(svg);
+      const ng = mode === "nograd";
+      V.box(g, 30, 90, 130, 56, { label: "w", sub: "2.0", cls: "info", subCls: "sm mono" });
+      V.box(g, 260, 90, 150, 56, { label: "h = 3w", sub: "6.0", cls: ng ? "" : "fill", subCls: "sm mono" });
+      V.box(g, 660, 90, 160, 56, { label: "out = h × h′", sub: "36.0", cls: ng ? "" : "accent", subCls: "sm mono" });
+      V.arrow(g, 164, 118, 256, 118, {});
+      V.text(g, 335, 164, ng ? "grad_fn = None" : "MulBackward0", "xs mono mute");
+      V.text(g, 740, 164, ng ? "grad_fn = None" : "MulBackward0", "xs mono mute");
+      if (mode === "detach") {
+        V.arrow(g, 414, 104, 656, 104, { label: "h", ly: -10 });
+        V.box(g, 460, 176, 150, 50, { label: "h.detach()", sub: "6.0（常数）", cls: "yellow", subCls: "xs" });
+        V.arrow(g, 380, 150, 456, 196, { dash: true });
+        V.text(g, 400, 190, "✂", "lg bad");
+        V.arrow(g, 614, 196, 690, 150, {});
+      } else {
+        V.arrow(g, 414, 104, 656, 104, { label: "h（第一次使用）", ly: -10 });
+        V.arrow(g, 414, 132, 656, 132, { label: "h（第二次使用）", ly: 16 });
+      }
+      if (!ng) {
+        const back = mode === "normal" ? "dout/dh = 6 + 6 = 12" : "dout/dh = 6（只有一条路）";
+        V.arrow(g, 656, 64, 414, 64, { cls: "hl", label: back, ly: -10 });
+        V.arrow(g, 256, 64, 164, 64, { cls: "hl", label: "× 3", ly: -10 });
+        V.text(g, 95, 172, `w.grad = ${mode === "normal" ? 36 : 18}`, "b mono hl");
+      } else V.text(g, 95, 172, "out.backward() 报错", "sm b bad");
+      out.innerHTML = {
+        normal: "h 被用了两次，out 对 h 的梯度是两条路径之和 h + h = 12，再乘 dh/dw = 3，得到 <b>w.grad = 36</b>（即 d(9w²)/dw = 18w）。",
+        detach: "第二个 h 被剪下来当作常数 6，梯度只能沿第一条路径回传：dout/dh = 6，<b>w.grad = 18</b>。前向的数值完全一样，只有反向不同。",
+        nograd: "在 <code>with torch.no_grad():</code> 里，即使 w 需要梯度，也不记录任何运算：h 和 out 的 requires_grad 都是 False、grad_fn 都是 None。调用 <code>out.backward()</code> 报错 <code>element 0 of tensors does not require grad and does not have a grad_fn</code>。"
+      }[mode];
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

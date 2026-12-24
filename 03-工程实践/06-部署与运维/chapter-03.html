@@ -1,0 +1,922 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 3 章 可观测性与可靠性 · 部署与运维 · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="06" data-chapter="3">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">部署与运维 · 第 3 章</p>
+  <h1>可观测性与可靠性</h1>
+  <p class="lead">服务上线以后，你不在它旁边。它慢了、错了、挂了，你要靠它留下的记录才能知道。这一章先从零写日志、指标和追踪三种观测工具，用它们像排查真实故障一样，找出一个让 p99 延迟高出几倍的元凶。然后弄清楚延迟为什么要看分位数而不是平均值，怎样用 SLO 和错误预算定义“够好”，为什么负载接近容量时延迟会突然变陡，过载时怎样保护服务不被拖垮，最后是怎样设计告警、怎样写复盘。延迟、排队和过载的数字都来自本机真实运行的服务。</p>
+  <p class="question"><b>核心问题</b>服务上线以后，怎样知道它好不好？坏了又怎样尽快发现？</p>
+  <div class="chips"><span class="chip">约 90 分钟</span><span class="chip">6 节</span><span class="chip">交互：追踪 · 延迟分布 · 分位数不能平均 · 扇出 · 几个 9 · 错误预算 · 负载与延迟 · 过载 · 重试风暴 · 告警</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>日志、指标与追踪</h2>
+<div class="key">三种观测信号各管一件事。<b>指标</b>是按时间聚合的数字（每秒请求数、错误数、延迟的直方图），便宜，适合画图和告警，告诉你<b>出事了</b>。<b>追踪</b>记录一个请求经过的每一步和每一步的耗时，告诉你<b>慢在哪</b>。<b>日志</b>是一条条带上下文的事件记录，最详细，告诉你<b>为什么</b>。三者用同一个追踪编号串起来。</div>
+<p>obs.py 从零实现了这三种工具，每种只有几十行：结构化日志每行一个 JSON，自动带上当前请求的追踪编号；计数器按标签分组计数；直方图只记每个桶里有几个值；追踪器用一个上下文变量记住“当前在哪个 span 里”，于是嵌套的 span 自动连成一棵树。</p>
+<pre data-lang="py" data-title="obs.py：直方图和追踪器">class Histogram:
+    """固定分桶的直方图：只记每个桶里有几个，不记每个值。"""
+
+    def __init__(self, name, buckets):
+        self.name, self.b = name, list(buckets)
+        self.counts = [0] * (len(self.b) + 1)       # 最后一个桶是 +Inf
+        self.n, self.sum, self.lock = 0, 0.0, threading.Lock()
+
+    def observe(self, v):
+        i = next((k for k, ub in enumerate(self.b) if v &lt;= ub), len(self.b))
+        with self.lock:
+            self.counts[i] += 1
+            self.n += 1
+            self.sum += v
+
+    def quantile(self, q):
+        """和 Prometheus 的 histogram_quantile 一样：在所在的桶里线性插值。"""
+        rank, seen = q * self.n, 0
+        for i, c in enumerate(self.counts):
+            if seen + c &gt;= rank and c:
+                lo = self.b[i - 1] if i else 0.0
+                if i == len(self.b):
+                    return lo                         # 落在 +Inf 桶，只能报下界
+                return lo + (self.b[i] - lo) * (rank - seen) / c
+            seen += c
+        return float("nan")
+
+class Tracer:
+    """追踪：一个请求是一棵 span 树，每个 span 记开始、结束和父节点。"""
+
+    def __init__(self):
+        self.spans, self.lock = [], threading.Lock()
+
+    @contextmanager
+    def span(self, name, **attrs):
+        parent = _span.get()
+        sid = next(_ids)
+        s = {"trace": parent["trace"] if parent else f"{sid:06x}", "id": sid,
+             "parent": parent["id"] if parent else None, "name": name,
+             "start": now_ms(), "end": None, "attrs": attrs}
+        tok = _span.set(s)
+        try:
+            yield s
+        except Exception as e:
+            s["error"] = type(e).__name__
+            raise
+        finally:
+            s["end"] = now_ms()
+            _span.reset(tok)
+            with self.lock:
+                self.spans.append(s)
+
+    def traces(self):
+        by = {}
+        for s in self.spans:
+            by.setdefault(s["trace"], []).append(s)
+        return by</pre>
+<p>service_demo.py 是一个真的小服务：解析请求、校验文本、查缓存、跑模型（numpy 矩阵乘）、把结果写进 SQLite。它依次处理 3000 个请求，50 个普通用户发普通的句子，还有一个叫 bot-7 的客户端偶尔发一句带感叹号的长句子。三种信号全都记下来以后，像排查故障一样一步步看：</p>
+<pre data-lang="py" data-title="service_demo.py：处理一个请求，同时记下三种信号">class Service:
+    def __init__(self, db_path, seed=0):
+        self.db = sqlite3.connect(db_path)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("CREATE TABLE preds(id INTEGER PRIMARY KEY, client, label)")
+        self.cache = {}
+        rng = np.random.default_rng(seed)
+        self.W = [rng.standard_normal((512, 512)).astype(np.float32) / 23
+                  for _ in range(6)]
+        self.log, self.tracer = Log(), Tracer()
+        self.requests = Counter("requests_total")
+        self.latency = Histogram("latency_ms", BUCKETS)
+
+    def model(self, text):
+        x = np.zeros((len(text.split()), 512), np.float32)
+        for i, w in enumerate(text.split()):
+            x[i, zlib.crc32(w.encode()) % 512] = 1.0
+        for W in self.W:
+            x = np.tanh(x @ W)
+        return int(x.sum() &gt; 0)
+
+    def handle(self, body, client):
+        t0, status, text = now_ms(), "ok", ""
+        with self.tracer.span("request", client=client) as root:
+            try:
+                with self.tracer.span("parse"):
+                    text = json.loads(body)["text"]
+                with self.tracer.span("validate"):
+                    if not TEXT_OK.match(text):
+                        text = re.sub(r"[^\w\s]", "", text)
+                with self.tracer.span("cache") as sp:
+                    label = self.cache.get(text)
+                    sp["attrs"]["hit"] = label is not None
+                if label is None:
+                    with self.tracer.span("model"):
+                        label = self.cache[text] = self.model(text)
+                with self.tracer.span("db"):
+                    self.db.execute("INSERT INTO preds(client, label) VALUES(?, ?)",
+                                    (client, label))
+                    self.db.commit()
+            except (json.JSONDecodeError, KeyError) as e:
+                status = "bad_request"
+                self.log("warn", "无法解析请求", client=client,
+                         error=type(e).__name__, body=body[:30])
+            ms = now_ms() - t0
+            root["attrs"]["status"] = status
+            self.requests.inc(route="/predict", status=status)
+            self.latency.observe(ms)
+            self.log("info", "请求完成", client=client, status=status,
+                     ms=round(ms, 2), text=text[:40])
+        return status, ms</pre>
+<pre data-lang="out" data-title="service_demo.py 的输出（第 1–3 部分）">1) 指标：3000 个请求
+   requests_total{route=/predict,status=bad_request} = 31
+   requests_total{route=/predict,status=ok} = 2969
+   latency_ms 直方图（11 个桶）估出的分位数：
+      p50      1.63 ms（按每个请求算的真实值    2.10）
+      p90      3.72 ms（按每个请求算的真实值    2.66）
+      p99     22.50 ms（按每个请求算的真实值   16.11）
+      p99.9   89.29 ms（按每个请求算的真实值   70.72）
+   平均 2.37 ms，72% 的请求比平均值快；
+   p99 是中位数的 7.7 倍
+
+2) 追踪：每一步各花了多少时间
+   步骤          全部请求的平均   最慢 1% 的平均
+   parse              0.011 ms         0.010 ms
+   validate           0.536 ms        49.394 ms
+   cache              0.002 ms         0.005 ms
+   model              1.001 ms         0.206 ms
+   db                 0.781 ms         0.966 ms
+   最慢的一个请求（追踪 003775）：
+      request     ████████████████████████████████████████   74.35 ms
+        parse     █                                           0.01 ms
+        validate  ███████████████████████████████████████    73.33 ms
+        cache                                            █    0.00 ms
+        db                                               █    0.87 ms
+   一个中位数的请求（追踪 003516）：
+      request     ████████████████████████████████████████    2.14 ms
+        parse     █                                           0.01 ms
+        validate  █                                           0.01 ms
+        cache     █                                           0.00 ms
+        model     █████████████████████████                   1.33 ms
+        db                                 ██████████████     0.73 ms
+
+3) 日志：按追踪编号把最慢的 1% 找出来
+   30 个慢请求按客户端数一下：bot-7 30 个
+   {"t_ms": 6144.8, "level": "info", "msg": "请求完成", "trace": "003775",
+    "client": "bot-7", "status": "ok", "ms": 74.27,
+    "text": "i have been waiting forever"}
+   {"t_ms": 1626.1, "level": "info", "msg": "请求完成", "trace": "000dc5",
+    "client": "bot-7", "status": "ok", "ms": 71.33,
+    "text": "please answer my question"}
+   bot-7 一共 39 个请求，最快 11.7 ms；文本都以感叹号结尾
+   校验用的正则 ^(\w+\s?)*$ 遇到不匹配的结尾会回溯，
+   要试的拆分方式随字母数指数增长
+   另外还有 31 条 warn 日志：无法解析请求，例如
+   {"t_ms": 431.1, "level": "warn", "msg": "无法解析请求", "trace": "000297",
+    "client": "user-49", "error": "JSONDecodeError",
+    "body": "{\"text\": \"is please my today m"}</pre>
+<div class="viz" id="viz-trace">
+  <p class="viz-title">追踪</p>
+  <p class="viz-hint">左边是每一步的平均耗时：全部请求和最慢的 1% 分开算。右边是一个请求的瀑布图，每一行是一个 span，横向的位置和长度是它的开始时刻和耗时。切换看最慢的请求和一个中位数的请求。</p>
+</div>
+<p>排查的顺序就是三种信号的分工。指标说：中位数 2 毫秒，p99 却是 16 毫秒，p99.9 更是 71 毫秒，有一小部分请求慢得不正常。追踪说：最慢的 1% 几乎全部时间都花在 validate 这一步，平均 49 毫秒，而全部请求在这一步平均只要 0.5 毫秒。日志说：这 30 个请求全部来自 bot-7，文本都以感叹号结尾。</p>
+<p>元凶是校验文本用的正则 <code>^(\w+\s?)*$</code>。它想检查“文本只由单词和空格组成”，可是 <code>\w+</code> 和外面的 <code>*</code> 嵌套在一起，一个单词可以有很多种拆分方式（“please” 可以是一个 \w+，也可以是 “pl” + “ease”……）。文本能匹配时，第一种拆法就成功了；遇到结尾的感叹号匹配失败时，引擎要把所有拆法都试一遍才能确定失败，次数随字母数指数增长。这叫<b>灾难性回溯</b>，改成 <code>^[\w\s]*$</code> 就没有这个问题。</p>
+<div class="note" data-label="真实的故障">这不是凭空编的例子。2016 年 7 月，Stack Overflow 宕机 34 分钟，原因是一个去掉行首行尾空白的正则遇到了一个含 2 万个连续空白字符的帖子。2019 年 7 月 2 日，Cloudflare 全球的服务中断了约 27 分钟，原因是新上线的一条防火墙规则里有一个会灾难性回溯的正则，把全世界机房的 CPU 都占满了。</div>
+<pre data-lang="out" data-title="service_demo.py 的输出（第 4、5 部分）">4) 代价
+   日志 3,031 行，501 KB，每个请求 171 字节
+   追踪 16,974 个 span，2333 KB，每个请求 796 字节
+   按每秒 1000 个请求算，一天的日志 14 GB，追踪 64 GB
+   请求开始时随机留 1%
+      留下 31 个追踪，最慢 1% 里留下 1/30，出错的留下 0/31
+   请求结束后再决定：慢的、出错的全留，其余留 1%
+      留下 93 个追踪，最慢 1% 里留下 30/30，出错的留下 31/31
+
+5) 标签的基数：同一个计数器，按什么分组
+   路由 × 状态              2 条时间序列
+   再加上客户端              72 条时间序列
+   再加上请求的文本          2939 条时间序列
+   每条时间序列都要单独存、单独算；按文本、用户、请求编号这类
+   取值无穷多的字段分组，序列数跟着请求数涨。这类细节放日志和追踪里</pre>
+<p>观测本身也有成本。这个小服务每个请求要写 171 字节的日志、796 字节的追踪数据，按每秒 1000 个请求算，一天就是几十 GB。所以追踪通常要<b>采样</b>。最简单的是请求开始时随机决定要不要记（头部采样），但最慢的 30 个请求它只留下了 1 个，出错的一个都没留下，偏偏这些才是你要看的。请求结束以后再决定（尾部采样）：慢的、出错的全部留下，其余的随机留 1%，存储量是头部采样的 3 倍，有价值的追踪一个不漏。</p>
+<p>指标的成本取决于<b>标签的基数</b>。每一种标签组合是一条独立的时间序列，要单独存储、单独计算。按“路由 × 状态”分组只有 2 条；再加上客户端是 72 条；如果把请求的文本也当成标签，序列数就和请求数差不多了，监控系统会被压垮。用户编号、请求编号、文本这类取值无穷多的字段，应该放进日志和追踪，而不是指标的标签。</p>
+</section>
+
+<section class="sec">
+<h2>延迟要看分位数</h2>
+<div class="key">延迟的分布几乎总是<b>长尾</b>的：大部分请求很快，少数很慢。平均值被少数慢请求拉高，又掩盖了它们有多慢，两头都不准。要看<b>分位数</b>：p50（中位数）代表典型的体验，p99 代表最差的那 1%。而且分位数<b>不能平均</b>，大规模的系统里，尾部延迟会被<b>扇出</b>放大。</div>
+<p>latency_demo.py 用上一节的服务真实地处理 2 万个请求（bot-7 平时很少出现，但在第 7000 到 8000 个请求之间集中发了一阵），记下每个请求的延迟：</p>
+<pre data-lang="out" data-title="latency_demo.py 的输出（第 1、2 部分）">1) 20000 个请求的延迟（毫秒）
+   平均 2.06   p50 1.98   p90 2.54   p99 12.06   p99.9 47.02   最大 67.0
+   57% 的请求比平均值快；最慢的 1% 占了总时间的 15%
+
+2) 每 1000 个请求算一次 p99
+   12 3 3 3 3 3 3 46 3 3 3 3 3 3 3 3 3 3 3 3
+   这 20 个 p99 的平均 5.70，最大 45.97；
+   把 20000 个请求放在一起算的 p99 是 12.06
+   把 20 个窗口的直方图逐桶相加，再估 p99：13.61
+   分位数不能平均，但直方图可以相加</pre>
+<div class="viz" id="viz-dist">
+  <p class="viz-title">延迟分布</p>
+  <p class="viz-hint">横轴是延迟（对数刻度），每根柱子是落在这个区间的请求数（纵轴也是对数刻度，否则右边的长尾根本看不见）。竖线是平均值和几个分位数。</p>
+</div>
+<p>平均值 2.06 毫秒，看上去和中位数 1.98 毫秒差不多，但它什么也没告诉你：p99 是 12 毫秒，p99.9 是 47 毫秒，最慢的 1% 的请求占了全部处理时间的 15%。如果一个用户一次会话要发 100 个请求，他几乎一定会碰上至少一个 p99 级别的慢请求。</p>
+<div class="viz" id="viz-windows">
+  <p class="viz-title">分位数不能平均</p>
+  <p class="viz-hint">每根柱子是一个窗口（1000 个请求）的 p99。虚线是这 20 个 p99 的平均，实线是把 2 万个请求放在一起算的真实 p99。</p>
+</div>
+<p>监控面板常常每分钟算一个 p99，看一小时的时候就把 60 个 p99 平均一下。这是错的：20 个窗口里只有 2 个窗口的 p99 很高（第 8 个是 bot-7 集中出现的那一段；第 1 个窗口里 bot-7 碰巧来了 11 次，平时一个窗口只有三四次），平均把它们稀释掉了，得到 5.70，真实的 p99 是 12.06，差了一倍多。正确的做法是保存每个窗口的直方图，需要更长的时间段时把直方图逐桶相加，再从合并后的直方图估分位数。这也是 Prometheus 这类系统用直方图而不是直接存分位数的原因。</p>
+<pre data-lang="out" data-title="latency_demo.py 的输出（第 3–5 部分）">3) 扇出：页面同时调 N 个后端，等全部回来
+    N   页面中位数   页面 p99   页面比后端 p99 还慢   理论 1-0.99^N
+     1       1.97      11.84               1.0%           1.0%
+     2       2.21      38.15               2.1%           2.0%
+     5       2.46      41.72               4.7%           4.9%
+    10       2.64      45.98               9.8%           9.6%
+    20       2.85      52.99              17.8%          18.2%
+    50       3.43      57.69              39.7%          39.5%
+   100      16.06      61.95              63.2%          63.4%
+   N 到 100 时，大多数页面都至少碰上一个后端的“百里挑一”
+
+4) 用直方图估分位数
+   第 1 节的 11 个桶误差 p50 -22%  p90 +13%  p99 +13%  p99.9 +5%
+   每桶宽 2 倍（12 个桶）误差 p50 -3%  p90 +43%  p99 -14%  p99.9 +25%
+   每桶宽 1.1 倍（80 个桶）误差 p50 -0%  p90 +1%  p99 -0%  p99.9 +0%
+   桶越细越准，但每个桶都是一个要存的计数；按倍数分桶，
+   相对误差处处差不多
+
+5) 对冲请求：超过 t 毫秒还没回来，就向另一个副本再发一次
+   每个请求在第二个副本上也真的处理一遍，两边的延迟配成对
+   不对冲                p50  1.98  p99  12.06  p99.9  47.02  多发 0.0%
+   t = p90，实测配对     p50  1.98  p99  11.96  p99.9  44.92  多发 10.0%
+   t = p90，假设独立     p50  1.98  p99   3.45  p99.9   5.04  多发 10.0%
+   t = p95，实测配对     p50  1.98  p99  11.96  p99.9  44.92  多发 5.0%
+   t = p95，假设独立     p50  1.98  p99   3.51  p99.9   5.29  多发 5.0%
+   t = p99，实测配对     p50  1.98  p99  12.06  p99.9  47.02  多发 1.0%
+   t = p99，假设独立     p50  1.98  p99  12.06  p99.9  14.36  多发 1.0%
+   在第一个副本上进了最慢 1% 的请求，换个副本还在最慢 1% 里的占 94%：
+   这里的慢主要来自请求本身（bot-7 的文本），换副本也一样慢。
+   对冲只对和副本有关的慢（某台机器卡顿、排队）有效</pre>
+<div class="viz" id="viz-fanout">
+  <p class="viz-title">扇出</p>
+  <p class="viz-hint">一个页面同时调用 N 个后端，要等最慢的那个回来。横轴是 N（对数刻度），曲线是“页面比后端的 p99 还慢”的比例：圆点是从实测的 2 万个延迟里抽样组合出来的，实线是理论值 1 − 0.99<sup>N</sup>。</p>
+</div>
+<p>扇出是大规模系统的尾部延迟问题的根源。搜索引擎的一次查询要问几百台机器，推荐系统要调几十个服务。即使每个后端只有 1% 的请求慢，调 100 个后端的页面，63% 都会被至少一个慢请求拖住：后端的 p99，成了页面的中位数。Google 的 Jeff Dean 和 Luiz Barroso 在《The Tail at Scale》里把这称为“尾部延迟的放大”。</p>
+<p>他们提出的办法之一是<b>对冲请求</b>：等了 p95 那么久还没回来，就向另一个副本再发一份，谁先回来用谁，只多发 5% 的请求。第 5 部分把每个请求在第二个副本上也真的处理了一遍：如果慢是随机的、和副本无关（“假设独立”那几行），对冲能把 p99.9 从 47 毫秒降到 5 毫秒；可是在我们的服务里，94% 的慢请求换个副本照样慢，因为慢的原因是请求本身（bot-7 的文本），对冲几乎没用。用之前先弄清楚慢在哪里，这又回到了上一节。</p>
+<p>第 4 部分说明了直方图的代价：分桶太粗，估出的分位数误差可达几十个百分点。用按倍数增长的桶（每个桶比前一个宽 10%），80 个桶就能把相对误差压到 1% 以内。HdrHistogram、OpenTelemetry 的指数直方图都是这个思路。</p>
+</section>
+
+<section class="sec">
+<h2>SLO 与错误预算</h2>
+<div class="key"><b>SLO</b>（服务水平目标）是对“够好”的明确定义，比如“30 天里 99.9% 的请求成功”。剩下的 0.1% 就是<b>错误预算</b>：可以花在发布新功能的风险上、花在计划内的维护上。预算花得太快，就该放慢发布、优先修稳定性；预算没怎么用，说明可以更大胆一些。100% 不是合理的目标。</div>
+<pre data-lang="out" data-title="slo_demo.py 的输出（第 1 部分）">1) 几个 9
+   可用性    30 天可以坏多久    每周      每天
+   99     %      432.0 分钟    100.8 分钟    864 秒
+   99.5   %      216.0 分钟     50.4 分钟    432 秒
+   99.9   %       43.2 分钟     10.1 分钟     86 秒
+   99.95  %       21.6 分钟      5.0 分钟     43 秒
+   99.99  %        4.3 分钟      1.0 分钟      9 秒</pre>
+<div class="viz" id="viz-nines">
+  <p class="viz-title">几个 9</p>
+  <p class="viz-hint">拖动可用性目标，看一个月、一周、一天里允许坏多久。再看看依赖：如果一个请求要依次经过几个服务，每个服务都有同样的可用性，整体的可用性是多少。</p>
+</div>
+<p>每多一个 9，允许坏的时间就缩短到 1/10。99.99% 意味着一个月只能坏 4.3 分钟，一次人工处理的故障就可能把它用完；要做到这一点，故障必须由系统自动发现、自动恢复。还要注意依赖会叠加：一个请求要依次经过 5 个各有 99.9% 的服务，整体只有约 99.5%。所以 SLO 不能比依赖还高，定目标时要从用户真正需要的出发。</p>
+<p>slo_demo.py 模拟了一个服务 30 天的运行记录：每分钟的请求数有白天和夜里的起伏，失败的请求按每分钟的失败率随机产生。这 30 天里出过四次事，另外还有 12 次一到三分钟就自己好了的小尖峰。数据是模拟的，但预算和告警的算法和真实系统里一样。</p>
+<pre data-lang="out" data-title="slo_demo.py 的输出（第 2、3 部分）">2) SLO 99.9%：30 天共 259,178,992 个请求，错误预算 = 0.1% = 259,179 个失败
+   事故 A（20 分钟，失败率 100.0%）花掉 142,028 个，占预算 54.8%
+   事故 B（3 天，失败率 0.4%）花掉 104,415 个，占预算 40.3%
+   事故 C（2 小时，失败率 5.0%）花掉  15,913 个，占预算  6.1%
+   事故 D（30 分钟，失败率 1.5%）花掉   3,610 个，占预算  1.4%
+   平时的偶发失败和小尖峰     花掉  28,360 个，占预算 10.9%
+   30 天结束时预算超支 14%；实际可用性 99.8864%
+   按事故 B 那样，失败率只有 0.4%，看着不高，三天就花掉了四成预算
+
+3) 燃烧率 = 失败率 / 0.1%：按这个速度，多久把 30 天的预算花光
+   事故 A：燃烧率   1000，43 分钟花光
+   事故 B：燃烧率      4，7 天 12 小时花光
+   事故 C：燃烧率     50，14 小时 24 分钟花光
+   事故 D：燃烧率     15，2 天花光</pre>
+<div class="viz" id="viz-budget">
+  <p class="viz-title">错误预算</p>
+  <p class="viz-hint">上图是每小时的失败率（对数刻度），虚线是 SLO 允许的 0.1%。下图是剩余的错误预算，从 100% 开始往下花。把鼠标移到图上看某一时刻的数值。</p>
+</div>
+<p>两次最大的事故性质完全不同。A 是 20 分钟的完全不可用，花掉了一半多的预算，任何监控都会立刻发现。B 的失败率只有 0.4%，在失败率的图上几乎看不出来，可它持续了 3 天，花掉了四成预算。燃烧率（失败率除以 SLO 允许的失败率）把两者放到了同一把尺子上：A 的燃烧率是 1000，43 分钟就能花光一个月的预算；B 是 4，7 天半花光。慢性问题更难发现，下一节的告警设计主要就是为了抓住这两类问题。</p>
+<p>这 30 天结束时预算超支了 14%。很多团队会事先约定一份<b>错误预算政策</b>：超支时暂停新功能的发布，直到可靠性恢复；这把“要不要放慢”从争论变成了按规则办事。</p>
+</section>
+
+<section class="sec">
+<h2>负载越高，延迟越陡</h2>
+<div class="key">请求来得不均匀，处理时间也不一样，所以即使平均负载低于容量，也会有排队。排队时间大致和 <b>ρ/(1 − ρ)</b> 成正比（ρ 是负载，即利用率）：负载从 50% 到 80%，排队时间变成 4 倍；从 80% 到 95%，又是将近 5 倍。负载超过 100%，队列会无限增长，延迟一直上涨，永远不会稳定。</div>
+<p>queue_lab.py 是一个真的小服务：4 个工作线程从一个队列里取请求，每个请求要占住一个线程平均 10 毫秒（按指数分布随机，相当于在等 GPU 或下游服务）。请求按预定的时刻送进来，延迟从预定到达的时刻算起。load_demo.py 把负载从 10% 一档档加到 95%，每档跑 8 秒，并且和排队论里 M/M/c 模型（泊松到达、指数分布的处理时间、c 个服务台）的公式比较：</p>
+<pre data-lang="py" data-title="load_demo.py：M/M/c 的公式">def erlang_c(c, a):
+    """M/M/c：到达的请求要排队的概率。a = 到达率 / 单个线程的处理率。"""
+    s = sum(a ** k / math.factorial(k) for k in range(c))
+    top = a ** c / math.factorial(c) * c / (c - a)
+    return top / (s + top)
+
+def mmc_quantile(q, c, lam, mu):
+    """M/M/c 的响应时间（排队 + 处理）的分位数，二分法解 P(T &gt; t) = 1 - q。"""
+    pc, th = erlang_c(c, lam / mu), c * mu - lam
+
+    def tail(t):
+        if abs(th - mu) &lt; 1e-9:
+            return ((1 - pc) * math.exp(-mu * t) +
+                    pc * (1 + mu * t) * math.exp(-mu * t))
+        return ((1 - pc) * math.exp(-mu * t) +
+                pc * (th * math.exp(-mu * t) - mu * math.exp(-th * t)) / (th - mu))
+    lo, hi = 0.0, 100 / min(mu, th)
+    for _ in range(100):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if tail(mid) &gt; 1 - q else (lo, mid)
+    return lo</pre>
+<pre data-lang="out" data-title="load_demo.py 的输出（第 1、2 部分）">1) 负载 vs 延迟（毫秒），每档 8 秒
+   目标负载  实际负载  每秒请求  中位数    p99    公式中位数  公式 p99
+      10%        9%        38     6.7    41.9         6.6      44.0
+      30%       32%       125     7.7    46.5         7.2      46.7
+      50%       50%       198     8.3    50.0         8.0      48.3
+      60%       61%       242     9.7    48.0         8.9      50.7
+      70%       71%       283    11.0    63.7        10.4      55.2
+      80%       75%       315    12.0    53.9        11.1      57.8
+      85%       84%       336    14.6    64.2        15.7      80.6
+      90%       86%       345    18.4   113.9        17.6      91.5
+      95%       98%       380    60.3   168.9        80.0     503.4
+   p99：负载 10% → 80% 涨了 12 毫秒，80% → 95% 又涨了 115 毫秒
+   公式假设耗时是指数分布；“实际负载”用每档实测的到达率和耗时算
+
+2) 负载 80%，平均耗时相同，波动不同，每种 12 秒
+   耗时的分布（毫秒）  实际负载  平均耗时  波动  平均排队    p99
+   每个都一样               80%      10.0  0.00       4.8   47.1
+   指数分布                 80%      10.0  0.97       6.7   62.5
+   九成很快，一成很慢       80%      10.0  2.24      10.5   87.0
+   “波动”是耗时的方差除以均值的平方。以指数分布为 1，平均排队之比 0.71 : 1.00 : 1.56
+   排队论的近似公式（排队时间正比于 (1 + 波动) / 2）给出 0.51 : 1.00 : 1.64</pre>
+<div class="viz" id="viz-load">
+  <p class="viz-title">负载与延迟</p>
+  <p class="viz-hint">圆点是实测的中位数和 p99，曲线是 M/M/c 公式的预测（按实测的平均处理时间）。拖动“工作线程数”，看总容量不变时，服务台多一些、每个慢一些，曲线怎样变。</p>
+</div>
+<p>负载在一半以下时，延迟几乎不变：请求来了基本不用排队，延迟就是处理时间本身（指数分布的中位数约是均值的 0.7 倍，所以是 7 毫秒左右）。过了 70%，排队开始明显；到 85% 以后，中位数和 p99 都快速上升。85% 以前，实测和 M/M/c 公式大致吻合。最后一档例外：负载 98% 时，公式说 p99 应该是 500 毫秒左右，实测只有 169 毫秒。这不是公式错了：负载越接近容量，队列要越长的时间才能涨到稳定的长度，8 秒远远不够。压测如果只跑几十秒，接近容量时会严重低估延迟。</p>
+<p>第 2 部分把负载固定在 80%，三种情况用同一串到达时刻，耗时的平均值都正好是 10 毫秒，只有波动不同。波动越大，排队越久：“九成很快、一成很慢”的平均排队是“每个都一样”的两倍多（10.5 对 4.8 毫秒），p99 差了将近一倍。排队论的近似公式说排队时间正比于 (1 + 波动) / 2，预测的比例是 0.51 : 1 : 1.64，实测是 0.71 : 1 : 1.56，方向和大小都对得上，“每个都一样”那一行偏差大一些：排队时间本身起伏很大，12 秒的测量只能看个大概。这也说明了第 1 节那种长尾为什么危险：少数很慢的请求不只是自己慢，它们占住工作线程，后面所有的请求都要多排一会儿队。</p>
+<pre data-lang="out" data-title="load_demo.py 的输出（第 3、4 部分）">3) 110% 的负载持续 8 秒，然后停止
+   第  0.0 秒：系统里有    0 个请求
+   第  2.0 秒：系统里有   86 个请求，这半秒到达的请求平均等 206 毫秒
+   第  4.0 秒：系统里有  180 个请求，这半秒到达的请求平均等 460 毫秒
+   第  6.0 秒：系统里有  319 个请求，这半秒到达的请求平均等 776 毫秒
+   第  8.0 秒：系统里有  393 个请求，这半秒到达的请求平均等 939 毫秒
+   第 8 秒停止发送，又过了 1.0 秒才处理完；
+   超过容量时，队列每秒多出约 40 个，延迟一直涨，不会稳定
+
+4) 服务在第 4 秒卡住 1 秒；三种方式测出的延迟
+   发一个等一个，从发出算     500 个样本  p50   7.4  p99   46.5  超过 100 毫秒的 1
+   发一个等一个，从计划时刻算 500 个样本  p50  13.8  p99  948.6  超过 100 毫秒的 86
+   按计划时刻发，不等         495 个样本  p50   9.6  p99  943.2  超过 100 毫秒的 50
+   第一种只记下了 1 个慢请求：卡住的那一秒里它没有发请求，
+   本该在这一秒发出的 50 个请求根本没被测到</pre>
+<div class="viz" id="viz-queue">
+  <p class="viz-title">超过容量</p>
+  <p class="viz-hint">110% 的负载持续 8 秒。柱子是每个时刻系统里的请求数（排队的加正在处理的），折线是这半秒里到达的请求平均要等多久。</p>
+</div>
+<p>负载超过容量时，没有稳定状态。每秒多来 10% 的请求，队列就每秒多出约 40 个；8 秒后系统里积了 393 个请求，新来的请求要等将近 1 秒，而且只要不停止发送，就会一直涨下去。停止发送以后，又过了 1 秒才把积压处理完。所以容量规划要给平时的负载留出余量，应付突发；真的超过了容量，就要靠下一节的过载保护。</p>
+<div class="warn">第 4 部分是压测工具最常见的错误，叫<b>协调遗漏</b>（coordinated omission）。很多压测工具“发一个、等回复、再发下一个”，服务卡住的时候，它也跟着停下来不发了，于是卡住的那一秒里本该发出的请求根本没被测量，只留下 1 个慢样本。真实的用户不会因为服务卡住就不来了。正确的做法是按计划的时刻发请求，或者至少从计划的时刻开始计算延迟。Gil Tene 的演讲《How NOT to Measure Latency》讲得很透彻。</div>
+</section>
+
+<section class="sec">
+<h2>过载保护</h2>
+<div class="key">请求超过容量时，服务做不完所有的事，问题是<b>先放弃哪些</b>。什么都不放弃，队列越排越长，每个请求都等到客户端超时才做完，全部白做，有效吞吐跌到接近 0。宁可<b>快速拒绝</b>一部分（限制队列长度）、<b>丢掉已经没人等的</b>（检查期限），让剩下的在期限内完成。客户端的<b>重试</b>要退避、加抖动、有预算，否则一次短暂的过载会被放大成长时间的瘫痪。</div>
+<p>overload_demo.py 还用上一节的服务，客户端最多等 300 毫秒。先用 150% 的负载持续 10 秒，比较五种做法：</p>
+<pre data-lang="py" data-title="queue_lab.py：工作线程，带两种保护">class Pool:
+    def __init__(self, c, max_queue=None, deadline=None, lifo=False):
+        self.c, self.max_queue = c, max_queue
+        self.deadline, self.lifo = deadline, lifo
+        self.q, self.cv = collections.deque(), threading.Condition()
+        self.records, self.stop = [], False
+        self.stall_until = 0.0
+        self.threads = [threading.Thread(target=self.worker, daemon=True)
+                        for _ in range(c)]
+        for t in self.threads:
+            t.start()
+
+    def submit(self, t_arr, service, done=None):
+        """t_arr：预定到达的时刻；service：要占用多少秒；
+        done：完成时通知的 Event。"""
+        rec = {"arr": t_arr, "svc": service, "start": None, "end": None,
+               "status": None, "done": done}
+        with self.cv:
+            if self.max_queue is not None and len(self.q) &gt;= self.max_queue:
+                rec["status"], rec["end"] = "rejected", clock()
+                self.records.append(rec)
+                if done:
+                    done.set()
+                return rec
+            self.q.append(rec)
+            self.cv.notify()
+        return rec
+
+    def worker(self):
+        extra = OVERHEAD                  # 这个线程的 sleep 平均会多睡多久
+        while True:
+            with self.cv:
+                while not self.q and not self.stop:
+                    self.cv.wait()
+                if self.stop and not self.q:
+                    return
+                rec = self.q.pop() if self.lifo else self.q.popleft()
+            now = clock()
+            if self.deadline is not None and now - rec["arr"] &gt; self.deadline:
+                rec["status"], rec["end"] = "expired", now     # 客户端早就不等了
+            else:
+                while clock() &lt; self.stall_until:              # 模拟整个服务卡住
+                    time.sleep(0.001)
+                rec["start"] = clock()
+                want = rec["svc"] - extra
+                if want &gt; 0:
+                    time.sleep(want)
+                rec["end"], rec["status"] = clock(), "ok"
+                if want &gt; 0:                  # 按这次实际多睡的量慢慢修正
+                    extra += 0.05 * (rec["end"] - rec["start"] - want - extra)
+            with self.cv:
+                self.records.append(rec)
+            if rec["done"]:
+                rec["done"].set()
+
+    def qlen(self):
+        with self.cv:
+            return len(self.q)
+
+    def drain(self):
+        while True:
+            with self.cv:
+                if not self.q:
+                    break
+            time.sleep(0.01)
+        time.sleep(0.2)
+
+    def close(self):
+        with self.cv:
+            self.stop = True
+            self.cv.notify_all()
+        for t in self.threads:
+            t.join()</pre>
+<pre data-lang="out" data-title="overload_demo.py 的输出（第 1 部分）">1) 每秒 601 个请求（150%），持续 10 秒
+   不设防
+      成功   32 个/秒（p50 185、p99 295 毫秒）  超时白做  5742  拒绝    0  丢掉    0
+      工作线程忙了  60.6 秒，其中白做  57.3 秒（95%）
+   队列最多 40 个，满了就拒绝
+      成功  412 个/秒（p50 100、p99 157 毫秒）  超时白做     0  拒绝 1946  丢掉    0
+      工作线程忙了  40.4 秒，其中白做   0.0 秒（0%）
+   取出时已超时就丢掉
+      成功  158 个/秒（p50 295、p99 300 毫秒）  超时白做  2556  拒绝    0  丢掉 1924
+      工作线程忙了  41.2 秒，其中白做  33.9 秒（82%）
+   两者都用
+      成功  403 个/秒（p50 104、p99 161 毫秒）  超时白做     0  拒绝 2035  丢掉    0
+      工作线程忙了  40.5 秒，其中白做   0.0 秒（0%）
+   后进先出
+      成功  409 个/秒（p50  11、p99  92 毫秒）  超时白做  1973  拒绝    0  丢掉    0
+      工作线程忙了  60.6 秒，其中白做  20.1 秒（33%）</pre>
+<div class="viz" id="viz-protect">
+  <p class="viz-title">过载时先放弃什么</p>
+  <p class="viz-hint">每一行是一种做法，条形是 10 秒里所有请求的去向：在期限内成功（绿）、做完了但客户端早就不等了（橙，白做）、被快速拒绝（灰）、取出时已超时被丢掉（浅灰）。右边是工作线程有多少时间在白做。</p>
+</div>
+<p>不设防时，队列越排越长，很快每个新来的请求都要等 300 毫秒以上才轮到，做完时客户端早就走了：工作线程一直在忙，95% 的时间在白做，每秒只有 32 个请求在期限内成功，不到容量的一成。限制队列长度以后（最多 40 个，排在最后的大约要等 100 毫秒），多出来的请求立刻被拒绝，客户端马上就知道，可以换一台机器或者稍后再试；留下的请求都能在期限内做完，每秒成功 412 个，就是满负荷（比 400 略多一点：停止发送以后，队列里剩下的请求还要做完，计时也有一两个百分点的误差）。只检查期限的效果差得多：取出来时还没超时的请求，大多也已经等了将近 300 毫秒，再做 10 毫秒就超时了，还是白做了八成。后进先出让新来的请求先做，成功的请求中位数只有 11 毫秒，成功数也接近满负荷；可是压在底下的老请求要等到积压清空才轮到，那时早已超时，三分之一的时间浪费在它们身上。</p>
+<p>过载最危险的放大器是<b>重试</b>。请求失败了，客户端立刻重试，服务的负载就从 1 份变成 2 份、4 份。第 2 部分模拟了一个常见的场景：平时负载 80%，第 4 到 6 秒突然翻倍（比如一个热点事件），然后回落：</p>
+<pre data-lang="py" data-title="overload_demo.py：客户端的重试">def storm(cap, retry, prot, seed, dur=16):
+    """平时 0.8 倍容量，第 4 到 6 秒 2 倍。retry：None / "立刻" / "退避"。"""
+    pool, rng = Pool(C, **prot), random.Random(seed)
+    heap, tie, t0 = [], itertools.count(), clock() + 0.05
+    t = t0
+    while t - t0 &lt; dur:                                   # 先排好所有新请求的时刻
+        t += rng.expovariate((2.0 if 4 &lt;= t - t0 &lt; 6 else 0.8) * cap)
+        heapq.heappush(heap, (t, next(tie), "send", 0, None))
+    sent, ok, tokens = [], [], 0.0
+
+    def fail(att, now):
+        nonlocal tokens
+        if retry is None or att &gt;= 3:
+            return
+        if retry == "立刻":
+            heapq.heappush(heap, (now, next(tie), "send", att + 1, None))
+        elif tokens &gt;= 1:                         # 重试预算：攒够一枚才能重试
+            tokens -= 1
+            delay = 0.05 * 2 ** att * rng.uniform(0.5, 1.5)   # 指数退避 + 抖动
+            heapq.heappush(heap, (now + delay, next(tie), "send", att + 1, None))
+
+    while heap:
+        t, _, kind, att, rec = heapq.heappop(heap)
+        wait = t - clock()
+        if wait &gt; 0:
+            time.sleep(wait)
+        if kind == "send":
+            if att == 0:
+                tokens = min(tokens + 0.1, 20)            # 每个新请求攒 0.1 枚
+            rec = pool.submit(t, rng.expovariate(1 / S))
+            sent.append((t - t0, att))
+            if rec["status"] == "rejected":
+                fail(att, t)
+            else:
+                heapq.heappush(heap, (t + TIMEOUT, next(tie), "check", att, rec))
+        else:
+            if rec["status"] == "ok" and rec["end"] - rec["arr"] &lt;= TIMEOUT:
+                ok.append(rec["end"] - t0)
+            else:
+                fail(att, t)                              # 客户端等不及了
+    pool.drain()
+    pool.close()
+    return sent, ok</pre>
+<pre data-lang="out" data-title="overload_demo.py 的输出（第 2 部分）">2) 重试风暴：平时 80%，第 4 到 6 秒 200%，16 秒后停止发新请求
+   A 不重试
+   B 失败立刻重试（最多 3 次）
+   C 立刻重试 + 服务端两种保护
+   D 退避、抖动、预算 + 服务端保护
+   每秒发出的请求（含重试）和每秒在期限内成功的请求：
+   第几秒  A 发出  成功  B 发出  成功  C 发出  成功  D 发出  成功
+        0     340   335     315   311     315   311     322   318
+        1     332   329     340   334     353   353     307   300
+        2     310   312     309   312     316   314     335   342
+        3     322   322     312   318     318   319     337   340
+        4     782   257    1310   170    1953   378     941   414
+        5     797     0    3157     0    1959   407     856   411
+        6     290     0    2228     0     349   343     322   355
+        7     341     0    1228     0     320   321     314   310
+        8     316     0    1337     0     330   328     312   312
+        9     290     0    1363     0     305   305     329   326
+       10     334     0    1389     0     315   308     339   347
+       11     285     0    1467     0     339   334     321   321
+       12     323     9    1364     0     308   315     309   309
+       13     335   410    1291     0     325   326     301   300
+       14     314   323    1300     0     330   327     292   289
+       15     318   328    1311     0     312   319     313   316
+   A 重试 0 次，第 13 秒恢复
+   B 重试 14,418 次，到第 16 秒都没恢复
+   C 重试 2,352 次，第 6 秒恢复
+   D 重试 174 次，第 6 秒恢复
+   “恢复”指每秒成功的请求回到平时的九成</pre>
+<div class="viz" id="viz-storm">
+  <p class="viz-title">重试风暴</p>
+  <p class="viz-hint">选一种客户端和服务端的组合。紫色是每秒发出的请求（含重试），绿色是每秒在期限内成功的请求，阴影是负载翻倍的那两秒。</p>
+</div>
+<p>即使不重试，没有保护的服务也要很久才能恢复：负载翻倍的两秒里积压了几百个请求，负载回落以后，服务又用了 7 秒（到第 13 秒）才恢复，因为积压的请求要一个一个做完，这期间新来的请求都排在它们后面，全部超时。客户端失败了立刻重试，情况就彻底失控：每秒发出的请求涨到三千多个；负载回落以后，重试本身让发出的请求一直保持在容量的三倍以上，到第 16 秒都没有恢复，从第 5 秒起没有一个请求在期限内完成。服务端加上两种保护以后，即使客户端立刻重试，负载一回落服务就恢复了，但多发了 2352 次重试。客户端再加上退避、抖动和重试预算，成功数和只有服务端保护时差不多，重试却只有 174 次，不到后者的十分之一。</p>
+<div class="note" data-label="亚稳态故障">触发因素已经消失，系统却停在坏的状态出不来，这叫<b>亚稳态故障</b>（metastable failure）。重试、缓存失效后的回源、超时设置得比排队时间还短，都能形成这种自我维持的循环。Bronson 等人 2021 年的论文分析了多家大公司的真实案例。共同的教训是：系统在压力下的行为要提前设计，限流、退避、断路器（下游连续失败时暂时不再调用它）要在出事之前就放进去。</div>
+</section>
+
+<section class="sec">
+<h2>告警与复盘</h2>
+<div class="key">好的告警只在<b>需要人立刻处理</b>的时候叫人，而且叫了就是真的有事。按<b>错误预算的燃烧率</b>告警，比按瞬时的错误率告警好得多：快速燃烧（几分钟到一小时就要花掉一大块预算）立刻叫人，慢性燃烧开工单在上班时间处理。故障之后写<b>复盘</b>：不追究个人，找出系统上的原因，落实改进。</div>
+<p>用上一节那 30 天的数据比较几条告警规则。最后两条是 Google SRE 手册推荐的多窗口、多燃烧率规则：长窗口（1 小时、6 小时、3 天）保证燃烧确实持续了一段时间，短窗口（5 分钟、30 分钟、6 小时）保证问题现在还在，恢复以后告警很快停止。</p>
+<pre data-lang="py" data-title="slo_demo.py：五条告警规则">    w = {k: window_rate(req, fail, v) for k, v in
+         {"5m": 5, "30m": 30, "1h": 60, "6h": 360, "3d": 3 * 1440}.items()}
+    e = 1 - SLO
+    rules = {
+        "5 分钟失败率 &gt; 0.1%": w["5m"] &gt; e,
+        "1 小时失败率 &gt; 0.1%": w["1h"] &gt; e,
+        "5 分钟失败率 &gt; 1%": w["5m"] &gt; 0.01,
+        "多窗口燃烧率（呼人）": ((w["1h"] &gt; 14.4 * e) &amp; (w["5m"] &gt; 14.4 * e)) |
+                               ((w["6h"] &gt; 6 * e) &amp; (w["30m"] &gt; 6 * e)),
+        "多窗口燃烧率（工单）": (w["3d"] &gt; 1 * e) &amp; (w["6h"] &gt; 1 * e),
+    }</pre>
+<pre data-lang="out" data-title="slo_demo.py 的输出（第 4 部分）">4) 告警规则：响了几次、几次是真的、多久才发现
+   5 分钟失败率 &gt; 0.1%：响了 16 次，误报 12 次，累计响了 3 天 4 小时 16 分钟
+      A 第 1 分钟（已花 2.7%）    B 第 2 分钟（已花 0.0%）
+      C 第 1 分钟（已花 0.0%）    D 第 1 分钟（已花 0.0%）
+   1 小时失败率 &gt; 0.1%：响了 13 次，误报 9 次，累计响了 3 天 13 小时 56 分钟
+      A 第 1 分钟（已花 2.7%）    B 第 14 分钟（已花 0.2%）
+      C 第 2 分钟（已花 0.1%）    D 第 4 分钟（已花 0.2%）
+   5 分钟失败率 &gt; 1%：响了 14 次，误报 11 次，累计响了 3 小时 42 分钟
+      A 第 1 分钟（已花 2.7%）    C 第 2 分钟（已花 0.1%）
+      D 第 4 分钟（已花 0.2%）    B 没有告警
+   多窗口燃烧率（呼人）：响了 2 次，误报 0 次，累计响了 2 小时 59 分钟
+      A 第 1 分钟（已花 2.7%）    C 第 17 分钟（已花 0.8%）
+      B、D 没有告警
+   多窗口燃烧率（工单）：响了 2 次，误报 0 次，累计响了 2 天 16 小时 36 分钟
+      A 第 4 分钟（已花 10.8%）    B 第 18 小时 24 分钟（已花 9.0%）
+      C、D 没有告警
+   “第几分钟”从出事那一分钟算起；“已花”是告警那一刻这次事故已经花掉的预算
+   呼人：半夜也要有人立刻处理；工单：上班时间处理就行</pre>
+<div class="viz" id="viz-alerts">
+  <p class="viz-title">告警</p>
+  <p class="viz-hint">横轴是 30 天。阴影是四次事故（A–D），三角是自己会好的小尖峰。每一行是一条规则，色块是它响着的时段：落在事故里的是真告警（橙），其余是误报（红）。把鼠标移到色块上看详情。</p>
+</div>
+<p>按失败率阈值告警的三条规则，各响了 13 到 16 次，其中七八成是误报：那 12 个一到三分钟就自己好了的小尖峰，每个都可能把人叫醒一次。值班的人被叫醒十次有八次是白跑，很快就会开始忽略告警，等真的出事时反应就慢了。“5 分钟失败率 &gt; 1%”提高了门槛，误报却几乎没减少（小尖峰的失败率有 2% 到 6%），反而漏掉了慢性的事故 B。</p>
+<p>燃烧率规则一次误报都没有。呼人的规则抓到了 A（第 1 分钟）和 C（第 17 分钟，这时只花掉了 0.8% 的预算），没有为 D 叫人：D 一共只花掉 1.4% 的预算，半夜叫醒人不值得。工单规则抓到了慢性的 B，虽然要等 18 个小时，但 B 一共要花 3 天、四成的预算，18 小时后开始处理还来得及。这正是按预算设计告警的意义：<b>告警的紧急程度，取决于它威胁到多少预算</b>，而不是某个瞬时的数字有多吓人。</p>
+<h3>复盘</h3>
+<p>故障处理完以后，要写一份复盘（postmortem）。它的目的不是追究谁犯了错，而是找出让错误能够造成故障的<b>系统上的原因</b>：如果一个人按错一个键就能让服务宕机，问题在于系统允许按错一个键就宕机。所以复盘要<b>对事不对人</b>（blameless），否则下一次大家会倾向于隐瞒，真正的原因就永远找不到了。一份复盘通常包括：</p>
+<table>
+<thead><tr><th>部分</th><th>写什么</th><th>以第 1 节的慢请求为例</th></tr></thead>
+<tbody>
+<tr><td>摘要</td><td>一两句话：发生了什么，影响多大</td><td>一个客户端的特定输入让校验步骤耗时增加上百倍，p99 延迟升到中位数的 8 倍</td></tr>
+<tr><td>影响</td><td>多少用户、多长时间、花掉多少错误预算</td><td>约 1.3% 的请求变慢，没有请求失败；延迟 SLO 的预算消耗（按实际的 SLO 计算）</td></tr>
+<tr><td>时间线</td><td>按时间顺序：何时开始、何时发现、谁做了什么、何时恢复</td><td>从监控和日志里按时间整理；特别记下“开始”和“发现”之间隔了多久</td></tr>
+<tr><td>根本原因</td><td>一直问“为什么”，直到找到系统上的原因</td><td>正则嵌套量词导致灾难性回溯；为什么能上线：测试里没有不匹配的长输入</td></tr>
+<tr><td>做得好的、做得不好的</td><td>检测、定位、恢复各环节</td><td>追踪立刻定位到 validate；但没有按客户端拆分的延迟告警</td></tr>
+<tr><td>行动项</td><td>具体的改进，每一项有负责人和期限</td><td>改写正则；给校验加输入长度上限和超时；测试里加入对抗性输入；静态检查危险的正则</td></tr>
+</tbody>
+</table>
+<div class="tip">复盘最有价值的部分是行动项，最容易被忘掉的也是它。行动项要可以验证（“给校验加 10 毫秒的超时”，而不是“提高代码质量”），并且像普通的任务一样排进计划、跟踪完成。同一类故障发生第二次，通常说明上一次的行动项没有落实。</div>
+</section>
+
+<section class="end" id="summary">
+<h2>本章小结</h2>
+<div class="summary-grid">
+  <div><b>三种信号</b>指标告诉你出事了，追踪告诉你慢在哪，日志告诉你为什么。追踪用尾部采样；指标的标签不能用取值无穷多的字段。</div>
+  <div><b>分位数</b>延迟是长尾的，看 p50 和 p99，不看平均。分位数不能平均，直方图可以相加。扇出会把后端的尾部变成页面的常态。</div>
+  <div><b>SLO 与预算</b>99.9% 意味着一个月 43 分钟。燃烧率把短而猛和长而缓的事故放到同一把尺子上。</div>
+  <div><b>排队</b>排队时间约 ∝ ρ/(1 − ρ)，接近容量时急剧上升；超过容量，延迟无限增长。压测要按计划时刻发请求。</div>
+  <div><b>过载保护</b>宁可快速拒绝、丢掉没人等的请求，也不要全部白做。重试要退避、抖动、有预算，否则会形成亚稳态故障。</div>
+  <div><b>告警与复盘</b>按燃烧率告警：快烧呼人、慢烧开工单。复盘对事不对人，行动项要能验证、要落实。</div>
+</div>
+</section>
+
+<section class="end" id="exercises">
+<h2>练习</h2>
+<ol class="exercises">
+  <li>把 service_demo.py 的正则改成 <code>^[\w\s]*$</code>，重新运行。p99 变成多少？追踪里最慢的 1% 时间花在哪一步了？ <span class="lvl e">基础</span>
+  <details><summary>提示</summary><p>bot-7 的请求不再慢，最慢的 1% 会变成缓存没命中、要跑模型的那些请求，耗时主要在 model 和 db。p99 会回到几毫秒。注意这时最慢的 1% 不再来自某一个客户端，而是分散在所有用户里：这才是一个健康的长尾的样子。</p></details></li>
+  <li>一个服务的 SLO 是 99.9%，每天 1 亿个请求。一次故障让 2% 的请求失败，持续了 40 分钟（假设流量均匀）。这次故障花掉了这个月（30 天）错误预算的多少？燃烧率是多少？ <span class="lvl e">基础</span>
+  <details><summary>答案</summary><p>一个月 30 亿个请求，预算 300 万个失败。40 分钟约 278 万个请求，失败 5.6 万个，占预算约 1.9%。燃烧率 = 2% / 0.1% = 20。</p></details></li>
+  <li>用 load_demo.py 的 erlang_c 计算：同样每秒 300 个请求，4 个线程各需 10 毫秒，和 8 个线程各需 20 毫秒，哪个平均延迟更低？为什么“多个慢服务台”的总容量相同，延迟却不同？ <span class="lvl m">进阶</span>
+  <details><summary>提示</summary><p>两者的负载都是 75%。8 个线程排队的概率更低，但每个请求本身要 20 毫秒，平均延迟反而更高（处理时间占了大头）。服务台多有利于减少排队，服务台快有利于缩短处理时间；负载很高时前者更重要，负载低时后者更重要。</p></details></li>
+  <li>overload_demo.py 里“取出时已超时就丢掉”的效果不如“限制队列长度”：成功的请求少，白做的却很多。看看 p50 和 p99 的数值，解释原因，并改进它。 <span class="lvl m">进阶</span>
+  <details><summary>提示</summary><p>被取出的请求大多已经等了将近 300 毫秒，还没超时所以不丢；可处理还要 10 毫秒，做完时就超时了，等于白做。改进：丢弃的门槛要留出处理时间（比如等了 250 毫秒就丢），或者用后进先出、或者两种保护一起用。更根本的是让客户端把剩余的期限随请求一起传过来，服务端按它判断。</p></details></li>
+  <li>为“预测延迟”写一条燃烧率告警：SLO 是“99% 的请求在 200 毫秒内完成”。延迟的 SLO 和成功率的 SLO 在计算燃烧率时有什么不同？用直方图怎样算？ <span class="lvl h">挑战</span>
+  <details><summary>提示</summary><p>把“超过 200 毫秒”的请求当作“坏事件”，坏事件的比例就是“失败率”，预算是 1%，其余和成功率一样。用直方图计算时，200 毫秒最好正好是一个桶的边界，这样“≤ 200 毫秒的个数”可以精确读出，不需要插值；这也说明桶的边界应该按 SLO 来定。</p></details></li>
+</ol>
+</section>
+
+<section class="end" id="more">
+<h2>延伸阅读与代码</h2>
+<ul class="resources">
+  <li><a href="代码示例/obs.py">obs.py</a>、<a href="代码示例/service_demo.py">service_demo.py</a> <span class="muted">— 从零写的日志、指标、追踪；用它们排查一个真实的慢请求问题</span></li>
+  <li><a href="代码示例/latency_demo.py">latency_demo.py</a> <span class="muted">— 长尾、分位数不能平均、扇出、直方图的误差、对冲请求</span></li>
+  <li><a href="代码示例/slo_demo.py">slo_demo.py</a> <span class="muted">— 错误预算、燃烧率、五条告警规则的比较</span></li>
+  <li><a href="代码示例/queue_lab.py">queue_lab.py</a>、<a href="代码示例/load_demo.py">load_demo.py</a>、<a href="代码示例/overload_demo.py">overload_demo.py</a> <span class="muted">— 真实的线程池服务：负载与延迟、M/M/c 公式、协调遗漏、过载保护、重试风暴</span></li>
+  <li><a href="https://sre.google/sre-book/table-of-contents/">Site Reliability Engineering</a> <span class="muted">— Google 的 SRE 手册：SLO、监控、告警、复盘文化</span></li>
+  <li><a href="https://sre.google/workbook/alerting-on-slos/">SRE Workbook：Alerting on SLOs</a> <span class="muted">— 从简单的阈值一步步推到多窗口、多燃烧率告警</span></li>
+  <li><a href="https://research.google/pubs/the-tail-at-scale/">The Tail at Scale</a> <span class="muted">— Dean 和 Barroso，2013：扇出怎样放大尾部延迟，对冲请求</span></li>
+  <li><a href="https://www.youtube.com/watch?v=lJ8ydIuPFeU">Gil Tene：How NOT to Measure Latency</a> <span class="muted">— 协调遗漏，以及为什么平均值和标准差没有意义</span></li>
+  <li><a href="https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/">Timeouts, retries, and backoff with jitter</a> <span class="muted">— AWS Builders' Library：超时、重试、退避和抖动</span></li>
+  <li><a href="https://sigops.org/s/conferences/hotos/2021/papers/hotos21-s11-bronson.pdf">Metastable Failures in Distributed Systems</a> <span class="muted">— Bronson 等，2021：亚稳态故障</span></li>
+  <li><a href="https://blog.cloudflare.com/details-of-the-cloudflare-outage-on-july-2-2019/">Details of the Cloudflare outage on July 2, 2019</a> <span class="muted">— 一个正则引发的全球故障，以及一份写得很好的复盘</span></li>
+  <li><a href="https://opentelemetry.io/docs/concepts/signals/">OpenTelemetry：Signals</a> <span class="muted">— 追踪、指标、日志的标准和上下文传播</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+const D = {"latency":{"dist":{"mean":2.0608768351223263,"q":{"0.5":1.9789999932982028,"0.9":2.535599996917881,"0.99":12.064599999575876,"0.999":47.01919999206439},"max":67.00870000349823,"edges":[0.31622776601683794,0.3981071705534972,0.5011872336272722,0.6309573444801932,0.7943282347242815,1.0,1.2589254117941673,1.5848931924611136,1.9952623149688795,2.51188643150958,3.1622776601683795,3.9810717055349722,5.011872336272722,6.309573444801933,7.943282347242816,10.0,12.589254117941675,15.848931924611133,19.952623149688797,25.118864315095795,31.622776601683793,39.810717055349734,50.11872336272722,63.09573444801933,79.43282347242814,100.0,125.89254117941675,158.48931924611142,199.52623149688787],"hist":[0,0,356,4213,999,410,18,4302,7503,1842,121,6,4,1,0,37,49,10,9,0,48,55,16,1,0,0,0,0]},"windows":{"p99s":[11.873800001922064,3.1642999965697527,2.900799998315051,3.1506000086665154,3.2946999999694526,3.3210000110557303,3.488899994408712,45.970300008775666,3.100400004768744,3.0135000124573708,3.181299995048903,2.9998999962117523,3.267699998104945,2.9360000044107437,2.9704000044148415,2.98320000001695,2.897099999245256,2.873999997973442,3.3030000049620867,3.2730999955674633],"avg":5.698200001643272,"true":12.064599999575876,"merged":13.60576923076923},"fanout":[[1,1.9715999951586127,11.839300001156516,0.0096,0.010000000000000009],[2,2.21130000136327,38.151500004460104,0.02075,0.01990000000000003],[5,2.464200006215833,41.71900000073947,0.0472,0.04900995010000009],[10,2.6415000029373914,45.978699999977835,0.09805,0.09561792499119559],[20,2.848400006769225,52.99389999709092,0.1785,0.18209306240276923],[50,3.427400006330572,57.69100000907201,0.39735,0.39499393286246365],[100,16.06349999201484,61.95050000678748,0.63235,0.6339676587267709]],"buckets":{"第 1 节的 11 个桶":{"n":11,"err":{"0.5":-0.21800601132631736,"0.9":0.12517115941910362,"0.99":0.1277430856594941,"0.999":0.04805794573627664}},"每桶宽 2 倍":{"n":12,"err":{"0.5":-0.02938888336805212,"0.9":0.4292478533723332,"0.99":-0.14414225123818214,"0.999":0.2524831624625734}},"每桶宽 1.1 倍":{"n":80,"err":{"0.5":-0.0008913423934684417,"0.9":0.009689588875697819,"0.99":-0.0006010514950114398,"0.999":0.00014620808696585996}}},"hedge":[["不对冲",1.9789999932982028,12.064599999575876,47.01919999206439,0.0],["t = p90，实测配对",1.9789999932982028,11.961600001086481,44.92379998555407,0.09995],["t = p90，假设独立",1.9789999932982028,3.4484000061638653,5.044099991209805,0.09995],["t = p95，实测配对",1.9789999932982028,11.961600001086481,44.92379998555407,0.04995],["t = p95，假设独立",1.9789999932982028,3.5060999944107607,5.290799992508255,0.04995],["t = p99，实测配对",1.9789999932982028,12.064599999575876,47.01919999206439,0.00995],["t = p99，假设独立",1.9789999932982028,12.064599999575876,14.364099988597445,0.00995]],"hedge_same":0.94},"load":{"s_real":0.01000536399071461,"cap":399.7855553993003,"sweep":[[0.1,0.09171284999865748,38.375,0.006679193858872168,0.041901224103639834,0.006627994586844578,0.04402588477220758],[0.3,0.3160014906361539,125.25,0.0076814196654595435,0.04650148491782602,0.007173814408426541,0.04672580477992543],[0.5,0.5025959031158891,198.25,0.008266361488495022,0.04996358513017185,0.007961599379105838,0.04834973284690706],[0.6,0.6108225531374956,241.625,0.009675684894318692,0.04803458185051568,0.008937839986315541,0.050718168720164866],[0.7,0.7061344249991635,283.375,0.010975737750413828,0.06373254787467886,0.010384922284263865,0.05524463613267005],[0.8,0.752917684377735,315.25,0.011991791441687383,0.05394292464188766,0.011132572843675612,0.05775354077942631],[0.85,0.8385935968717604,336.125,0.01463904777483549,0.0641950430435827,0.01565943989512025,0.0805522196021227],[0.9,0.8618000343540189,345.0,0.018358382862061262,0.11392347273067571,0.01758307205900762,0.09153423340418648],[0.95,0.9762943437485774,380.5,0.06029967896756716,0.1689262551808497,0.08001442475691618,0.5034426872491612]],"variability":[["每个都一样",0.010000853141984687,0.0003616457407177456,0.004794030770290014,0.04707666879403405,0.7990264958231514],["指数分布",0.009996165580026207,0.9728864367017849,0.0067278467023232464,0.06254815642023459,0.7986519791541772],["九成很快，一成很慢",0.01000116897011622,2.2384662118684284,0.010482449751950477,0.08698401955189183,0.7990517291749104]],"overload":[[0.0,0,null],[0.5,17,0.02690849923807414],[1.0,31,0.04096612675281736],[1.5,73,0.1421033827252233],[2.0,86,0.20550054362494782],[2.5,98,0.22747040828249332],[3.0,138,0.3155685700761335],[3.5,187,0.3837815832985576],[4.0,180,0.46003588080124624],[4.5,208,0.5382539801418593],[5.0,260,0.5887769450126172],[5.5,266,0.6830500311553241],[6.0,319,0.7756463033027756],[6.5,345,0.795642987404617],[7.0,325,0.846868833550281],[7.5,353,0.9069527408001045],[8.0,393,0.9394279248810727],[8.5,192,null],[9.0,1,null],[9.5,0,null]],"omission":{"发一个等一个，从发出算":[500,0.007409400001051836,0.046507600010954775,0.9863416000007419,1],"发一个等一个，从计划时刻算":[500,0.013766100004431792,0.9485872000077507,0.9940955999918515,86],"按计划时刻发，不等":[495,0.009607730200514197,0.9431785077904351,0.9939149249112234,50]}},"overload":{"cap":400.60892577587464,"protect":[{"name":"不设防","n":6065,"good":323,"late":5742,"rejected":0,"expired":0,"busy":60.613685299496865,"wasted":57.31764659966575,"p50":0.18453100338228978,"p99":0.2954021194454981},{"name":"队列最多 40 个，满了就拒绝","n":6065,"good":4119,"late":0,"rejected":1946,"expired":0,"busy":40.381478000606876,"wasted":0,"p50":0.10022576204210054,"p99":0.15688889351440594},{"name":"取出时已超时就丢掉","n":6065,"good":1585,"late":2556,"rejected":0,"expired":1924,"busy":41.164214000702486,"wasted":33.934914300378296,"p50":0.2952905481943162,"p99":0.2999385456350865},{"name":"两者都用","n":6065,"good":4030,"late":0,"rejected":2035,"expired":0,"busy":40.48452629976964,"wasted":0,"p50":0.10375831651617773,"p99":0.16065869956219103},{"name":"后进先出","n":6065,"good":4092,"late":1973,"rejected":0,"expired":0,"busy":60.61653379921336,"wasted":20.082143599895062,"p50":0.010942278473521583,"p99":0.09216078597819433}],"storm":[{"name":"不重试","sent":[340,332,310,322,782,797,290,341,316,290,334,285,323,335,314,318,1,0,0,0],"ok":[335,329,312,322,257,0,0,0,0,0,0,0,9,410,323,328,2,0,0,0],"retries":0,"recover":13},{"name":"失败立刻重试（最多 3 次）","sent":[315,340,309,312,1310,3157,2228,1228,1337,1363,1389,1467,1364,1291,1300,1311,648,0,0,0],"ok":[311,334,312,318,170,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"retries":14418,"recover":null},{"name":"立刻重试 + 服务端两种保护","sent":[315,353,316,318,1953,1959,349,320,330,305,315,339,308,325,330,312,1,0,0,0],"ok":[311,353,314,319,378,407,343,321,328,305,308,334,315,326,327,319,4,0,0,0],"retries":2352,"recover":6},{"name":"退避、抖动、预算 + 服务端保护","sent":[322,307,335,337,941,856,322,314,312,329,339,321,309,301,292,313,1,0,0,0],"ok":[318,300,342,340,414,411,355,310,312,326,347,321,309,300,289,316,5,0,0,0],"retries":174,"recover":6}]},"service":{"metrics":{"counts":{"ok":2969,"bad_request":31},"buckets":[0.5,1,2.5,5,10,25,50,100,250,500,1000],"hist":[31,773,1649,506,1,12,14,14,0,0,0,0],"mean":2.3668955998437013,"q":{"0.5":[1.6331109763493026,2.1037999977124855],"0.9":[3.7203557312252964,2.6622000004863366],"0.99":[22.5,16.114400001242757],"0.999":[89.28571428571428,70.72010000410955]}},"spans":[["parse",0.01050266660846925,0.009723334612014392],["validate",0.5355978667988287,49.39424333279021],["cache",0.0024674333738706387,0.004716665231777976],["model",1.001193199995517,0.20641666633309796],["db",0.7810889666434377,0.9656099985780505]],"waterfall":{"slow":[{"id":14198,"parent":14197,"name":"parse","start":6070.493999999599,"end":6070.504899995285},{"id":14199,"parent":14197,"name":"validate","start":6070.5094000004465,"end":6143.841500001145},{"id":14200,"parent":14197,"name":"cache","start":6143.8676999969175,"end":6143.872499989811},{"id":14201,"parent":14197,"name":"db","start":6143.877999988035,"end":6144.747899990762},{"id":14197,"parent":null,"name":"request","start":6070.490099999006,"end":6144.841999994242}],"mid":[{"id":13591,"parent":13590,"name":"parse","start":5869.028899993282,"end":5869.037899989053},{"id":13592,"parent":13590,"name":"validate","start":5869.041699988884,"end":5869.046699997853},{"id":13593,"parent":13590,"name":"cache","start":5869.049399989308,"end":5869.05090000073},{"id":13594,"parent":13590,"name":"model","start":5869.053499991423,"end":5870.3880999964895},{"id":13595,"parent":13590,"name":"db","start":5870.397499995306,"end":5871.124500001315},{"id":13590,"parent":null,"name":"request","start":5869.025499996496,"end":5871.1690999916755}]},"slow_clients":{"bot-7":30},"cost":{"log_bytes":513223,"span_bytes":2388815,"n":3000,"sampling":{"请求开始时随机留 1%":[31,1,30,0,31],"请求结束后再决定：慢的、出错的全留，其余留 1%":[93,30,30,31,31]}},"cardinality":{"路由 × 状态":2,"再加上客户端":72,"再加上请求的文本":2939}},"slo":{"nines":[[0.99,432.0000000000004,100.8000000000001,14.400000000000013],[0.995,216.0000000000002,50.40000000000005,7.200000000000006],[0.999,43.20000000000004,10.080000000000009,1.4400000000000013],[0.9995,21.59999999999762,5.039999999999445,0.7199999999999207],[0.9999,4.319999999999524,1.007999999999889,0.14399999999998414]],"budget":{"total":259178992,"budget":259178.99200000023,"spent":{"A":142028,"B":104415,"C":15913,"D":3610,"平时和小尖峰":28360},"remaining":[0.9999,0.9998,0.9998,0.9997,0.9996,0.9996,0.9995,0.9994,0.9993,0.9991,0.999,0.9988,0.9986,0.9984,0.9982,0.998,0.9978,0.9976,0.9975,0.9972,0.9971,0.997,0.9969,0.9968,0.9967,0.9967,0.9966,0.9966,0.9965,0.9964,0.9963,0.9962,0.9961,0.9959,0.9957,0.9955,0.9954,0.9951,0.9949,0.9947,0.9945,0.9943,0.9941,0.994,0.9938,0.9937,0.9935,0.9935,0.9934,0.9933,0.9933,0.9932,0.9931,0.9931,0.993,0.9929,0.9927,0.9926,0.9924,0.9922,0.992,0.9917,0.9916,0.9913,0.991,0.9909,0.9908,0.9906,0.9905,0.9903,0.9902,0.9901,0.99,0.99,0.9899,0.9899,0.9898,0.9897,0.9888,0.9888,0.9886,0.9885,0.9884,0.9882,0.988,0.9878,0.9876,0.9873,0.9871,0.9869,0.9868,0.9866,0.9865,0.9864,0.9863,0.9862,0.9861,0.986,0.986,0.986,0.9859,0.9858,0.9857,0.9856,0.9854,0.9853,0.9851,0.9849,0.9847,0.9844,0.9842,0.984,0.9838,0.9836,0.9835,0.9833,0.9831,0.983,0.9829,0.9812,0.9812,0.9811,0.9811,0.981,0.9809,0.9809,0.9808,0.9807,0.9806,0.9804,0.4324,0.4322,0.4319,0.4318,0.4315,0.4313,0.431,0.4308,0.4306,0.4304,0.4302,0.4301,0.43,0.4299,0.4299,0.4298,0.4298,0.4297,0.4296,0.4295,0.4294,0.4293,0.4292,0.4291,0.4289,0.4287,0.4285,0.4283,0.4281,0.4279,0.4277,0.4275,0.4273,0.4271,0.427,0.4268,0.4267,0.4266,0.4265,0.4265,0.4264,0.4263,0.4262,0.4262,0.4261,0.426,0.4258,0.4257,0.4256,0.4242,0.424,0.4238,0.4236,0.4234,0.4231,0.4229,0.4227,0.4225,0.4224,0.4222,0.4222,0.4221,0.422,0.422,0.4219,0.4218,0.4218,0.4217,0.4216,0.4215,0.4214,0.4212,0.4211,0.4209,0.4207,0.4205,0.4202,0.42,0.4199,0.4178,0.4176,0.4174,0.4173,0.4171,0.417,0.4169,0.4168,0.4168,0.4167,0.4167,0.4166,0.4165,0.4164,0.4164,0.4163,0.4161,0.4159,0.4157,0.4156,0.4153,0.4151,0.4149,0.4147,0.4146,0.4143,0.4141,0.414,0.4138,0.4137,0.4136,0.4135,0.4135,0.4134,0.4134,0.4133,0.4133,0.4132,0.4131,0.4129,0.4128,0.4127,0.4125,0.4123,0.4121,0.4119,0.4117,0.4115,0.4091,0.4089,0.4087,0.4086,0.4084,0.4083,0.4082,0.4082,0.4081,0.408,0.408,0.4074,0.4073,0.4072,0.4071,0.407,0.4069,0.4067,0.4065,0.4063,0.4061,0.4059,0.4057,0.4055,0.4053,0.4051,0.4049,0.4048,0.4046,0.4045,0.4044,0.4043,0.4043,0.4042,0.4042,0.4041,0.4041,0.404,0.4039,0.4038,0.4036,0.4035,0.4033,0.4031,0.4029,0.4027,0.3939,0.3852,0.377,0.3694,0.3627,0.3569,0.3517,0.3475,0.3437,0.3409,0.3382,0.3359,0.3336,0.3312,0.3281,0.3246,0.3204,0.3153,0.3089,0.3021,0.2946,0.2866,0.2778,0.2689,0.26,0.2515,0.2432,0.2354,0.2285,0.2226,0.2174,0.2128,0.2092,0.2062,0.2036,0.2013,0.199,0.1964,0.1935,0.19,0.1857,0.1803,0.1742,0.1673,0.1598,0.1515,0.1429,0.134,0.1249,0.1166,0.1084,0.1006,0.0938,0.0876,0.0824,0.0781,0.0745,0.0715,0.069,0.0668,0.0648,0.0623,0.0595,0.0559,0.0514,0.0462,0.0402,0.0334,0.0257,0.0176,0.0088,-0.0002,-0.0004,-0.0007,-0.0009,-0.0011,-0.0013,-0.0014,-0.0015,-0.0017,-0.0017,-0.0018,-0.0019,-0.0019,-0.002,-0.002,-0.0021,-0.0022,-0.0053,-0.0054,-0.0056,-0.0058,-0.006,-0.0062,-0.0064,-0.0067,-0.0069,-0.0071,-0.0073,-0.0075,-0.0076,-0.0078,-0.008,-0.008,-0.0081,-0.0082,-0.0083,-0.0083,-0.0084,-0.0084,-0.0085,-0.0086,-0.0087,-0.0089,-0.009,-0.0091,-0.0093,-0.0095,-0.0098,-0.01,-0.0102,-0.0104,-0.0106,-0.0108,-0.011,-0.0112,-0.0112,-0.0113,-0.0114,-0.0115,-0.0116,-0.0116,-0.0117,-0.0118,-0.0118,-0.0119,-0.012,-0.0122,-0.0123,-0.0124,-0.0126,-0.0129,-0.0131,-0.0133,-0.0136,-0.0138,-0.014,-0.0141,-0.0173,-0.0175,-0.0176,-0.0177,-0.0178,-0.0179,-0.018,-0.018,-0.0181,-0.0192,-0.0193,-0.0194,-0.0195,-0.0196,-0.0197,-0.0199,-0.0201,-0.0202,-0.0204,-0.0207,-0.0208,-0.0211,-0.0213,-0.0215,-0.0217,-0.0218,-0.0219,-0.022,-0.0221,-0.0222,-0.0222,-0.0223,-0.0412,-0.0721,-0.0838,-0.0838,-0.084,-0.0841,-0.0843,-0.0844,-0.0846,-0.0848,-0.0851,-0.0853,-0.0855,-0.0857,-0.0859,-0.0861,-0.0863,-0.0865,-0.0866,-0.0866,-0.0867,-0.0868,-0.0869,-0.0869,-0.087,-0.0871,-0.0871,-0.0872,-0.0873,-0.0874,-0.0876,-0.0877,-0.0879,-0.0881,-0.0883,-0.0885,-0.0888,-0.089,-0.0892,-0.0894,-0.0896,-0.0897,-0.0898,-0.09,-0.09,-0.0901,-0.0902,-0.0902,-0.0903,-0.0903,-0.0904,-0.0905,-0.0906,-0.0907,-0.0909,-0.0911,-0.0913,-0.0915,-0.0917,-0.092,-0.0923,-0.0925,-0.0927,-0.0929,-0.0931,-0.0932,-0.0933,-0.0934,-0.0935,-0.0935,-0.0936,-0.0936,-0.0937,-0.0937,-0.0938,-0.0939,-0.0939,-0.0941,-0.0942,-0.0944,-0.0946,-0.0948,-0.095,-0.0952,-0.0954,-0.0957,-0.0959,-0.096,-0.0962,-0.0964,-0.0965,-0.0966,-0.0966,-0.0967,-0.0968,-0.0968,-0.0969,-0.0969,-0.097,-0.0971,-0.0972,-0.0973,-0.0974,-0.0976,-0.0978,-0.098,-0.0982,-0.0984,-0.0987,-0.0989,-0.0991,-0.0993,-0.0994,-0.0996,-0.0997,-0.0998,-0.0999,-0.0999,-0.1,-0.1001,-0.1002,-0.1003,-0.1004,-0.1016,-0.1017,-0.1019,-0.102,-0.1021,-0.1024,-0.1026,-0.1028,-0.103,-0.1033,-0.1035,-0.1037,-0.1039,-0.104,-0.1042,-0.1043,-0.1044,-0.1045,-0.1046,-0.1047,-0.1047,-0.1048,-0.1048,-0.1049,-0.105,-0.1051,-0.1052,-0.1054,-0.1056,-0.1058,-0.106,-0.1063,-0.1065,-0.1068,-0.107,-0.1072,-0.1212,-0.1214,-0.1215,-0.1216,-0.1217,-0.1218,-0.1219,-0.122,-0.122,-0.1221,-0.1222,-0.1222,-0.1224,-0.1225,-0.1226,-0.1256,-0.1258,-0.126,-0.1262,-0.1264,-0.1266,-0.1277,-0.1279,-0.1281,-0.1283,-0.1284,-0.1286,-0.1287,-0.1288,-0.1289,-0.1289,-0.1289,-0.129,-0.1291,-0.1291,-0.1293,-0.1293,-0.1294,-0.1295,-0.1297,-0.1299,-0.1301,-0.1303,-0.1305,-0.1307,-0.131,-0.1312,-0.1314,-0.1316,-0.1318,-0.132,-0.1321,-0.1322,-0.1323,-0.1324,-0.1325,-0.1325,-0.1326,-0.1326,-0.1327,-0.1328,-0.1329,-0.133,-0.1332,-0.1333,-0.1335,-0.1337,-0.1339,-0.1341,-0.1343,-0.1345,-0.1347,-0.1349,-0.1351,-0.1352,-0.1354,-0.1355,-0.1356],"hourly_rate":[0.00012,0.00014,0.00013,0.00014,5e-05,0.00012,9e-05,9e-05,0.0001,8e-05,9e-05,0.0001,0.00011,8e-05,9e-05,0.0001,9e-05,8e-05,9e-05,0.00013,8e-05,9e-05,0.00011,7e-05,0.00013,0.00012,0.0001,3e-05,0.0001,0.00013,0.00014,0.00011,0.0001,8e-05,0.00012,0.00011,8e-05,0.00011,9e-05,9e-05,0.0001,0.00011,0.0001,9e-05,0.0001,0.00011,0.00012,0.0001,0.0001,9e-05,0.00012,0.00015,0.00011,6e-05,0.00012,9e-05,0.00012,9e-05,8e-05,0.00011,0.0001,0.00014,7e-05,0.00011,0.00014,8e-05,6e-05,0.0001,8e-05,0.0001,0.0001,0.00014,0.00012,9e-05,5e-05,0.00014,0.00012,0.0001,0.001,6e-05,8e-05,8e-05,0.0001,8e-05,0.0001,9e-05,0.00011,0.00012,9e-05,8e-05,7e-05,0.0001,0.0001,7e-05,0.0001,9e-05,0.00013,0.00011,6e-05,8e-05,0.00015,0.00016,8e-05,0.00012,0.00011,0.00011,8e-05,0.00011,0.0001,0.00013,8e-05,0.0001,9e-05,0.0001,8e-05,0.0001,0.00011,0.0001,0.00013,0.00185,8e-05,9e-05,9e-05,0.00011,0.00014,6e-05,0.0001,0.00013,7e-05,9e-05,0.32084,0.00011,0.00011,7e-05,0.00012,0.00011,0.00011,0.00011,0.00012,0.00011,0.0001,0.0001,9e-05,9e-05,0.0001,7e-05,0.0001,0.00013,0.00013,0.00011,0.00011,8e-05,8e-05,0.00011,9e-05,0.00011,0.00011,0.0001,0.00011,9e-05,9e-05,0.0001,0.0001,0.0001,0.0001,0.00015,8e-05,0.0001,0.00013,6e-05,0.00012,0.00011,0.00013,0.00011,0.00013,8e-05,0.0001,8e-05,0.0001,0.0007,0.0001,0.00011,9e-05,0.0001,0.00011,0.00012,9e-05,0.0001,0.00011,0.00011,9e-05,7e-05,0.00012,7e-05,0.00014,0.0001,7e-05,6e-05,0.00013,0.00011,0.00011,0.0001,7e-05,0.00012,0.0001,9e-05,0.0001,0.0001,8e-05,0.00099,0.00011,0.00011,0.00011,0.0001,0.00012,0.00011,0.00011,6e-05,6e-05,0.00011,0.00011,0.00012,0.0001,8e-05,8e-05,0.00011,0.0001,0.00013,6e-05,0.00011,0.00011,0.0001,8e-05,6e-05,0.00013,0.0001,0.00012,8e-05,0.00014,0.00011,8e-05,0.00012,7e-05,0.00012,7e-05,6e-05,0.0001,0.0001,0.0001,7e-05,0.00011,9e-05,0.0001,9e-05,0.0001,0.00011,9e-05,0.00113,0.00013,0.0001,0.00011,0.0001,0.00011,0.0001,0.00011,8e-05,0.00012,0.0001,0.00091,0.00011,0.00012,9e-05,9e-05,0.0001,0.0001,0.00012,9e-05,7e-05,0.00011,8e-05,8e-05,0.00011,0.00011,0.00011,8e-05,0.00011,0.00016,5e-05,0.00011,5e-05,0.00016,9e-05,4e-05,5e-05,0.00011,0.0001,0.00011,7e-05,9e-05,0.0001,9e-05,0.00011,9e-05,0.00396,0.00404,0.00397,0.00406,0.00393,0.00383,0.00403,0.00396,0.00425,0.00385,0.00426,0.00423,0.00404,0.00388,0.00425,0.00391,0.00395,0.00401,0.00428,0.004,0.00393,0.00395,0.00408,0.00403,0.00399,0.00398,0.00405,0.0041,0.00405,0.00393,0.00408,0.00431,0.00407,0.00412,0.00409,0.00404,0.0042,0.00416,0.00392,0.00402,0.00399,0.00424,0.00406,0.00405,0.00399,0.00404,0.00397,0.00404,0.00408,0.00387,0.00402,0.00409,0.004,0.00411,0.00402,0.00403,0.00411,0.00409,0.00404,0.00375,0.00368,0.00388,0.00392,0.00411,0.00419,0.00406,0.00401,0.00399,0.00406,0.00395,0.00407,0.00408,0.0001,0.00013,0.00011,0.0001,9e-05,0.00011,8e-05,0.00012,7e-05,0.0001,0.00012,0.0001,0.0001,9e-05,0.00011,0.00012,0.00288,0.00012,0.00011,0.0001,9e-05,0.00011,0.00012,0.0001,9e-05,9e-05,0.00011,0.0001,9e-05,0.00013,0.00011,9e-05,0.0001,0.0001,7e-05,0.00014,0.00013,6e-05,8e-05,0.00011,0.0001,0.00012,9e-05,8e-05,0.00011,0.0001,0.0001,0.0001,0.00011,8e-05,0.00011,0.00011,0.0001,0.00011,5e-05,0.0001,8e-05,0.0001,0.00017,0.0001,0.00012,0.00014,8e-05,0.0001,8e-05,0.00011,8e-05,9e-05,0.00011,0.00013,7e-05,0.00011,0.00012,0.0001,9e-05,0.0001,0.00185,0.00011,0.00013,9e-05,0.00012,9e-05,0.00013,0.0001,8e-05,0.00181,0.00011,0.00011,0.0001,9e-05,8e-05,9e-05,9e-05,8e-05,9e-05,0.0001,8e-05,0.0001,0.00011,0.00012,8e-05,0.0001,6e-05,0.0001,0.0001,0.00013,0.00012,8e-05,0.03342,0.04997,0.01595,7e-05,0.00012,0.00013,9e-05,0.0001,0.0001,0.00011,0.0001,0.0001,9e-05,0.00011,9e-05,0.00011,0.00011,0.00012,0.0001,6e-05,0.0001,9e-05,0.0001,0.00014,0.0001,9e-05,8e-05,8e-05,9e-05,9e-05,0.0001,9e-05,9e-05,0.0001,9e-05,0.00011,0.00011,0.0001,0.00011,0.0001,9e-05,0.00011,9e-05,0.00012,0.0001,8e-05,0.00011,0.00011,0.00012,6e-05,9e-05,0.0001,0.00013,9e-05,0.0001,0.00012,0.0001,0.00011,9e-05,0.00014,0.00011,9e-05,0.00011,0.00011,9e-05,8e-05,9e-05,0.0001,7e-05,8e-05,9e-05,5e-05,0.00011,7e-05,0.0001,0.0001,8e-05,0.0001,0.0001,0.00011,0.0001,8e-05,0.0001,0.00011,9e-05,0.0001,0.0001,9e-05,0.00012,9e-05,9e-05,9e-05,7e-05,0.00011,0.00011,8e-05,0.0001,9e-05,0.0001,8e-05,8e-05,9e-05,0.0001,8e-05,0.00011,0.0001,0.00011,0.0001,0.00013,8e-05,0.0001,0.00011,8e-05,9e-05,0.0001,0.0001,0.0001,8e-05,0.00013,0.00013,0.00018,0.0001,0.00013,0.00142,0.00011,0.00012,9e-05,8e-05,0.00011,0.0001,9e-05,0.00011,0.00012,9e-05,0.0001,9e-05,0.0001,0.0001,0.00012,0.00011,8e-05,0.0001,0.00014,0.0001,0.00012,8e-05,9e-05,0.00011,9e-05,0.00011,0.00011,0.0001,0.00013,0.0001,0.00012,0.00012,0.0001,0.0001,0.00011,0.0074,9e-05,8e-05,0.0001,0.00012,0.00011,0.00013,0.00011,5e-05,0.00012,0.00011,8e-05,0.00014,0.0001,8e-05,0.00202,9e-05,0.00011,9e-05,0.0001,9e-05,0.00049,0.00011,9e-05,9e-05,9e-05,0.00011,0.00011,9e-05,7e-05,6e-05,7e-05,0.0001,0.00012,0.00011,0.00016,8e-05,9e-05,8e-05,0.0001,0.00011,0.0001,0.0001,0.00011,0.0001,0.00011,0.0001,0.00012,0.0001,0.00012,0.0001,0.0001,0.00011,0.00011,0.00011,0.00012,9e-05,7e-05,9e-05,0.0001,9e-05,0.00011,0.00011,9e-05,7e-05,0.00011,0.00011,9e-05,0.0001,0.00011,0.0001,9e-05,0.00011,9e-05,9e-05,0.00011,0.00013,0.0001]},"rules":{"5 分钟失败率 > 0.1%":{"episodes":[[4737,4743],[7164,7170],[7800,7824],[10785,10790],[12587,12592],[15476,15483],[16101,16106],[18181,22504],[23482,23489],[27097,27103],[27653,27659],[29000,29124],[36387,36393],[38540,38574],[39428,39435],[39822,39827]],"false":12,"delay":{"A":1,"B":2,"C":1,"D":1},"used":{"A":0.027027653537598423,"B":0.00029709198035618537,"C":0.0004398504644234433,"D":0.00046300048886678243},"on":4576},"1 小时失败率 > 0.1%":{"episodes":[[4738,4739],[7165,7225],[7800,7879],[12601,12647],[15478,15536],[18193,22546],[23482,23543],[27098,27158],[27654,27713],[29001,29178],[36388,36447],[38543,38626],[39429,39489]],"false":9,"delay":{"A":1,"B":14,"C":2,"D":4},"used":{"A":0.027027653537598423,"B":0.002152952273230538,"C":0.0008797009288468866,"D":0.00184042694324546},"on":5156},"5 分钟失败率 > 1%":{"episodes":[[4738,4742],[7164,7170],[7800,7824],[12587,12592],[15478,15481],[16102,16104],[16105,16106],[23482,23489],[27097,27103],[27653,27658],[29001,29123],[36388,36392],[38543,38571],[39429,39434]],"false":11,"delay":{"A":1,"C":2,"D":4},"used":{"A":0.027027653537598423,"C":0.0008797009288468866,"D":0.00184042694324546},"on":222},"多窗口燃烧率（呼人）":{"episodes":[[7800,7849],[29016,29146]],"false":0,"delay":{"A":1,"C":17},"used":{"A":0.027027653537598423,"C":0.008006050119988112},"on":179},"多窗口燃烧率（工单）":{"episodes":[[7803,8179],[19283,22783]],"false":0,"delay":{"A":4,"B":1104},"used":{"A":0.10761674696226912,"B":0.089791228140898},"on":3876}},"incidents":{"A":[7800,20,1.0],"B":[18180,4320,0.004],"C":[29000,120,0.05],"D":[38540,30,0.015]},"spikes":[4737,7164,10785,12587,15476,16101,23482,27097,27653,36387,39428,39822]}};
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 200,
+    groups: [{ x: 8, y: 10, w: 420, h: 180, label: "看见" }, { x: 440, y: 10, w: 412, h: 180, label: "扛住、发现、改进" }],
+    nodes: [
+      { s: 1, x: 100, y: 100, t: "三种信号", w: 130, cls: "accent" },
+      { s: 2, x: 300, y: 65, t: "分位数", w: 120 },
+      { s: 3, x: 300, y: 145, t: "SLO 与预算", w: 130 },
+      { s: 4, x: 530, y: 65, t: "负载与延迟", w: 130 },
+      { s: 5, x: 530, y: 145, t: "过载保护", w: 130 },
+      { s: 6, x: 750, y: 105, t: "告警与复盘", w: 140, cls: "accent" }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 1, b: 3 }, { a: 2, b: 4 }, { a: 4, b: 5 }, { a: 3, b: 6 }, { a: 5, b: 6 }]
+  });
+
+  /* ---------- 追踪 ---------- */
+  (function () {
+    const host = V.$("#viz-trace"), SV = D.service;
+    const [a, b] = V.grid2(host, null, null, "1fr 1.25fr");
+    const s1 = V.svg(a, 380, 250);
+    const rows = SV.spans, mx = Math.max(...rows.map(r => Math.max(r[1], r[2])));
+    V.text(s1, 190, 16, "每一步的平均耗时（毫秒，对数刻度）", "xs mute");
+    const lx = v => 90 + Math.log10(Math.max(v, 0.001) / 0.001) / Math.log10(mx * 2 / 0.001) * 270;
+    rows.forEach(([n, all, slow], i) => {
+      const y = 34 + i * 42;
+      V.text(s1, 80, y + 18, n, "sm mono b", "end");
+      V.s("rect", { x: 90, y, width: lx(all) - 90, height: 14, rx: 3, fill: "var(--blue)", "fill-opacity": .6 }, s1);
+      V.s("rect", { x: 90, y: y + 17, width: lx(slow) - 90, height: 14, rx: 3, fill: "var(--red)", "fill-opacity": .7 }, s1);
+      V.text(s1, lx(all) + 4, y + 11, all.toFixed(3), "xs mono", "start");
+      V.text(s1, lx(slow) + 4, y + 28, slow.toFixed(3), "xs mono", "start");
+    });
+    [["全部请求", "var(--blue)"], ["最慢的 1%", "var(--red)"]].forEach(([t, c], i) => { V.s("rect", { x: 90 + i * 110, y: 240, width: 10, height: 10, fill: c, "fill-opacity": .7 }, s1); V.text(s1, 104 + i * 110, 249, t, "xs", "start"); });
+    let which = "slow";
+    const row = V.controls(b);
+    V.seg(row, [["slow", "最慢的一个请求"], ["mid", "一个中位数的请求"]], which, v => { which = v; draw(); });
+    const s2 = V.svg(b, 480, 220);
+    function draw() {
+      V.clear(s2);
+      const sp = SV.waterfall[which].slice().sort((x, y) => x.start - y.start);
+      const t0 = Math.min(...sp.map(s => s.start)), t1 = Math.max(...sp.map(s => s.end));
+      const depth = {}; sp.forEach(s => depth[s.id] = (depth[s.parent] ?? -1) + 1);
+      const fx = t => 110 + (t - t0) / (t1 - t0) * 300;
+      sp.forEach((s, i) => {
+        const y = 14 + i * 32, d = depth[s.id];
+        V.text(s2, 10 + d * 14, y + 15, s.name, "sm mono" + (d ? "" : " b"), "start");
+        V.s("rect", { x: fx(s.start), y: y + 2, width: Math.max(2, fx(s.end) - fx(s.start)), height: 18, rx: 3, fill: s.name === "validate" && which === "slow" ? "var(--red)" : d ? "var(--aqua)" : "var(--blue)", "fill-opacity": .7 }, s2);
+        V.text(s2, 470, y + 15, (s.end - s.start).toFixed(2) + " ms", "xs mono", "end");
+      });
+    }
+    draw();
+  })();
+
+  /* ---------- 延迟分布 ---------- */
+  (function () {
+    const host = V.$("#viz-dist"), L = D.latency.dist;
+    const W = 860, H = 290, ml = 56, mr = 20, mt = 48, mb = 44;
+    const svg = V.svg(host, W, H);
+    const e = L.edges, hs = L.hist;
+    const fx = v => ml + Math.log10(v / e[0]) / Math.log10(e[e.length - 1] / e[0]) * (W - ml - mr);
+    const ymax = Math.max(...hs), fy = c => c ? H - mb - Math.log10(c + 1) / Math.log10(ymax + 1) * (H - mt - mb) : H - mb;
+    V.s("line", { x1: ml, x2: W - mr, y1: H - mb, y2: H - mb, cls: "v-axis" }, svg);
+    [0.5, 1, 2, 5, 10, 20, 50, 100].forEach(v => { if (v < e[0] || v > e[e.length - 1]) return; V.text(svg, fx(v), H - mb + 16, v, "xs mute"); });
+    V.text(svg, (ml + W - mr) / 2, H - 8, "延迟（毫秒，对数刻度）", "xs mute");
+    [1, 10, 100, 1000, 10000].forEach(c => { if (c > ymax) return; V.text(svg, ml - 6, fy(c) + 4, c, "xs mute", "end"); V.s("line", { x1: ml, x2: W - mr, y1: fy(c), y2: fy(c), cls: "v-grid" }, svg); });
+    hs.forEach((c, i) => { if (!c) return; V.s("rect", { x: fx(e[i]) + .5, y: fy(c), width: fx(e[i + 1]) - fx(e[i]) - 1, height: H - mb - fy(c), fill: "var(--blue)", "fill-opacity": .6, rx: 2 }, svg); });
+    const marks = [["平均", L.mean], ["p50", L.q["0.5"]], ["p90", L.q["0.9"]], ["p99", L.q["0.99"]], ["p99.9", L.q["0.999"]]];
+    marks.forEach(([n, v], i) => {
+      const x = fx(v);
+      const ty = 10 + (i % 3) * 13;
+      V.s("line", { x1: x, x2: x, y1: ty + 6, y2: H - mb, stroke: n === "平均" ? "var(--orange)" : "var(--text-2)", "stroke-width": 1.4, "stroke-dasharray": n === "平均" ? "" : "4 3" }, svg);
+      V.text(svg, x + 3, ty, `${n} ${v.toFixed(2)}`, "xs b", "start");
+    });
+  })();
+
+  /* ---------- 分位数不能平均 ---------- */
+  (function () {
+    const host = V.$("#viz-windows"), Wd = D.latency.windows;
+    const W = 860, H = 240, ml = 56, mr = 20, mt = 20, mb = 40;
+    const svg = V.svg(host, W, H);
+    const ymax = Math.ceil(Math.max(...Wd.p99s) / 10) * 10;
+    const fy = v => H - mb - v / ymax * (H - mt - mb), bw = (W - ml - mr) / Wd.p99s.length;
+    for (let v = 0; v <= ymax; v += 10) { V.text(svg, ml - 6, fy(v) + 4, v, "xs mute", "end"); V.s("line", { x1: ml, x2: W - mr, y1: fy(v), y2: fy(v), cls: "v-grid" }, svg); }
+    Wd.p99s.forEach((v, i) => {
+      V.s("rect", { x: ml + i * bw + 3, y: fy(v), width: bw - 6, height: H - mb - fy(v), rx: 3, fill: "var(--blue)", "fill-opacity": .55 }, svg);
+      V.text(svg, ml + i * bw + bw / 2, H - mb + 14, i + 1, "xs mute");
+    });
+    V.text(svg, (ml + W - mr) / 2, H - 6, "第几个窗口（每个 1000 个请求）", "xs mute");
+    [["这 20 个 p99 的平均 " + Wd.avg.toFixed(2), Wd.avg, "4 4", "var(--orange)"], ["真实的 p99 " + Wd.true.toFixed(2), Wd.true, "", "var(--red)"]].forEach(([t, v, da, c]) => {
+      V.s("line", { x1: ml, x2: W - mr, y1: fy(v), y2: fy(v), stroke: c, "stroke-width": 2, "stroke-dasharray": da }, svg);
+      V.text(svg, W - mr - 4, fy(v) - 5, t, "xs b", "end");
+    });
+    V.text(svg, 14, (mt + H - mb) / 2, "p99（毫秒）", "xs mute", "middle", { transform: `rotate(-90 14 ${(mt + H - mb) / 2})` });
+  })();
+
+  /* ---------- 扇出 ---------- */
+  (function () {
+    const host = V.$("#viz-fanout"), F = D.latency.fanout;
+    const c = V.chart(host, { w: 860, h: 280, margin: { l: 64, r: 20, t: 14, b: 44 }, legend: true, endLabels: false,
+      x: { min: 1, max: 100, log: true, label: "页面同时调用的后端数 N", name: "N", ticks: [1, 2, 5, 10, 20, 50, 100], tipFmt: v => Math.round(v) },
+      y: { min: 0, max: 1, label: "页面比后端 p99 还慢的比例", fmt: v => (v * 100).toFixed(0) + "%", tipFmt: v => (v * 100).toFixed(1) + "%" } });
+    const xs = V.range(0, 41).map(i => 10 ** (i / 20));
+    c.update([{ name: "理论 1 − 0.99^N", slot: 1, pts: xs.map(n => [n, 1 - 0.99 ** n]) },
+      { name: "从实测延迟抽样", slot: 2, line: false, marks: F.map(r => [r[0], r[3]]), pts: F.map(r => [r[0], r[3]]) }]);
+  })();
+
+  /* ---------- 几个 9 ---------- */
+  (function () {
+    const host = V.$("#viz-nines");
+    let nines = 3, k = 5;
+    const row = V.controls(host);
+    V.slider(row, "可用性", 1, 5, nines, 0.05, v => { nines = +v; draw(); }, v => (100 - 100 * 10 ** -v).toFixed(Math.max(0, Math.ceil(+v) - 1)).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "") + "%");
+    V.slider(row, "依次经过几个服务", 1, 20, k, 1, v => { k = +v; draw(); }, v => v + " 个");
+    const out = V.h("div", { style: "display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:12px 0" }); host.appendChild(out);
+    function card(t, v) { return `<div style="background:var(--surface-2);border-radius:10px;padding:10px 12px"><div class="muted" style="font-size:12px">${t}</div><div style="font-size:20px;font-weight:700;font-family:var(--mono)">${v}</div></div>`; }
+    const dur = m => m >= 120 ? (m / 60).toFixed(1) + " 小时" : m >= 1 ? m.toFixed(1) + " 分钟" : (m * 60).toFixed(0) + " 秒";
+    function draw() {
+      const bad = 10 ** -nines, a = 1 - bad, ak = a ** k;
+      out.innerHTML = card("30 天可以坏", dur(bad * 30 * 1440)) + card("每周", dur(bad * 7 * 1440)) + card("每天", dur(bad * 1440)) +
+        card(`经过 ${k} 个这样的服务`, (ak * 100).toFixed(4).replace(/0+$/, "").replace(/\.$/, "") + "%");
+    }
+    draw();
+  })();
+
+  /* ---------- 错误预算 ---------- */
+  (function () {
+    const host = V.$("#viz-budget"), B = D.slo.budget, INC = D.slo.incidents;
+    const hrs = B.hourly_rate.length;
+    const bands = Object.entries(INC).map(([k, [s, d]]) => ({ x0: s / 60 / 24, x1: Math.max((s + d) / 60 / 24, s / 60 / 24 + 0.15), label: k }));
+    const c1 = V.chart(host, { w: 860, h: 230, margin: { l: 64, r: 20, t: 14, b: 30 }, endLabels: false, bands,
+      x: { min: 0, max: 30, label: "", name: "第几天", ticks: [0, 5, 10, 15, 20, 25, 30], tipFmt: v => "第 " + v.toFixed(1) + " 天" },
+      y: { min: 3e-5, max: 1, log: true, label: "每小时的失败率", fmt: v => (v * 100) + "%", tipFmt: v => (v * 100).toFixed(3) + "%" } });
+    c1.update([{ name: "每小时的失败率", slot: 6, width: 1.2, pts: B.hourly_rate.map((r, i) => [(i + .5) / 24, Math.max(r, 3e-5)]) },
+      { name: "SLO 允许的 0.1%", slot: 8, dash: true, pts: [[0, 0.001], [30, 0.001]] }]);
+    const c2 = V.chart(host, { w: 860, h: 220, margin: { l: 64, r: 20, t: 14, b: 44 }, endLabels: false, bands,
+      x: { min: 0, max: 30, label: "第几天", name: "第几天", ticks: [0, 5, 10, 15, 20, 25, 30], tipFmt: v => "第 " + v.toFixed(1) + " 天" },
+      y: { min: -0.2, max: 1, label: "剩余的错误预算", ticks: [-0.2, 0, 0.25, 0.5, 0.75, 1], fmt: v => (v * 100).toFixed(0) + "%", tipFmt: v => (v * 100).toFixed(1) + "%" } });
+    c2.update([{ name: "剩余预算", slot: 1, width: 2, pts: [[0, 1]].concat(B.remaining.map((r, i) => [(i + 1) / 24, r])) },
+      { name: "预算用完", slot: 8, dash: true, pts: [[0, 0], [30, 0]] }]);
+  })();
+
+  /* ---------- 负载与延迟 ---------- */
+  (function () {
+    const host = V.$("#viz-load"), LD = D.load;
+    const S = LD.s_real;
+    function erlangC(c, a) { let s = 0, t = 1; for (let k = 0; k < c; k++) { if (k) t *= a / k; s += t; } const top = t * a / c * c / (c - a); return top / (s + top); }
+    function q(qq, c, lam, mu) {
+      const pc = erlangC(c, lam / mu), th = c * mu - lam;
+      const tail = t => Math.abs(th - mu) < 1e-9 ? (1 - pc) * Math.exp(-mu * t) + pc * (1 + mu * t) * Math.exp(-mu * t) : (1 - pc) * Math.exp(-mu * t) + pc * (th * Math.exp(-mu * t) - mu * Math.exp(-th * t)) / (th - mu);
+      let lo = 0, hi = 100 / Math.min(mu, th);
+      for (let i = 0; i < 80; i++) { const m = (lo + hi) / 2; if (tail(m) > 1 - qq) lo = m; else hi = m; }
+      return lo;
+    }
+    let C = 4;
+    const row = V.controls(host);
+    V.slider(row, "工作线程数（总容量不变）", 1, 16, C, 1, v => { C = +v; draw(); }, v => v + " 个");
+    const ch = V.chart(host, { w: 860, h: 300, margin: { l: 64, r: 20, t: 14, b: 44 }, legend: true, endLabels: false,
+      x: { min: 0, max: 1, label: "负载（利用率）", name: "负载", fmt: v => (v * 100).toFixed(0) + "%", tipFmt: v => (v * 100).toFixed(0) + "%" },
+      y: { min: 0, max: 200, label: "延迟（毫秒）", tipFmt: v => v.toFixed(1) + " ms" } });
+    function draw() {
+      const xs = V.range(1, 98).map(i => i / 100);
+      const s = S * C / 4, mu = 1 / s;   // 总容量不变：线程多了，每个就慢
+      const th = qq => xs.map(r => [r, q(qq, C, r * C * mu, mu) * 1e3]).filter(p => p[1] <= 200);
+      ch.update([
+        { name: `公式 p99（${C} 个线程）`, slot: 2, pts: th(0.99) },
+        { name: `公式中位数（${C} 个线程）`, slot: 1, pts: th(0.5) },
+        { name: "实测 p99（4 个线程）", slot: 2, line: false, marks: LD.sweep.map(r => [r[1], r[4] * 1e3]), pts: LD.sweep.map(r => [r[1], r[4] * 1e3]) },
+        { name: "实测中位数（4 个线程）", slot: 1, line: false, marks: LD.sweep.map(r => [r[1], r[3] * 1e3]), pts: LD.sweep.map(r => [r[1], r[3] * 1e3]) }]);
+    }
+    draw();
+  })();
+
+  /* ---------- 超过容量 ---------- */
+  (function () {
+    const host = V.$("#viz-queue"), SR = D.load.overload;
+    const W = 860, H = 260, ml = 56, mr = 56, mt = 20, mb = 40;
+    const svg = V.svg(host, W, H);
+    const tmax = SR[SR.length - 1][0] + 0.5, nmax = Math.max(...SR.map(r => r[1])) * 1.1, lmax = Math.max(...SR.map(r => r[2] || 0)) * 1.1;
+    const fx = t => ml + t / tmax * (W - ml - mr), fy = n => H - mb - n / nmax * (H - mt - mb), fl = v => H - mb - v / lmax * (H - mt - mb);
+    V.s("rect", { x: fx(0), y: mt, width: fx(8) - fx(0), height: H - mt - mb, fill: "var(--orange)", "fill-opacity": .07 }, svg);
+    V.text(svg, fx(4), mt + 12, "以 110% 的速度发请求", "xs mute");
+    SR.forEach(([t, n]) => V.s("rect", { x: fx(t) - 6, y: fy(n), width: 12, height: H - mb - fy(n), rx: 2, fill: "var(--blue)", "fill-opacity": .5 }, svg));
+    V.s("path", { d: "M" + SR.filter(r => r[2] != null).map(r => `${fx(r[0] - 0.25)},${fl(r[2])}`).join("L"), fill: "none", stroke: "var(--red)", "stroke-width": 2 }, svg);
+    for (let t = 0; t <= tmax; t += 1) V.text(svg, fx(t), H - mb + 16, t, "xs mute");
+    V.text(svg, (ml + W - mr) / 2, H - 6, "时间（秒）", "xs mute");
+    [0, 0.5, 1].forEach(f => { V.text(svg, ml - 6, fy(nmax * f / 1.1) + 4, Math.round(nmax * f / 1.1), "xs mute", "end"); V.text(svg, W - mr + 6, fl(lmax * f / 1.1) + 4, (lmax * f / 1.1 * 1e3).toFixed(0) + " ms", "xs mute", "start"); });
+    V.text(svg, ml, 12, "系统里的请求数（柱）", "xs", "start");
+    V.text(svg, W - mr, 12, "到达的请求平均等待（折线）", "xs", "end");
+  })();
+
+  /* ---------- 过载时先放弃什么 ---------- */
+  (function () {
+    const host = V.$("#viz-protect"), P = D.overload.protect;
+    const svg = V.svg(host, 860, 40 + P.length * 46);
+    const parts = [["good", "期限内成功", "var(--green)", .75], ["late", "白做", "var(--orange)", .75], ["rejected", "快速拒绝", "var(--text-2)", .5], ["expired", "丢掉", "var(--text-2)", .2]];
+    parts.forEach(([, t, c, o], i) => { V.s("rect", { x: 200 + i * 100, y: 6, width: 10, height: 10, fill: c, "fill-opacity": o }, svg); V.text(svg, 214 + i * 100, 15, t, "xs", "start"); });
+    P.forEach((r, i) => {
+      const y = 30 + i * 46;
+      V.text(svg, 190, y + 20, r.name, "sm b", "end");
+      let x = 200; const tot = r.n;
+      parts.forEach(([k, , c, o]) => { const w = r[k] / tot * 520; if (w > 0) V.s("rect", { x, y: y + 4, width: w, height: 26, fill: c, "fill-opacity": o }, svg); if (w > 40) V.text(svg, x + w / 2, y + 21, r[k].toLocaleString(), "xs b"); x += w; });
+      V.text(svg, 850, y + 14, `白做 ${(r.wasted / r.busy * 100).toFixed(0)}%`, "xs b", "end");
+      V.text(svg, 850, y + 28, `成功的 p99 ${(r.p99 * 1e3).toFixed(0)} ms`, "xs mute", "end");
+    });
+  })();
+
+  /* ---------- 重试风暴 ---------- */
+  (function () {
+    const host = V.$("#viz-storm"), ST = D.overload.storm;
+    let cur = 1;
+    const row = V.controls(host);
+    V.select(row, "组合", ST.map((s, i) => [String(i), s.name]), String(cur), v => { cur = +v; draw(); });
+    const ch = V.chart(host, { w: 860, h: 280, margin: { l: 64, r: 20, t: 14, b: 44 }, legend: true, endLabels: false, bands: [{ x0: 4, x1: 6, label: "负载翻倍" }],
+      x: { min: 0, max: 16, label: "时间（秒）", name: "秒", ticks: [0, 2, 4, 6, 8, 10, 12, 14, 16] },
+      y: { min: 0, max: 3500, label: "每秒请求数", tipFmt: v => Math.round(v) } });
+    function draw() {
+      const s = ST[cur];
+      ch.update([{ name: "每秒发出（含重试）", slot: 7, pts: s.sent.slice(0, 16).map((v, i) => [i + .5, v]), marks: s.sent.slice(0, 16).map((v, i) => [i + .5, v]) },
+        { name: "每秒在期限内成功", slot: 6, width: 2.4, pts: s.ok.slice(0, 16).map((v, i) => [i + .5, v]), marks: s.ok.slice(0, 16).map((v, i) => [i + .5, v]) }]);
+    }
+    draw();
+  })();
+
+  /* ---------- 告警 ---------- */
+  (function () {
+    const host = V.$("#viz-alerts"), R = D.slo.rules, INC = D.slo.incidents, SP = D.slo.spikes;
+    const names = Object.keys(R), W = 860, ml = 170, mr = 14, rowH = 34, top = 34;
+    const H = top + names.length * rowH + 40;
+    const stage = V.h("div", { class: "viz-stage", style: "position:relative" }); host.appendChild(stage);
+    const svg = V.svg(stage, W, H);
+    const tip = V.h("div", { class: "v-tip" }); stage.appendChild(tip);
+    const M = 30 * 1440, fx = m => ml + m / M * (W - ml - mr);
+    Object.entries(INC).forEach(([k, [s, d]]) => {
+      V.s("rect", { x: fx(s), y: top - 6, width: Math.max(fx(s + d) - fx(s), 3), height: names.length * rowH + 6, fill: "var(--orange)", "fill-opacity": .12 }, svg);
+      V.text(svg, fx(s) + 2, top - 10, k, "xs b", "start");
+    });
+    SP.forEach(s => V.s("path", { d: `M${fx(s)},${top - 4}l-4,-8h8z`, fill: "var(--text-2)" }, svg));
+    const inInc = (a, b) => Object.values(INC).some(([s, d]) => a < s + d + 60 && b > s);
+    names.forEach((n, i) => {
+      const y = top + i * rowH;
+      V.text(svg, ml - 8, y + 19, n, "xs b", "end");
+      V.s("line", { x1: ml, x2: W - mr, y1: y + rowH - 2, y2: y + rowH - 2, cls: "v-grid" }, svg);
+      R[n].episodes.forEach(([a, b]) => {
+        const real = inInc(a, b);
+        const r = V.s("rect", { x: fx(a), y: y + 6, width: Math.max(fx(b) - fx(a), 3), height: rowH - 14, rx: 2, fill: real ? "var(--orange)" : "var(--red)", "fill-opacity": .85 }, svg);
+        r.addEventListener("mouseenter", ev => { tip.innerHTML = `${n}<br>第 ${(a / 1440).toFixed(2)} 天起，响了 ${b - a} 分钟<br>${real ? "真告警" : "误报"}`; const bb = stage.getBoundingClientRect(); tip.style.left = (ev.clientX - bb.left) + "px"; tip.style.top = (ev.clientY - bb.top) + "px"; tip.classList.add("show"); });
+        r.addEventListener("mouseleave", () => tip.classList.remove("show"));
+      });
+    });
+    for (let d = 0; d <= 30; d += 5) V.text(svg, fx(d * 1440), H - 22, "第 " + d + " 天", "xs mute");
+  })();
+});
+</script>
+</body>
+</html>

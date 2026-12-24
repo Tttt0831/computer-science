@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>实验管理与评测 · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="04">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">课程 04 · 实验</p>
+  <h1>实验管理与评测</h1>
+  <p class="lead">训练出一个模型只是开始，接下来的问题更难回答：它到底好不好？改了一处以后高了 0.5 个百分点，是真的进步还是运气？三个月后，还能不能说清那个最好的结果是怎么跑出来的？这门课用两个真实的模型回答这些问题：上一门课从课件段落训练出的朴素贝叶斯分类器，和 FashionMNIST 上的一个小网络。先从零写各种指标，看清每个指标回答什么问题；再训练几百次网络，量出随机性有多大，用置信区间和配对检验判断一个改动是真是假；最后从零写一个实验追踪工具，用它管理一组实验，按切片分析错误。页面上的每个数字都来自脚本的真实运行。</p>
+</header>
+
+<h2 id="map">课程地图</h2>
+<p>第 1 章和第 3 章用的是<a href="../03-数据工程/index.html">数据工程</a>清洗出的 2593 个段落和那里写的分类器；第 2 章需要一个“每次训练结果都不一样”的模型，换成 FashionMNIST 上的小网络。三章的顺序是一个实验的顺序：先定下用什么数衡量，再学会判断两个数的差距能不能当真，最后把成百上千次运行管起来，从错误里找下一步该做什么。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">从一个数到一组可复现的实验</p>
+  <p class="viz-hint">点击方框进入对应章节；虚线框是相关的其他课程。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="build">从零写的小工具</h2>
+<p>每一章都有几个从零写的小程序，只用 Python 标准库和 NumPy（第 2 章的训练用 PyTorch）。它们是 scikit-learn 的指标模块、SciPy 的统计检验、MLflow 这类实验追踪工具和 Hydra 这类配置系统的极简版：功能少得多，但原理一样，而且每一个都有办法确认它做对了。</p>
+<table>
+  <thead><tr><th>程序</th><th>章</th><th>做什么</th><th>怎样确认它是对的</th></tr></thead>
+  <tbody>
+    <tr><td><a href="代码示例/metrics.py">metrics.py</a></td><td>1</td><td>混淆矩阵、阈值扫描、ROC 与 PR 曲线、AUC 与 AP、温度缩放、可靠性图与 ECE、三种平均</td><td>ROC 曲线下面积按梯形算是 0.801；换一种完全不同的算法，逐对比较 205 × 2388 对正负样本，正样本分数更高的比例也是 0.801。12 类的微平均 F1 等于准确率 46.7%</td></tr>
+    <tr><td><a href="代码示例/fmnist.py">fmnist.py</a></td><td>2</td><td>FashionMNIST 上的小全连接网络，初始权重和数据顺序分开用种子控制</td><td>同一对种子训练两次，一万个预测完全相同：后面所有的差别都只来自种子</td></tr>
+    <tr><td><a href="代码示例/stats.py">stats.py</a></td><td>2</td><td>t 分布分位数、均值的 t 区间、二项区间、自助法、McNemar 精确检验、Wilson 区间</td><td>t 分位数和统计表一致（自由度 2、4、19 时是 4.303、2.776、2.093）；自助法区间 [86.94%, 88.21%] 和二项公式的 [86.92%, 88.22%] 几乎相同</td></tr>
+    <tr><td><a href="代码示例/tracker.py">tracker.py</a></td><td>3</td><td>实验追踪：每次运行一个目录，记下配置、代码和数据的哈希、环境、指标和预测；由内容算出运行编号</td><td>同一组 16 次实验跑第二遍，一次也不重跑；只凭排第一的运行目录里的 config.json 复现，2593 个预测完全相同</td></tr>
+    <tr><td><a href="代码示例/config.py">config.py</a></td><td>3</td><td>配置系统：默认值、配置文件、命令行三层覆盖，逐项检查类型和取值范围</td><td>四种常见错误（拼错的键、类型不对、超出范围、非法的 n-gram）都被拦下，拼错的键给出最接近的正确写法</td></tr>
+  </tbody>
+</table>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>会写 Python，用过 NumPy。最好先学<a href="../03-数据工程/index.html">数据工程</a>：第 1、3 章直接用它的段落数据、分类器和按组划分。第 2 章训练网络，读过 <a href="../../02-PyTorch入门到进阶/index.html">PyTorch 入门到进阶</a>的训练循环就够；统计部分从“平均值和标准差”讲起，不需要学过统计课。</p></div>
+  <div><h4>学习环境</h4><p>Python 3.12、NumPy 2.2、PyTorch 2.7（只用 CPU）。段落数据来自数据工程的 data/paragraphs-clean.jsonl，FashionMNIST 用的是 PyTorch 入门到进阶已经下载好的原始文件，不用联网。第 2 章的四个脚本各要训练几十到上百次网络，每个要 5 到 12 分钟。</p></div>
+  <div><h4>学习方法</h4><p>按顺序学。每个演示脚本都可以直接运行，输出和页面一致：训练在 CPU 上是确定的，换一台机器、换一个 PyTorch 版本，第 2 章的数字可能略有不同，但结论不变（计时也会不同）。读完一节，试着改一个参数再运行：正类换一门课、种子数改成 3、给 B 换一个改动，看结论怎样变。</p></div>
+</div>
+
+<h2 id="code">配套代码</h2>
+<p>都在本课程的 <a href="代码示例/">代码示例/</a> 目录下，用 <code>python 文件名.py</code> 运行。演示脚本可以多给一个文件名，把结果存成 JSON 给网页画图用，不给也能正常运行。common.py 会从<a href="../03-数据工程/代码示例/">数据工程的代码示例</a>里导入分类器 textclf.py。</p>
+<table>
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="代码示例/common.py">common.py</a></td><td>1、3</td><td>读段落数据；按章分组、按课程分层的交叉验证；嵌套的训练、验证、测试划分</td></tr>
+    <tr><td><a href="代码示例/metrics.py">metrics.py</a></td><td>1</td><td>从零写的分类指标和校准</td></tr>
+    <tr><td><a href="代码示例/metrics_demo.py">metrics_demo.py</a></td><td>1</td><td>准确率与基线、混淆矩阵、阈值与两种曲线、正类比例、温度缩放、多类平均、按代价定阈值（约 5 秒）</td></tr>
+    <tr><td><a href="代码示例/fmnist.py">fmnist.py</a></td><td>2</td><td>FashionMNIST 的读取和一个可配置的小网络</td></tr>
+    <tr><td><a href="代码示例/stats.py">stats.py</a></td><td>2</td><td>从零写的区间估计和检验</td></tr>
+    <tr><td><a href="代码示例/variance_demo.py">variance_demo.py</a></td><td>2</td><td>四种种子设置各 20 次、置信区间、A 与 B 的配对比较（约 10 分钟）</td></tr>
+    <tr><td><a href="代码示例/ablation_demo.py">ablation_demo.py</a></td><td>2</td><td>四个改动，去掉一个、只加一个，各 5 对种子（约 8 分钟）</td></tr>
+    <tr><td><a href="代码示例/search_demo.py">search_demo.py</a></td><td>2</td><td>84 次密集扫描，网格搜索和三次随机搜索各 16 次（约 12 分钟）</td></tr>
+    <tr><td><a href="代码示例/reuse_demo.py">reuse_demo.py</a></td><td>2</td><td>30 个模型；看着公开部分或验证集爬山 300 次（约 5 分钟）</td></tr>
+    <tr><td><a href="代码示例/tracker.py">tracker.py</a></td><td>3</td><td>从零写的实验追踪</td></tr>
+    <tr><td><a href="代码示例/config.py">config.py</a></td><td>3</td><td>从零写的分层配置和校验</td></tr>
+    <tr><td><a href="代码示例/exp.py">exp.py</a></td><td>3</td><td>一次实验：按配置抽特征、交叉验证、算指标</td></tr>
+    <tr><td><a href="代码示例/exp_demo.py">exp_demo.py</a></td><td>3</td><td>运行目录、配置的三层、16 次实验、比较两次运行、复现（约 30 秒，全在临时目录里）</td></tr>
+    <tr><td><a href="代码示例/slices_demo.py">slices_demo.py</a></td><td>3</td><td>按切片看错误、混淆最多的课程、人工看过的 40 个错误、改进落在哪里（约 5 秒）</td></tr>
+    <tr><td><a href="代码示例/error_review.json">error_review.json</a></td><td>3</td><td>40 个随机抽出的错误，每条的人工分类和说明</td></tr>
+  </tbody>
+</table>
+
+<h2 id="extras">学完之后</h2>
+<p>学完这门课，你应该能：根据“判错了会怎样”选指标和阈值，知道准确率、F1、AUC、AP 各在什么时候误导人；检查模型给出的概率能不能当真，用温度缩放校准；量出训练的随机性，给结果配上置信区间，用配对的方法比较两个配置；设计消融实验，在验证集上做超参数搜索，守住测试集；把每次运行的配置、代码、数据和结果记下来，能比较、能复现；按切片分析错误，估计改进的上限，再决定下一步做什么。</p>
+<p>接下来是<a href="../05-训练规模化/index.html">训练规模化</a>：当一次训练要用很多张卡、跑很多天，这门课里“多跑几个种子”的代价就变得很具体，那里讲作业怎样排队、坏了怎样接着跑、给定算力该怎样分配。段落分类器和这门课的实验记录方法，会在<a href="../07-项目实践/index.html">项目实践</a>里用来做一个完整的系统。</p>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ch = n => "chapter-0" + n + ".html";
+  V.diagram("#course-map", { w: 880, h: 300,
+    nodes: [
+      { id: "de", x: 90, y: 70, w: 150, h: 60, label: "03 数据工程", sub: "段落数据 · 分类器", cls: "ghost", href: "../03-数据工程/index.html" },
+      { id: "pt", x: 90, y: 238, w: 150, h: 60, label: "PyTorch 入门", sub: "FashionMNIST", cls: "ghost", href: "../../02-PyTorch入门到进阶/index.html" },
+      { id: "c1", x: 330, y: 70, w: 230, h: 66, label: "1 指标：怎样衡量“好”", sub: "混淆矩阵 · 两种曲线 · 校准 · 代价", href: ch(1), cls: "accent" },
+      { id: "c2", x: 330, y: 238, w: 230, h: 66, label: "2 可信的比较", sub: "种子 · 区间 · 配对 · 消融 · 搜索", href: ch(2), cls: "accent" },
+      { id: "c3", x: 600, y: 154, w: 230, h: 66, label: "3 实验记录与误差分析", sub: "运行目录 · 配置 · 比较 · 切片", href: ch(3), cls: "accent" },
+      { id: "sc", x: 810, y: 62, w: 120, h: 54, label: "05 训练规模化", sub: "调度 · 容错", cls: "ghost", href: "../05-训练规模化/index.html" },
+      { id: "pj", x: 810, y: 246, w: 120, h: 54, label: "07 项目实践", sub: "段落分类器", cls: "ghost", href: "../07-项目实践/index.html" }
+    ],
+    edges: [
+      { a: "de", b: "c1", dash: true }, { a: "pt", b: "c2", dash: true },
+      { a: "c1", b: "c2", label: "用什么数比" },
+      { a: "c1", b: "c3", label: "分类器", lx: 20, ly: -6 },
+      { a: "c2", b: "c3", label: "多次运行", lx: 30, ly: 16 },
+      { a: "c3", b: "sc", dash: true }, { a: "c3", b: "pj", dash: true }
+    ]
+  });
+});
+</script>
+</body>
+</html>

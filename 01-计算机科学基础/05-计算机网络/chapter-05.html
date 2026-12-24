@@ -1,0 +1,483 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 5 章 链路层：局域网里的一跳 · 计算机网络 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="05" data-chapter="5">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">计算机网络 · 第 5 章</p>
+  <h1>链路层：局域网里的一跳</h1>
+  <p class="lead">网络层决定了下一跳是谁，但“把包交给下一跳”这件事本身，要由链路层在一条具体的链路上完成：一根网线、一段光纤、一个 Wi-Fi 信道。这一章看链路层怎样把包装进帧、怎样发现传输错误，局域网里怎样用 MAC 地址找到对方、交换机怎样学会往哪里转发，多台设备共享同一个信道时怎样避免互相干扰。最后，我们把全部五章串起来，完整走一遍打开一个网页的全过程。</p>
+  <p class="question"><b>核心问题</b>在同一个局域网里，一个帧怎样准确地交到下一台设备？</p>
+  <div class="chips"><span class="chip">约 110 分钟</span><span class="chip">7 节</span><span class="chip">交互：逐跳换帧 · CRC 计算 · 二维奇偶校验 · 以太网帧 · ARP · 交换机自学习 · 碰撞与退避 · 完整旅程</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>链路层做什么</h2>
+<div class="key">链路层负责把网络层的数据报从一个节点送到<b>相邻</b>的节点。它把数据报封装成<b>帧</b>，加上本链路使用的<b>地址</b>（MAC 地址）和<b>差错检测</b>码；在多台设备共享的信道上，还要决定谁什么时候可以发送（<b>介质访问控制</b>）；在容易出错的无线链路上，往往还要确认和重传。链路层主要由<b>网卡</b>中的硬件实现。</div>
+<div class="viz" id="viz-hop">
+  <p class="viz-title">每一跳都换一个新帧</p>
+  <p class="viz-hint">电脑发一个 IP 包给服务器，途经两台路由器。单步观察：哪些字段变了，哪些没变？</p>
+</div>
+<p>这就是分层的威力：IP 包在整个旅途中基本不变（每跳只改 TTL 和校验和），而每一段链路可以使用完全不同的技术——Wi-Fi、以太网、光纤、4G/5G——各自有自己的帧格式和地址。路由器在每一跳拆掉旧帧、按转发表决定出口，再装进适合下一条链路的新帧。</p>
+</section>
+
+<section class="sec">
+<h2>差错检测</h2>
+<div class="key">信号在传输中会受到干扰，个别比特可能翻转。发送方根据数据计算出一些<b>冗余位</b>附在后面，接收方用同样的方法重新计算并比较。最简单的是<b>奇偶校验</b>：加一位使 1 的个数为偶数，能发现奇数个比特错误。以太网和 Wi-Fi 使用更强的 <b>CRC</b>（循环冗余校验）：把数据看成一个二进制多项式，除以约定的<b>生成多项式</b> G，余数就是校验位。</div>
+<div class="viz" id="viz-crc">
+  <p class="viz-title">CRC 的模 2 除法</p>
+  <p class="viz-hint">模 2 运算中加减都是异或、没有进位。输入数据位，选择生成多项式；然后点击发出的比特，模拟传输错误。</p>
+</div>
+<p>r 位的 CRC 能检测出所有不超过 r 位的突发错误，以及绝大多数更长的错误。以太网使用 32 位的 CRC-32，硬件计算速度极快。注意它只能<b>检测</b>，不能纠正：出错的帧被直接丢弃，如果需要可靠性，由上层（例如 TCP）负责重传。</p>
+<div class="viz" id="viz-parity">
+  <p class="viz-title">二维奇偶校验：不仅能发现，还能纠正</p>
+  <p class="viz-hint">数据排成 4 行 6 列，每行、每列各加一个偶校验位（浅色）。点击任意比特翻转它。</p>
+</div>
+<p>二维奇偶校验能定位并纠正单个比特错误，这是<b>前向纠错</b>（FEC）的最简单例子：不需要重传，接收方自己修复。在重传代价很高的场合（深空通信、实时视频、存储介质）大量使用更强的纠错码；而 IP、TCP、UDP 首部使用的是更简单的<b>校验和</b>（按 16 位求和），计算快但检错能力较弱。</p>
+</section>
+
+<section class="sec">
+<h2>MAC 地址与以太网帧</h2>
+<div class="key">每块网卡出厂时都有一个 48 位的 <b>MAC 地址</b>，写成 6 个十六进制字节，如 3c:22:fb:7a:1e:05。IP 地址像邮寄地址，随着你接入的网络而变；MAC 地址像身份证号，原则上不变，只在局域网内部使用。全 1 的 <b>ff:ff:ff:ff:ff:ff</b> 是广播地址，局域网中的每台设备都会接收。</div>
+<div class="viz" id="viz-eth">
+  <p class="viz-title">以太网帧与 MAC 地址</p>
+  <p class="viz-hint">点击帧的字段查看说明。</p>
+</div>
+<p>以太网是目前最普遍的有线局域网技术，从 1970 年代的 3 Mbps 同轴电缆发展到今天的 400 Gbps 光纤，帧格式几十年基本没变。它提供的服务是无连接、不可靠的：网卡收到 CRC 错误的帧直接丢弃，不发确认也不要求重传。</p>
+</section>
+
+<section class="sec">
+<h2>ARP：从 IP 找到 MAC</h2>
+<div class="key">要在局域网里把 IP 包交给下一跳，必须知道下一跳的 MAC 地址。<b>ARP</b>（地址解析协议）负责这个翻译：发送方在局域网中<b>广播</b>一个请求“谁是 192.168.1.20？”，拥有该 IP 的主机<b>单播</b>回复自己的 MAC 地址。结果会在 <b>ARP 缓存</b>里保存几分钟，避免每个包都去问。</div>
+<div class="viz" id="viz-arp">
+  <p class="viz-title">ARP 的一问一答</p>
+  <p class="viz-hint">切换目的地址在不在本子网，单步观察。</p>
+</div>
+<p>最容易混淆的一点：当目的主机在<b>其他子网</b>时，帧的目的 MAC 是<b>默认网关</b>的 MAC，而 IP 包的目的地址仍然是最终目的地。这正是第 1 节“每跳换帧、IP 包不变”的具体体现。在电脑上运行 <code>arp -a</code>（或 <code>ip neigh</code>）可以看到本机的 ARP 缓存。</p>
+<div class="warn">ARP 没有任何认证：任何主机都可以发送伪造的 ARP 回复，声称“网关的 IP 对应我的 MAC”，从而让别人的流量都经过自己——这叫 <b>ARP 欺骗</b>，是公共 Wi-Fi 上中间人攻击的常见手段。这也是为什么应用层必须使用 TLS 加密（第 6 章）。</div>
+</section>
+
+<section class="sec">
+<h2>交换机：自学习</h2>
+<div class="key"><b>交换机</b>工作在链路层，根据帧的目的 MAC 地址决定从哪个端口转发出去。它的<b>转发表</b>不需要人工配置，而是<b>自学习</b>：每收到一个帧，就记下“源 MAC 在这个端口”；转发时，如果目的 MAC 在表中，只发往对应端口；如果不在表中（或是广播），就<b>泛洪</b>到除入端口外的所有端口。</div>
+<div class="viz" id="viz-sw">
+  <p class="viz-title">交换机的转发表是怎样学出来的</p>
+  <p class="viz-hint">四台主机分别连接交换机的 1–4 号端口。单步观察每个帧的去向和转发表的变化。</p>
+</div>
+<p>交换机对主机和路由器都是<b>透明</b>的：它不修改帧，不需要 IP 地址，traceroute 也看不到它。表项有<b>老化时间</b>（通常 5 分钟），设备换了端口也能重新学到。交换机与路由器的区别：交换机按 MAC 地址在一个局域网内转发，即插即用，但网络中所有设备都会收到广播；路由器按 IP 地址在网络之间转发，需要配置，但能隔离广播、选择最优路径。大型局域网常用 <b>VLAN</b> 把一台物理交换机划分成多个逻辑上隔离的局域网。</p>
+</section>
+
+<section class="sec">
+<h2>共享信道：CSMA</h2>
+<div class="key">早期以太网是一根所有主机共用的电缆，今天的 Wi-Fi 也是所有设备共享同一个无线信道。两台设备同时发送，信号就会<b>碰撞</b>、双双作废。<b>CSMA</b>（载波侦听多路访问）的规则是：<b>先听后说</b>——信道空闲才发送。但由于信号传播需要时间，侦听不能完全避免碰撞，所以有线以太网还要<b>边说边听</b>（CSMA/CD，碰撞检测），一旦检测到碰撞立即停止，等待一段随机时间再重试。</div>
+<div class="viz" id="viz-csma">
+  <p class="viz-title">碰撞是怎样发生的</p>
+  <p class="viz-hint">横轴是总线上的位置，纵轴是时间（向下）。A 在 0 时刻开始发送，信号要 10 μs 才能传到 B。拖动 B 开始侦听的时刻。</p>
+</div>
+<p>由此得到一个重要的约束：发送方必须在“碰撞消息”传回来之前还没发完，否则它会误以为发送成功。所以帧的发送时间至少要是往返传播时间的 2 倍——这就是以太网规定<b>最短帧长 64 字节</b>的原因。</p>
+<div class="viz" id="viz-backoff">
+  <p class="viz-title">二进制指数退避</p>
+  <p class="viz-hint">两台主机碰撞后，各自从 {0, 1, …, 2<sup>n</sup> − 1} 中随机选一个数 K，等待 K 个时隙再重试；n 是已经碰撞的次数（上限 10）。选到同一个 K 就会再次碰撞。</p>
+</div>
+<p>碰撞越多，等待的范围越大，这让协议能自动适应争用的激烈程度：设备少时很快就能重试成功，设备多时自动拉开距离。如今有线以太网几乎都是<b>全双工交换式</b>的：每台主机独占一条到交换机的链路，收发分开，根本不会碰撞，CSMA/CD 已经不再起作用。但无线网络仍然要面对共享信道：Wi-Fi 无法边发边听，所以用 <b>CSMA/CA</b>（碰撞避免）——发送前随机退避，接收方收到后回复 ACK，没收到 ACK 就认为发生了碰撞。</p>
+</section>
+
+<section class="sec">
+<h2>回顾：一个包的完整旅程</h2>
+<div class="key">现在我们已经认识了从应用层到链路层的每一层。把它们串起来：一台笔记本刚连上 Wi-Fi，用户在浏览器里输入 example.com 按下回车，到页面显示出来，背后依次发生了 DHCP、ARP、DNS、TCP、TLS、HTTP 这一整串协议交互。</div>
+<div class="viz" id="viz-journey">
+  <p class="viz-title">打开一个网页的全过程</p>
+  <p class="viz-hint">单步执行。下方的色块显示当前这个消息由哪几层封装而成。</p>
+</div>
+<p>这里的每一步都可以在第 1–5 章找到详细的讲解。注意各层是怎样各司其职又相互依赖的：没有 DHCP 就没有 IP 地址；没有 ARP 就不知道网关的 MAC，一个包都发不出去；没有 DNS 就不知道服务器在哪里；TCP 提供可靠的字节流，TLS 在其上加密，HTTP 才能放心地传输网页。下一章我们来看 TLS 是怎样保护这一切的，以及当某一步出了问题时，怎样一层一层地排查。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>链路层的职责</b>封装成帧、MAC 寻址、差错检测、介质访问控制；每一跳都换新帧。</div>
+  <div><b>差错检测</b>奇偶校验、二维奇偶校验（可纠正单比特错误）、CRC（模 2 除法的余数）。</div>
+  <div><b>MAC 与以太网</b>48 位 MAC 地址，前 3 字节为厂商编号；帧含目的/源 MAC、类型、数据、CRC。</div>
+  <div><b>ARP</b>广播请求、单播应答、缓存结果；跨子网时目的 MAC 是网关。</div>
+  <div><b>交换机</b>按源 MAC 自学习，按目的 MAC 转发，未知或广播则泛洪；对主机透明。</div>
+  <div><b>CSMA</b>先听后说；CSMA/CD 边说边听、二进制指数退避；Wi-Fi 用 CSMA/CA。</div>
+  <div><b>完整旅程</b>DHCP → ARP → DNS → TCP → TLS → HTTP，各层相互依赖。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>数据 D = 1101，生成多项式 G = 1011。求 CRC 校验位 R 以及发送的比特串。如果接收方收到 1100001，能发现错误吗？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>G 有 4 位，r = 3，在 D 后补 3 个 0 得 1101000，模 2 除以 1011 得余数 001，所以 R = 001，发送 1101001。收到 1100001 时（第 4 位翻转），用 1011 去除余数不为 0，能发现错误。可以在本节的 CRC 演示中验证。</div></details></li>
+  <li><p>主机 A（192.168.1.10/24）要分别给 192.168.1.20 和 8.8.8.8 发包。两种情况下，A 发出的以太网帧的目的 MAC 地址和 IP 包的目的地址各是什么？A 需要对哪个 IP 地址发 ARP 请求？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>发给 192.168.1.20：同一子网，ARP 解析 192.168.1.20，帧的目的 MAC 是该主机的 MAC，IP 目的地址 192.168.1.20。发给 8.8.8.8：不在本子网，ARP 解析默认网关（如 192.168.1.1），帧的目的 MAC 是网关的 MAC，而 IP 目的地址仍是 8.8.8.8。</div></details></li>
+  <li><p>一台刚启动的交换机（转发表为空）依次收到：A→B、B→A、C→B、A→广播。分别说明每个帧从哪些端口发出，以及最终的转发表（A、B、C 分别接在端口 1、2、3，交换机共 4 个端口）。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>A→B：学到 A@1；B 未知，泛洪到 2、3、4。B→A：学到 B@2；A 已知，只发往 1。C→B：学到 C@3；B 已知，只发往 2。A→广播：刷新 A@1；广播帧泛洪到 2、3、4。最终转发表：A→1，B→2，C→3。</div></details></li>
+  <li><p>一个 10 Mbps 的共享以太网，两端相距 2000 米，信号传播速度为 2×10<sup>8</sup> m/s。为了保证 CSMA/CD 能检测到所有碰撞，最短帧长是多少比特？如果速率提高到 100 Mbps 而最短帧长不变，网络的最大长度要怎样变化？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>单程传播时延 τ = 2000 / (2×10<sup>8</sup>) = 10 μs。发送时间必须至少为 2τ = 20 μs，最短帧长 = 20 μs × 10 Mbps = 200 比特。速率提高 10 倍而帧长不变，发送时间缩短为 1/10，所以 2τ 也必须缩短为 1/10，网络最大长度降为 200 米。这正是快速以太网缩短了允许的网段长度、而更高速的以太网干脆放弃共享总线、改用全双工交换的原因之一。</div></details></li>
+  <li><p>为什么 traceroute 能显示路径上的路由器，却从来看不到交换机？一个帧经过交换机时，源 MAC 地址会变吗？经过路由器时呢？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>traceroute 依靠 IP 层的 TTL：每台路由器把 TTL 减 1，减到 0 时回送 ICMP 超时消息。交换机工作在链路层，既不看也不改 IP 首部，TTL 不会因它而减少，它也不发 ICMP 消息，所以对 traceroute 透明。经过交换机时帧原样转发，源 MAC 不变；经过路由器时，路由器拆掉旧帧、在出接口上重新封装，新帧的源 MAC 是路由器出接口的 MAC，目的 MAC 是下一跳的 MAC。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="chapter-04.html">第 4 章 网络层：IP 与路由</a> <span class="muted">— 本章的 ARP 与第 4 章的转发表、DHCP 一起，构成了主机发出第一个包所需的全部配置</span></li>
+  <li><a href="../04-操作系统/chapter-05.html">「操作系统」第 5 章 文件系统与 I/O</a> <span class="muted">— 网卡是一种 I/O 设备：中断、DMA 和驱动程序把帧送进内核</span></li>
+  <li><b>延伸</b> <span class="muted">— 《计算机网络：自顶向下方法》第 6、7 章（链路层、无线网络）；用 Wireshark 抓包时打开“以太网”一层查看 MAC 地址和类型字段；在命令行运行 <code>arp -a</code> 查看 ARP 缓存，<code>ip link</code>（Windows 用 <code>getmac</code>）查看本机网卡的 MAC 地址。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 210,
+    groups: [{ x: 8, y: 10, w: 392, h: 190, label: "一条链路上的帧" }, { x: 410, y: 10, w: 442, h: 190, label: "局域网" }],
+    nodes: [
+      { s: 1, x: 104, y: 62, t: "链路层做什么", w: 170 },
+      { s: 2, x: 300, y: 62, t: "差错检测", w: 170 },
+      { s: 3, x: 300, y: 150, t: "MAC 与以太网帧", w: 170, cls: "accent" },
+      { s: 4, x: 520, y: 62, t: "ARP", w: 180, cls: "accent" },
+      { s: 5, x: 520, y: 150, t: "交换机：自学习", w: 180, cls: "accent" },
+      { s: 6, x: 745, y: 150, t: "共享信道：CSMA", w: 180 },
+      { s: 7, x: 745, y: 62, t: "回顾：完整旅程", w: 180 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 1, b: 3 }, { a: 3, b: 4 }, { a: 3, b: 5 }, { a: 5, b: 6 }, { a: 4, b: 7 }]
+  });
+
+  /* 5.1 逐跳换帧 */
+  (function () {
+    const host = V.$("#viz-hop");
+    const svg = V.svg(host, 790, 300);
+    const N = [["电脑", "10.0.1.5"], ["路由器 R1", ""], ["路由器 R2", ""], ["服务器", "10.0.3.9"]];
+    const X = [90, 320, 550, 720];
+    const H = [
+      { link: "Wi-Fi", src: "电脑 a4:5e:…:01", dst: "R1 左口 70:3a:…:fe", ttl: 64, type: "802.11 帧" },
+      { link: "以太网", src: "R1 右口 70:3a:…:11", dst: "R2 左口 00:1b:…:21", ttl: 63, type: "以太网帧" },
+      { link: "以太网", src: "R2 右口 00:1b:…:22", dst: "服务器 52:54:…:09", ttl: 62, type: "以太网帧" }
+    ];
+    const steps = H.map((h, k) => ({ k, text: k === 0 ? "电脑把 IP 包装进 Wi-Fi 帧，目的 MAC 是第一跳路由器 R1（无线接入点）的地址。" : k === 1 ? "R1 收到帧，校验 CRC 后拆掉 Wi-Fi 帧，取出 IP 包，查转发表决定下一跳 R2，把 TTL 减 1，再装进一个<b>新的以太网帧</b>：源 MAC 是 R1 出接口的地址，目的 MAC 是 R2 的地址。" : "R2 同样拆帧、查表、TTL 减 1、重新封装，最后一段链路把帧交给服务器。三段链路，三个不同的帧；IP 源地址和目的地址始终没变。" }));
+    V.stepper(host, { steps, auto: 2200, render(S) {
+      V.clear(svg);
+      N.forEach(([t, ip], i) => {
+        V.box(svg, X[i] - 60, 20, 120, 46, { label: t, sub: ip, cls: i === S.k || i === S.k + 1 ? "hl" : "info", labelCls: "sm b", subCls: "xs mono" });
+        if (i) { V.line(svg, X[i - 1] + 60, 43, X[i] - 60, 43, i - 1 === S.k ? "hl" : "thin"); V.text(svg, (X[i - 1] + X[i]) / 2, 34, H[i - 1].link, "xs b"); }
+      });
+      const h = H[S.k];
+      V.text(svg, 40, 100, "这一跳上的" + h.type, "xs b mute", "start");
+      const y = 112;
+      V.box(svg, 40, y, 260, 70, { cls: "violet" });
+      V.text(svg, 52, y + 18, "链路层首部（每跳都换）", "xs b", "start");
+      V.text(svg, 52, y + 38, "源 MAC  " + h.src, "xs", "start");
+      V.text(svg, 52, y + 56, "目的 MAC  " + h.dst, "xs", "start");
+      V.box(svg, 304, y, 220, 70, { cls: "info" });
+      V.text(svg, 316, y + 18, "IP 首部（基本不变）", "xs b", "start");
+      V.text(svg, 316, y + 38, "10.0.1.5 → 10.0.3.9", "xs mono", "start");
+      V.text(svg, 316, y + 56, "TTL = " + h.ttl, "xs mono b", "start");
+      V.box(svg, 528, y, 150, 70, { label: "TCP 报文段", sub: "完全不变", cls: "ok", labelCls: "sm b", subCls: "xs" });
+      V.box(svg, 682, y, 68, 70, { label: "CRC", sub: "重算", cls: "violet", labelCls: "sm b", subCls: "xs" });
+      V.text(svg, 395, 220, "跳 " + (S.k + 1) + " / 3：" + N[S.k][0] + " → " + N[S.k + 1][0], "sm b");
+      V.text(svg, 395, 246, S.k === 0 ? "无线链路：帧里实际有 3 个 MAC 地址字段（还包括接入点），并有确认与重传" : "有线以太网：CRC 出错就丢弃，不重传", "xs mute");
+    } });
+  })();
+
+  /* 5.2 CRC */
+  (function () {
+    const host = V.$("#viz-crc");
+    const row = V.controls(host);
+    let D = "101110", G = "1001", flips = new Set();
+    V.input(row, "数据 D", D, v => { v = v.replace(/[^01]/g, "").slice(0, 14); if (v) { D = v; flips.clear(); draw(); } }, { style: "width:150px" });
+    V.seg(row, [["1001", "G = 1001"], ["1011", "G = 1011"], ["10011", "G = 10011"]], G, v => { G = v; flips.clear(); draw(); });
+    const dv = V.svg(host, 790, 200);
+    const svg = V.svg(host, 790, 110);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function div(bits, g) {
+      const a = bits.split("").map(Number), Gb = g.split("").map(Number), lines = [];
+      lines.push({ off: 0, bits: a.join(""), note: "D 后补 " + (g.length - 1) + " 个 0" });
+      for (let i = 0; i + Gb.length <= a.length; i++) {
+        if (!a[i]) continue;
+        lines.push({ off: i, bits: g, note: "第 " + i + " 位是 1，在这里异或 G", g: true });
+        Gb.forEach((b, j) => a[i + j] ^= b);
+        lines.push({ off: 0, bits: a.join(""), lead: i + 1 });
+      }
+      return { rem: a.slice(a.length - (g.length - 1)).join(""), lines };
+    }
+    function draw() {
+      const r = G.length - 1, R = div(D + "0".repeat(r), G);
+      V.clear(dv);
+      const CWD = 15, X0 = 40, LH = 19, nb = D.length + r;
+      R.lines.forEach((L, k) => {
+        const yy = 16 + k * LH;
+        L.bits.split("").forEach((b, j) => V.text(dv, X0 + (L.off + j) * CWD, yy, b, "sm mono" + (L.g ? " b" : L.lead && j < L.lead ? " mute" : ""), "middle"));
+        if (L.g) V.line(dv, X0 + L.off * CWD - 6, yy + 9, X0 + (L.off + L.bits.length - 1) * CWD + 6, yy + 9, "thin");
+        if (L.note) V.text(dv, X0 + nb * CWD + 16, yy, L.note, "xs mute", "start");
+      });
+      const yr = 16 + R.lines.length * LH + 4;
+      V.rect(dv, X0 + D.length * CWD - 8, yr - 11, r * CWD + 1, 22, "violet", 4);
+      R.rem.split("").forEach((b, j) => V.text(dv, X0 + (D.length + j) * CWD, yr, b, "sm mono b"));
+      V.text(dv, X0 + nb * CWD + 16, yr, "余数 R = " + R.rem + "：最后 " + r + " 位", "xs b", "start");
+      dv.setAttribute("viewBox", "0 0 790 " + (yr + 16));
+      const sent = D + R.rem, recv = sent.split("").map((b, i) => flips.has(i) ? 1 - b : +b).join("");
+      V.clear(svg);
+      V.text(svg, 20, 16, "发送的比特（点击翻转，模拟传输错误）", "xs b mute", "start");
+      sent.split("").forEach((b, i) => {
+        const x = 20 + i * 36, f = flips.has(i);
+        const g = V.box(svg, x, 26, 32, 34, { label: f ? String(1 - b) : b, cls: f ? "bad" : i < D.length ? "info" : "violet", labelCls: "sm mono b" });
+        g.style.cursor = "pointer"; g.addEventListener("click", () => { f ? flips.delete(i) : flips.add(i); draw(); });
+      });
+      V.text(svg, 20 + D.length * 18, 76, "数据 D", "xs mute"); V.text(svg, 20 + (D.length + r / 2) * 36 - 2, 76, "校验位 R", "xs mute");
+      const chk = div(recv, G).rem;
+      out.innerHTML = `发送 <b>${D}</b><b>${R.rem}</b>。接收方把收到的 ${recv} 除以 G，余数为 <b>${chk}</b>：` +
+        (/^0+$/.test(chk) ? (flips.size ? "<b>余数为 0，这个错误没有被发现</b>——翻转的位恰好构成了 G 的倍数，这种情况非常罕见。" : "余数为 0，认为传输正确。") : "余数不为 0，<b>检测到错误</b>，丢弃这一帧。");
+    }
+    draw();
+  })();
+
+  /* 5.2b 二维奇偶校验 */
+  (function () {
+    const host = V.$("#viz-parity");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 250);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const DATA = [[1, 0, 1, 0, 1, 1], [1, 1, 1, 1, 0, 0], [0, 1, 1, 1, 0, 1], [0, 0, 1, 0, 1, 0]];
+    const R = 4, C = 6;
+    const orig = DATA.map(r => r.concat([r.reduce((a, b) => a ^ b, 0)]));
+    orig.push(V.range(C + 1).map(j => orig.reduce((a, r) => a ^ r[j], 0)));
+    let M = orig.map(r => r.slice());
+    V.button(row, "复原", () => { M = orig.map(r => r.slice()); draw(); });
+    function draw() {
+      V.clear(svg);
+      const badR = V.range(R + 1).filter(i => M[i].reduce((a, b) => a ^ b, 0));
+      const badC = V.range(C + 1).filter(j => M.reduce((a, r) => a ^ r[j], 0));
+      const X0 = 230, Y0 = 20, S = 40;
+      M.forEach((r, i) => r.forEach((b, j) => {
+        const par = i === R || j === C, flipped = b !== orig[i][j];
+        const g = V.box(svg, X0 + j * S + (j === C ? 10 : 0), Y0 + i * S + (i === R ? 10 : 0), S - 4, S - 4, { label: String(b), cls: flipped ? "bad" : par ? "fill" : "info", labelCls: "sm mono b" });
+        g.style.cursor = "pointer"; g.addEventListener("click", () => { M[i][j] ^= 1; draw(); });
+      }));
+      V.range(R + 1).forEach(i => V.text(svg, X0 + (C + 1) * S + 24, Y0 + i * S + (i === R ? 10 : 0) + 18, badR.includes(i) ? "✗ 本行 1 的个数为奇数" : "✓", badR.includes(i) ? "xs b" : "xs mute", "start"));
+      V.range(C + 1).forEach(j => V.text(svg, X0 + j * S + (j === C ? 10 : 0) + 18, Y0 + (R + 1) * S + 24, badC.includes(j) ? "✗" : "✓", badC.includes(j) ? "sm b" : "xs mute"));
+      V.text(svg, X0 - 14, Y0 + 2 * S, "数据位", "xs b mute", "end");
+      V.text(svg, X0 - 14, Y0 + R * S + 28, "列校验行", "xs b mute", "end");
+      V.text(svg, X0 + C * S + 28, 12, "行校验", "xs b mute");
+      const nf = M.reduce((a, r, i) => a + r.filter((b, j) => b !== orig[i][j]).length, 0);
+      out.innerHTML = !badR.length && !badC.length ? (nf ? `翻转了 ${nf} 位，但所有行和列的校验都通过了——这种错误模式（例如一个矩形的四个角）无法被发现。` : "所有行和列的 1 的个数都是偶数，没有发现错误。点击一个比特试试。")
+        : badR.length === 1 && badC.length === 1 ? `第 ${badR[0] + 1} 行和第 ${badC[0] + 1} 列的校验同时失败，错误一定在它们的交叉处。接收方把这一位翻转回来，就<b>纠正</b>了错误，无需重传。`
+        : `${badR.length} 行、${badC.length} 列校验失败。能<b>检测</b>到出错，但无法确定是哪几位，不能纠正。`;
+    }
+    draw();
+  })();
+
+  /* 5.3 以太网帧 */
+  (function () {
+    const host = V.$("#viz-eth");
+    const svg = V.svg(host, 790, 250);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const F = [
+      ["前导码", "8 B", 90, "7 字节的 10101010 加 1 字节的 10101011（帧起始定界符）。交替的 0 和 1 让接收方的时钟与发送方同步，不计入帧长。"],
+      ["目的 MAC", "6 B", 120, "接收方网卡的地址。网卡只接收目的地址是自己、广播地址（ff:ff:ff:ff:ff:ff）或已加入的组播地址的帧，其他帧直接忽略。放在最前面，是为了网卡能尽早判断要不要接收。"],
+      ["源 MAC", "6 B", 120, "发送方网卡的地址。交换机就是根据它来学习“哪台设备在哪个端口”的。"],
+      ["类型", "2 B", 70, "载荷属于哪个网络层协议：0x0800 是 IPv4，0x86DD 是 IPv6，0x0806 是 ARP。接收方据此把数据交给正确的上层协议（链路层的多路分解）。"],
+      ["数据", "46–1500 B", 280, "网络层的数据报。最多 1500 字节（即以太网的 MTU）；不足 46 字节时要填充，使整个帧至少 64 字节，这与碰撞检测有关（本章第 6 节）。"],
+      ["CRC", "4 B", 70, "覆盖从目的地址到数据的 CRC-32 校验码。出错的帧被直接丢弃。"]
+    ];
+    let sel = 1;
+    function draw() {
+      V.clear(svg);
+      let x = 20;
+      F.forEach(([n, b, w], i) => {
+        const g = V.box(svg, x, 20, w - 4, 56, { label: n, sub: b, cls: i === sel ? "hl" : i === 4 ? "ok" : i === 0 ? "fill" : "violet", labelCls: "sm b", subCls: "xs" });
+        g.style.cursor = "pointer"; g.addEventListener("click", () => { sel = i; draw(); });
+        x += w;
+      });
+      V.text(svg, 20, 112, "MAC 地址的结构：", "xs b mute", "start");
+      const B = ["3c", "22", "fb", "7a", "1e", "05"];
+      B.forEach((b, i) => V.box(svg, 140 + i * 76, 96, 70, 36, { label: b, cls: i < 3 ? "info" : "yellow", labelCls: "sm mono b" }));
+      V.line(svg, 140, 142, 362, 142, "acc"); V.text(svg, 251, 158, "厂商编号 OUI（由 IEEE 分配）", "xs b");
+      V.line(svg, 368, 142, 590, 142, "acc"); V.text(svg, 479, 158, "厂商自行分配的序号", "xs b");
+      V.text(svg, 140, 190, "第 1 字节 3c = 0011 1100：", "xs b", "start");
+      V.text(svg, 140, 210, "最低位 0 → 单播（1 表示组播；广播地址全为 1）", "xs", "start");
+      V.text(svg, 140, 228, "次低位 0 → 全球唯一（1 表示本地分配：手机连 Wi-Fi 时常用随机 MAC 保护隐私）", "xs", "start");
+      out.innerHTML = "<b>" + F[sel][0] + "</b>（" + F[sel][1] + "）：" + F[sel][3];
+    }
+    draw();
+  })();
+
+  /* 5.4 ARP */
+  (function () {
+    const host = V.$("#viz-arp");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 330);
+    const P = { A: [110, 60, "主机 A", "192.168.1.10", "…:0a"], B: [680, 60, "主机 B", "192.168.1.20", "…:14"], C: [110, 220, "主机 C", "192.168.1.30", "…:1e"], R: [680, 220, "网关路由器", "192.168.1.1", "…:01"] };
+    const SW = [395, 140];
+    let remote = false;
+    function steps() {
+      const T = remote ? "R" : "B", tip = remote ? "192.168.1.1" : "192.168.1.20";
+      return [
+        { phase: "need", cache: [], text: remote ? "A 要发包给 8.8.8.8。用子网掩码一算，8.8.8.8 不在 192.168.1.0/24 内，所以要交给默认网关 192.168.1.1——需要<b>网关</b>的 MAC 地址。ARP 缓存里没有。" : "A 要发包给 192.168.1.20，它和自己在同一子网，可以直接送达，但需要知道对方的 MAC 地址。ARP 缓存里没有。" },
+        { phase: "bcast", cache: [], text: `A 广播 ARP 请求（目的 MAC ff:ff:ff:ff:ff:ff）：“谁是 ${tip}？请告诉 192.168.1.10（…:0a）。”交换机把广播帧泛洪到所有端口，局域网里每台设备都收到了。` },
+        { phase: "reply", cache: [], T, text: `只有 ${tip} 的主人回应，用<b>单播</b>直接回复 A：“${tip} 在 ${P[T][4]}。”其他设备发现问的不是自己，忽略这个请求。（${P[T][2]}顺便也记下了 A 的映射。）` },
+        { phase: "send", cache: [[tip, P[T][4]]], T, text: remote ? "A 把映射存入 ARP 缓存，然后发出帧：目的 MAC = 网关的 …:01，而 IP 包的目的地址仍然是 <b>8.8.8.8</b>。网关收到后再按转发表把它送往下一跳。" : "A 把映射存入 ARP 缓存（几分钟后过期），然后发出帧：目的 MAC = …:14，IP 目的地址 = 192.168.1.20。之后再发给 B 的包直接查缓存，不再广播。" }
+      ];
+    }
+    const st = V.stepper(host, { steps: steps(), auto: 2000, render(S) {
+      V.clear(svg);
+      V.box(svg, SW[0] - 60, SW[1] - 24, 120, 48, { label: "交换机", cls: "fill", labelCls: "sm b" });
+      Object.entries(P).forEach(([k, [x, y, t, ip, mac]]) => {
+        const bc = S.phase === "bcast" && k !== "A";
+        const cls = k === "A" ? "accent" : S.T === k && S.phase !== "need" ? "hl" : bc ? "yellow" : "info";
+        V.line(svg, x, y, SW[0], SW[1], (S.phase === "bcast") || (S.T === k && S.phase !== "need") && k !== "A" || (k === "A" && S.phase !== "need") ? "acc" : "thin");
+        V.box(svg, x - 80, y - 26, 160, 52, { label: t + " " + ip, sub: "MAC " + mac, cls, labelCls: "xs b", subCls: "xs mono" });
+      });
+      if (S.phase === "bcast") { V.text(svg, 395, 196, "ARP 请求（广播）", "xs b"); V.text(svg, 395, 212, "谁是 " + (remote ? "192.168.1.1" : "192.168.1.20") + "？", "xs"); }
+      if (S.phase === "reply") { V.arrow(svg, P[S.T][0] - 80, P[S.T][1] + (S.T === "B" ? 6 : -6), P.A[0] + 80, P.A[1] + 6, { cls: "hl", label: "ARP 应答（单播）：" + (remote ? "192.168.1.1" : "192.168.1.20") + " 在 " + P[S.T][4], ly: S.T === "B" ? -12 : 18 }); }
+      if (S.phase === "send") {
+        V.box(svg, 200, 262, 390, 50, { cls: "ok" });
+        V.text(svg, 214, 280, "帧：目的 MAC " + P[S.T][4] + "　|　IP 包：目的 " + (remote ? "8.8.8.8" : "192.168.1.20"), "xs b", "start");
+        V.text(svg, 214, 298, "A 的 ARP 缓存：" + S.cache.map(c => c[0] + " → " + c[1]).join("，"), "xs", "start");
+      }
+    } });
+    V.seg(row, [["0", "目的 192.168.1.20（同一子网）"], ["1", "目的 8.8.8.8（其他网络）"]], "0", v => { remote = v === "1"; st.setSteps(steps()); });
+  })();
+
+  /* 5.5 交换机自学习 */
+  (function () {
+    const host = V.$("#viz-sw");
+    const svg = V.svg(host, 790, 300);
+    const H = { A: [1, 90, 60], B: [2, 90, 230], C: [3, 440, 60], D: [4, 440, 230] };
+    const FR = [["A", "B"], ["B", "A"], ["C", "A"], ["A", "C"], ["D", "广播"], ["B", "D"]];
+    const steps = []; const table = {};
+    FR.forEach(([s, d]) => {
+      const learned = !table[s]; table[s] = H[s][0];
+      const known = d !== "广播" && table[d];
+      const outs = known ? [table[d]] : [1, 2, 3, 4].filter(p => p !== H[s][0]);
+      steps.push({ s, d, outs, tbl: { ...table }, learned, known,
+        text: `${s} 发往 ${d}，从端口 ${H[s][0]} 进入。` + (learned ? `交换机学到：${s} 在端口 ${H[s][0]}。` : `${s} 已在表中，刷新它的老化计时。`) +
+          (d === "广播" ? "目的是广播地址，泛洪到其他所有端口。" : known ? `表中有 ${d}（端口 ${table[d]}），只从这一个端口发出，其他主机完全收不到。` : `表中还没有 ${d}，只好<b>泛洪</b>到其他所有端口；不相干的主机收到后发现不是给自己的，丢弃。`) });
+    });
+    V.stepper(host, { steps, auto: 2000, render(S) {
+      V.clear(svg);
+      const SX = 265, SY = 145;
+      V.box(svg, SX - 70, SY - 40, 140, 80, { label: "交换机", cls: "fill", labelCls: "sm b" });
+      const PP = { 1: [SX - 70, SY - 22], 2: [SX - 70, SY + 22], 3: [SX + 70, SY - 22], 4: [SX + 70, SY + 22] };
+      Object.entries(H).forEach(([n, [p, x, y]]) => {
+        const isSrc = n === S.s, rcv = S.outs.includes(p);
+        V.line(svg, x + (x < SX ? 50 : -50), y, PP[p][0], PP[p][1], isSrc || rcv ? "acc" : "thin");
+        V.text(svg, PP[p][0] + (x < SX ? 12 : -12), PP[p][1], String(p), "xs b mono");
+        V.box(svg, x - 50, y - 24, 100, 48, { label: "主机 " + n, sub: isSrc ? "发送" : rcv ? (S.d === n ? "收到（是给我的）" : S.d === "广播" ? "收到广播" : "收到，丢弃") : "", cls: isSrc ? "accent" : rcv ? (S.d === n || S.d === "广播" ? "ok" : "yellow") : "fill", labelCls: "sm b", subCls: "xs" });
+      });
+      V.text(svg, 240, 22, "帧：" + S.s + " → " + S.d, "sm b");
+      V.text(svg, 600, 40, "转发表", "xs b mute", "start");
+      V.text(svg, 600, 62, "MAC", "xs b", "start"); V.text(svg, 690, 62, "端口", "xs b", "start");
+      const rows = Object.entries(S.tbl);
+      rows.forEach(([m, p], k) => { V.rect(svg, 592, 72 + k * 28, 160, 24, m === S.s && S.learned ? "hl" : "fill", 4); V.text(svg, 604, 84 + k * 28, "主机 " + m, "xs", "start"); V.text(svg, 700, 84 + k * 28, p, "xs mono b", "start"); });
+    } });
+  })();
+
+  /* 5.6 CSMA/CD 时空图 */
+  (function () {
+    const host = V.$("#viz-csma");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 380);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let tB = 4;
+    V.slider(row, "B 开始侦听的时刻", 0, 20, tB, 1, v => { tB = v; draw(); }, v => v + " μs");
+    const XA = 130, XB = 660, TAU = 10, T = 30, y = t => 46 + t * 5.4;
+    const poly = (pts, cls) => V.s("path", { d: "M" + pts.map(([x, t]) => x + "," + y(Math.min(t, 64))).join(" L") + " Z", cls: "v-box " + cls, "fill-opacity": 0.55 }, svg);
+    function draw() {
+      V.clear(svg);
+      V.box(svg, XA - 40, 6, 80, 28, { label: "主机 A", cls: "accent" }); V.box(svg, XB - 40, 6, 80, 28, { label: "主机 B", cls: "accent" });
+      V.line(svg, XA, 34, XA, 372, "thin dash"); V.line(svg, XB, 34, XB, 372, "thin dash");
+      [0, 10, 20, 30, 40, 50, 60].forEach(t => { V.line(svg, XA - 6, y(t), XA, y(t), "thin"); V.text(svg, XA - 10, y(t), t + " μs", "xs mono mute", "end"); });
+      const coll = tB < TAU;
+      let eA, eB, sB;
+      if (coll) { sB = tB; eB = TAU + 2; eA = tB + TAU + 2; }
+      else { sB = T + TAU + 1; eB = sB + T; eA = T; }
+      poly([[XA, 0], [XB, TAU], [XB, eA + TAU], [XA, eA]], "info");
+      poly([[XB, sB], [XA, sB + TAU], [XA, eB + TAU], [XB, eB]], "yellow");
+      V.text(svg, XA + 10, y(0) + 2, "A 开始发送", "xs b", "start");
+      V.circle(svg, XB, y(tB), 5, coll ? "yellow" : "fill");
+      V.text(svg, XB + 10, y(tB), coll ? "B 侦听：空闲，开始发送" : "B 侦听：忙，推迟", "xs b", "start");
+      if (coll) {
+        V.text(svg, XB + 10, y(TAU) + 14, "B 在 " + TAU + " μs 检测到碰撞，停止", "xs b", "start");
+        V.text(svg, XA + 10, y(tB + TAU) + 4, "A 在 " + (tB + TAU) + " μs 检测到碰撞，停止", "xs b", "start");
+        V.text(svg, (XA + XB) / 2 + (XB - XA) * (tB / TAU) / 2, y((tB + TAU) / 2), "✕ 碰撞", "sm b");
+      } else {
+        V.text(svg, XA + 10, y(T) + 4, "A 发送完毕（帧长 " + T + " μs）", "xs b", "start");
+        V.text(svg, XB + 10, y(sB) + 4, "B 等信道空闲后才开始发送", "xs b", "start");
+      }
+      out.innerHTML = coll ? `B 在 ${tB} μs 侦听时，A 的信号要到 ${TAU} μs 才传到 B，B 误以为信道空闲而开始发送。两个信号在总线上相遇，B 在 ${TAU} μs、A 在 ${tB + TAU} μs 检测到碰撞。最坏情况下（B 恰好在 ${TAU} μs 前一刻开始），A 要等 2τ = ${2 * TAU} μs 才知道碰撞——所以 A 的帧至少要发送 2τ 那么久。`
+        : `B 在 ${tB} μs 侦听时 A 的信号已经到达，B 检测到信道忙，等待 A 发送结束（信号尾部在 ${T + TAU} μs 离开 B）后再发送。“先听后说”成功避免了碰撞。`;
+    }
+    draw();
+  })();
+
+  /* 5.6b 指数退避 */
+  (function () {
+    const host = V.$("#viz-backoff");
+    const row = V.controls(host);
+    const tbl = V.h("table", { class: "tbl center", style: "font-size:13.5px" }); host.appendChild(tbl);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function run() {
+      const rows = []; let n = 0;
+      while (n < 16) {
+        n++; const m = Math.min(n, 10), k = 2 ** m;
+        const a = Math.floor(Math.random() * k), b = Math.floor(Math.random() * k);
+        rows.push([n, k, a, b, a === b]);
+        if (a !== b) break;
+      }
+      tbl.innerHTML = "<thead><tr><th>第几次碰撞 n</th><th>K 的取值范围</th><th>A 选的 K</th><th>B 选的 K</th><th>结果</th></tr></thead><tbody>" +
+        rows.map(([n, k, a, b, same]) => `<tr><td>${n}</td><td>0 – ${k - 1}</td><td>${a}</td><td>${b}</td><td>${same ? "相同，再次碰撞" : (a < b ? "A" : "B") + " 先发送，成功"}</td></tr>`).join("") + "</tbody>";
+      out.innerHTML = `这一次经过 <b>${rows.length}</b> 轮退避才错开。两台主机在第 n 轮选到同一个 K 的概率是 1/2<sup>n</sup>：第 1 轮 50%，第 2 轮 25%，第 3 轮 12.5%……再点一次“重新模拟”看看。`;
+    }
+    V.button(row, "重新模拟", run, "primary");
+    run();
+  })();
+
+  /* 5.7 完整旅程 */
+  (function () {
+    const host = V.$("#viz-journey");
+    const svg = V.svg(host, 790, 330);
+    const N = { pc: [70, 120, "笔记本", "Wi-Fi 刚连上"], ap: [230, 120, "家庭路由器", "192.168.1.1"], isp: [420, 120, "运营商网络", "OSPF · BGP"], dns: [650, 45, "DNS 服务器", "8.8.8.8"], web: [650, 195, "网站服务器", "93.184.215.14"] };
+    const LAY = { app: ["应用层", "violet"], tr: ["传输层", "info"], net: ["网络层", "ok"], link: ["链路层", "yellow"] };
+    const steps = [
+      { a: "pc", b: "ap", label: "DHCP Discover / Offer / Request / ACK", stack: [["app", "DHCP"], ["tr", "UDP 68 → 67"], ["net", "0.0.0.0 → 255.255.255.255"], ["link", "广播 ff:ff:ff:ff:ff:ff"]], text: "<b>DHCP</b>（第 4 章）：笔记本还没有 IP 地址，只能用广播。四步之后得到：IP 192.168.1.10/24，默认网关 192.168.1.1，DNS 服务器 8.8.8.8。" },
+      { a: "pc", b: "ap", label: "ARP：谁是 192.168.1.1？", stack: [["link", "ARP 请求，目的 MAC ff:ff:ff:ff:ff:ff"]], text: "<b>ARP</b>（本章）：要发往 8.8.8.8 的包必须先交给网关，所以先广播 ARP 请求，得到网关的 MAC 地址。ARP 直接封装在以太网帧里，没有 IP 首部。" },
+      { a: "pc", b: "dns", via: true, label: "DNS 查询 example.com 的 A 记录", stack: [["app", "DNS 查询"], ["tr", "UDP 53"], ["net", "192.168.1.10 → 8.8.8.8"], ["link", "目的 MAC = 网关"]], text: "<b>DNS</b>（第 2 章）：查询经 UDP 发往 8.8.8.8。帧发给网关，网关做 NAT（第 4 章）后，由运营商内部的 OSPF 和运营商之间的 BGP 选出的路径逐跳转发。回答：93.184.215.14。" },
+      { a: "pc", b: "web", via: true, label: "TCP 三次握手", stack: [["tr", "SYN → SYN+ACK → ACK，端口 443"], ["net", "192.168.1.10 → 93.184.215.14"], ["link", "目的 MAC = 网关"]], text: "<b>TCP</b>（第 3 章）：与服务器的 443 端口三次握手，用掉一个 RTT。之后的数据传输受流量控制和拥塞控制约束。" },
+      { a: "pc", b: "web", via: true, label: "TLS 握手", stack: [["app", "TLS 握手消息"], ["tr", "TCP"], ["net", "IP"], ["link", "以太网 / Wi-Fi"]], text: "<b>TLS</b>（第 6 章）：协商密钥、验证服务器证书。此后的所有数据都被加密，路径上的任何设备都看不到内容。" },
+      { a: "pc", b: "web", via: true, label: "HTTP GET / → 200 OK", stack: [["app", "HTTP 请求与响应（已加密）"], ["tr", "TCP"], ["net", "IP"], ["link", "以太网 / Wi-Fi"]], text: "<b>HTTP</b>（第 2 章）：发送 GET 请求，收到 HTML。浏览器解析后发现还需要 CSS、JS、图片，在同一个连接上继续请求（DNS 和 ARP 结果都已缓存，连接也复用）。页面显示出来，从按下回车到这里通常只有几百毫秒。" }
+    ];
+    V.stepper(host, { steps, auto: 2600, render(S, i) {
+      V.clear(svg);
+      const on = S.via ? ["ap", "isp", S.b] : ["ap"];
+      [["pc", "ap"], ["ap", "isp"], ["isp", "dns"], ["isp", "web"]].forEach(([a, b]) => V.line(svg, N[a][0], N[a][1], N[b][0], N[b][1], on.includes(b) ? "hl" : "thin"));
+      Object.entries(N).forEach(([k, [x, y, t, sub]]) => V.box(svg, x - 65, y - 24, 130, 48, { label: t, sub, cls: k === S.a || k === S.b ? "hl" : "info", labelCls: "sm b", subCls: "xs" }));
+      V.text(svg, 395, 250 - 0, S.label, "sm b");
+      // 封装
+      const x0 = 110, n = S.stack.length, w = Math.min(300, (660 - 4 * (n - 1)) / n);
+      S.stack.forEach(([l, t], k) => {
+        const [ln, cls] = LAY[l];
+        V.box(svg, x0 + k * (w + 4), 270, w, 50, { label: ln, sub: t, cls, labelCls: "xs b", subCls: "xs" });
+      });
+      V.text(svg, x0 - 12, 295, "封装：", "xs b mute", "end");
+    } });
+  })();
+});
+</script>
+</body>
+</html>

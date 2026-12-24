@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 2 章 数字逻辑：从门到 ALU · 计算机组成原理 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="03" data-chapter="2">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">计算机组成原理 · 第 2 章</p>
+  <h1>数字逻辑：从门到 ALU</h1>
+  <p class="lead">CPU 里有数十亿个晶体管，但每一个都只是一个由电压控制的开关。几个开关组成逻辑门，几个门组成加法器，加法器和选择器组成运算器；再加上能“记住”一位的电路，就有了寄存器。这一章自下而上地搭出 CPU 的两类核心零件：会计算的组合电路，和会记忆的时序电路。</p>
+  <p class="question"><b>核心问题</b>一堆开关怎样学会做加法，又怎样“记住”东西？</p>
+  <div class="chips"><span class="chip">约 100 分钟</span><span class="chip">7 节</span><span class="chip">交互：CMOS 开关 · 逻辑门 · 全加器 · 4 位加法器 · ALU · 锁存器 · 时序图</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>晶体管是开关</h2>
+<div class="key">数字电路中的<b>晶体管</b>（MOSFET）就是一个由电压控制的开关：栅极电压决定源极和漏极之间是否导通。<b>NMOS</b> 在输入为高电压（1）时导通，<b>PMOS</b> 在输入为低电压（0）时导通。把两者配对使用，就是今天几乎所有芯片采用的 <b>CMOS</b> 技术。</div>
+<div class="viz" id="viz-cmos">
+  <p class="viz-title">CMOS 反相器（非门）</p>
+  <p class="viz-hint">点击切换输入 A。上方的 PMOS 和下方的 NMOS 总是一个导通、一个断开，输出要么接到电源（1），要么接到地（0）。</p>
+</div>
+<p>CMOS 的妙处在于：稳定状态下，电源和地之间总有一个开关是断开的，几乎没有电流流过，所以静态功耗极低。功耗主要发生在开关<b>翻转</b>的瞬间——这就是为什么时钟频率越高，芯片越热（第 6 章的“功耗墙”）。</p>
+<p>用 4 个晶体管可以搭出与非门（NAND）：两个 PMOS 并联接电源，两个 NMOS 串联接地，只有两个输入都为 1 时输出才被拉到地。从这里开始，我们不再关心晶体管，而是在<b>逻辑门</b>这一层抽象上思考——这正是第 1 章冯·诺依曼图中层层抽象的第一层。</p>
+</section>
+
+<section class="sec">
+<h2>逻辑门与真值表</h2>
+<div class="key"><b>逻辑门</b>对一位或几位输入做布尔运算：<b>与</b>（AND）、<b>或</b>（OR）、<b>非</b>（NOT）、<b>异或</b>（XOR），以及与非（NAND）、或非（NOR）。<b>真值表</b>列出所有输入组合下的输出，完整地描述一个门（或任何组合电路）的行为。</div>
+<div class="viz" id="viz-gates">
+  <p class="viz-title">逻辑门演练</p>
+  <p class="viz-hint">选择门的类型，点击输入切换 0/1。右侧真值表中高亮的是当前行。</p>
+</div>
+<p><b>NAND 是万能的</b>：只用 NAND 就能搭出任何逻辑电路。NOT A = A NAND A；A AND B = NOT(A NAND B)；A OR B = (NOT A) NAND (NOT B)。实际芯片也大量使用 NAND 和 NOR，因为它们在 CMOS 中用的晶体管最少。</p>
+<p>任何真值表都可以写成“与-或”形式的布尔表达式（对每个输出为 1 的行写一个与项，再把它们或起来），再化简。所以<b>任何</b>从固定位数输入到输出的函数，都能用门电路实现——这就是组合电路的全部能力：输出只取决于<b>当前</b>的输入。</p>
+</section>
+
+<section class="sec">
+<h2>半加器与全加器</h2>
+<div class="key">一位二进制加法 a + b 的结果有两位：本位和 <b>s = a XOR b</b>，进位 <b>c = a AND b</b>。这就是<b>半加器</b>。多位加法中每一位还要加上低位传来的进位 c<sub>in</sub>，三个输入相加的电路叫<b>全加器</b>，由两个半加器和一个或门组成。</div>
+<div class="viz" id="viz-fa">
+  <p class="viz-title">全加器电路</p>
+  <p class="viz-hint">点击左侧输入 A、B、Cin 切换。橙色导线为 1，灰色为 0。</p>
+</div>
+<table>
+  <thead><tr><th>A</th><th>B</th><th>C<sub>in</sub></th><th>C<sub>out</sub></th><th>S</th><th>含义</th></tr></thead>
+  <tbody>
+    <tr><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0 + 0 + 0 = 0</td></tr>
+    <tr><td>1</td><td>0</td><td>0</td><td>0</td><td>1</td><td>一个 1：和为 1</td></tr>
+    <tr><td>1</td><td>1</td><td>0</td><td>1</td><td>0</td><td>两个 1：和为 2 = 10₂</td></tr>
+    <tr><td>1</td><td>1</td><td>1</td><td>1</td><td>1</td><td>三个 1：和为 3 = 11₂</td></tr>
+  </tbody>
+</table>
+<p>规律：S = A ⊕ B ⊕ C<sub>in</sub>（奇数个 1 时为 1）；C<sub>out</sub> 在至少两个输入为 1 时为 1。电路中的 P = A ⊕ B 叫“传播”信号（若 P = 1，低位进位会被传上去），G = A · B 叫“生成”信号（A、B 都为 1 时自己产生进位）。</p>
+</section>
+
+<section class="sec">
+<h2>多位加法与减法</h2>
+<div class="key">把 n 个全加器串起来，每一位的进位输出接到高一位的进位输入，就是 n 位<b>行波进位加法器</b>。减法 A − B = A + (~B) + 1：把 B 的每一位经过异或门（受“减法”信号控制取反），并让最低位的进位输入为 1。同一个电路就能做加法和减法——这正是补码的价值。</div>
+<div class="viz" id="viz-rca">
+  <p class="viz-title">4 位行波进位加法器 / 减法器</p>
+  <p class="viz-hint">点击 A、B 的各位修改；切换加法 / 减法。拖动“时间”滑块，观察进位怎样一级一级地传上去。</p>
+</div>
+<p>行波进位的缺点是慢：最高位要等所有低位的进位依次传上来，延迟与位数成正比。32 位加法器如果每级 2 个门延迟，就要 64 个门延迟。实际 CPU 使用<b>超前进位</b>（carry-lookahead）加法器：用 P 和 G 信号并行地计算所有进位，延迟降到 O(log n)，代价是更多的门——用面积换时间。</p>
+<div class="note">溢出检测：无符号溢出看最高位的进位输出 C<sub>4</sub>；有符号溢出看最高位的进位输入与进位输出是否不同（V = C<sub>3</sub> ⊕ C<sub>4</sub>）。CPU 把它们记在标志寄存器里（x86 的 CF 和 OF），供条件跳转指令使用。</div>
+</section>
+
+<section class="sec">
+<h2>多路选择器与 ALU</h2>
+<div class="key"><b>多路选择器</b>（MUX）根据选择信号，从多个输入中选出一个送到输出。<b>ALU</b>（算术逻辑单元）的做法是：让加法器、与门、或门等<b>同时</b>计算，再用一个 MUX 根据操作码选出需要的那个结果。</div>
+<div class="viz" id="viz-alu">
+  <p class="viz-title">一个 4 位 ALU</p>
+  <p class="viz-hint">修改 A、B 和操作码。所有功能单元都在计算，但只有被 MUX 选中的结果送到输出。右侧是标志位。</p>
+</div>
+<p>“全部算出来再挑一个”看似浪费，但硬件是天然并行的：这些电路本来就同时存在，让它们空闲并不能省多少时间。这个“计算 + 选择”的模式在 CPU 中随处可见：下一条指令的地址是 PC + 4 还是跳转目标？写回寄存器的是 ALU 结果还是从内存读出的数据？都是由 MUX 根据控制信号选择的（第 3 章）。</p>
+<table>
+  <thead><tr><th>标志</th><th>含义</th><th>用途</th></tr></thead>
+  <tbody>
+    <tr><td>Z（零）</td><td>结果为 0</td><td>if (a == b)：计算 a − b，看 Z</td></tr>
+    <tr><td>N（负）</td><td>结果最高位为 1</td><td>有符号比较</td></tr>
+    <tr><td>C（进位）</td><td>最高位有进位输出</td><td>无符号比较、无符号溢出</td></tr>
+    <tr><td>V（溢出）</td><td>有符号溢出</td><td>有符号比较</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2>时序电路：锁存器、触发器、寄存器</h2>
+<div class="key">组合电路没有记忆，输入一变输出就变。把门的输出<b>反馈</b>回输入，电路就能保持状态。<b>SR 锁存器</b>是最简单的存储一位的电路；<b>D 触发器</b>只在时钟<b>上升沿</b>的瞬间采样输入 D，其余时间保持不变；n 个 D 触发器共用一个时钟，就是 n 位<b>寄存器</b>。</div>
+<div class="viz" id="viz-sr">
+  <p class="viz-title">SR 锁存器：两个交叉耦合的或非门</p>
+  <p class="viz-hint">S（Set）置 1，R（Reset）清 0；两者都为 0 时，电路靠反馈“记住”原来的值。</p>
+</div>
+<p>SR 锁存器的问题是：S 和 R 一变，输出立即跟着变，而且 S = R = 1 是非法状态。CPU 需要的是“在约定好的时刻统一更新”的存储单元，这就是边沿触发的 D 触发器：</p>
+<div class="viz" id="viz-dff">
+  <p class="viz-title">D 触发器的时序图</p>
+  <p class="viz-hint">Q 只在 CLK 的上升沿（竖线）复制 D 的值。两个上升沿之间，无论 D 怎样变化，Q 都保持不变。</p>
+</div>
+<p>这就是同步数字电路的基本节奏：每个时钟周期，所有寄存器在上升沿同时更新；更新后的值流过组合电路，计算出下一个值，在下一个上升沿再被寄存器锁存。整个 CPU 就是“寄存器 → 组合逻辑 → 寄存器”的循环。<b>SRAM</b>（缓存）每位用 6 个晶体管组成类似锁存器的结构；<b>DRAM</b>（内存）每位只用 1 个晶体管加 1 个电容，靠电容存电荷，密度高但需要定期刷新，也更慢（第 5 章）。</p>
+</section>
+
+<section class="sec">
+<h2>时钟与关键路径</h2>
+<div class="key">信号穿过每个门都需要一点时间（门延迟）。两个寄存器之间最慢的那条组合逻辑路径叫<b>关键路径</b>。时钟周期必须长于关键路径的延迟，否则下一个上升沿到来时结果还没算完，寄存器会锁存错误的值。<b>最高频率 = 1 / 关键路径延迟</b>。</div>
+<div class="viz" id="viz-crit">
+  <p class="viz-title">时钟周期与关键路径</p>
+  <p class="viz-hint">三条路径从寄存器出发，经过不同数量的门到达下一个寄存器。拖动时钟周期，看看哪条路径来不及。</p>
+</div>
+<p>提高频率的思路有两种：用更快的晶体管（工艺进步），或者<b>缩短关键路径</b>——用更聪明的电路（如超前进位），或者把一段长的组合逻辑切成几段、中间插入寄存器，每段只需一个短周期。后者就是第 4 章的<b>流水线</b>。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>晶体管</b>电压控制的开关；CMOS 用 PMOS + NMOS 互补，静态功耗低。</div>
+  <div><b>逻辑门</b>与、或、非、异或；真值表完整描述组合电路；NAND 万能。</div>
+  <div><b>加法器</b>半加器 s = a⊕b、c = ab；全加器加上进位输入。</div>
+  <div><b>多位加减</b>全加器串联；减法 = 加取反加一；超前进位更快。</div>
+  <div><b>ALU</b>多个功能单元并行计算，MUX 按操作码选择；输出标志位。</div>
+  <div><b>时序电路</b>反馈产生记忆；D 触发器在上升沿采样；寄存器 = n 个触发器。</div>
+  <div><b>关键路径</b>时钟周期 ≥ 最慢路径延迟；缩短路径或插入寄存器（流水线）。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>只用 NAND 门画出 XOR 门（提示：4 个 NAND 就够）。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>设 N1 = A NAND B，则 XOR = (A NAND N1) NAND (B NAND N1)。验证 A = B = 1：N1 = 0，两个中间结果都是 1，输出 0；A = 1、B = 0：N1 = 1，A NAND 1 = 0，B NAND 1 = 1，输出 1。</div></details></li>
+  <li><p>写出“三人表决器”（三个输入中至少两个为 1 时输出 1）的真值表和布尔表达式。它和全加器的哪个输出相同？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>Y = AB + BC + AC。这正是全加器的进位输出 C<sub>out</sub>（三个数相加，至少两个 1 就进位）。</div></details></li>
+  <li><p>用 4 位加法器计算 0110 − 0111（6 − 7）。写出 B 取反后的值、进位输入，以及结果。结果作为补码是多少？C<sub>4</sub> 是多少？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>~B = 1000，C<sub>0</sub> = 1，0110 + 1000 + 1 = 1111，C<sub>4</sub> = 0。补码 1111 = −1，正确。做减法时 C<sub>4</sub> = 0 表示“不够减”（发生了借位），x86 就用这个规则设置 CF，供无符号比较 a &lt; b 使用。</div></details></li>
+  <li><p>某电路关键路径包含 12 个门，每个门延迟 25 ps，寄存器本身的建立时间和传播延迟共 50 ps。最高时钟频率是多少？如果把这段逻辑平分成两段，中间插一级寄存器呢？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>周期 = 12 × 25 + 50 = 350 ps，频率约 2.86 GHz。切成两段：每段 6 × 25 + 50 = 200 ps，频率 5 GHz。但每次操作要经过两个周期（400 ps，比原来更久），换来的是每个周期可以开始一个新操作——这就是流水线的权衡（第 4 章）。注意寄存器开销使得切分不能无限进行下去。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/binary_adder.py">binary_adder.py</a> <span class="muted">— 用位运算模拟 8 位行波进位加法器</span></li>
+  <li><a href="lab.html">试验台：从 0 到 1 造一台计算机</a> <span class="muted">— 本课动手项目：v0 用本章的 ALU 和寄存器做一台手动计算器</span></li>
+  <li><a href="https://www.bilibili.com/video/BV1wi4y157D3/" target="_blank" rel="noopener">Ele 实验室视频</a> <span class="muted">— 第 4–5 话（寄存器组、运算器）及番外篇讲解了本章的电路，并有 Logisim 仿真</span></li>
+  <li><b>延伸</b> <span class="muted">— 《编码》（Petzold）第 10–17 章；Nand2Tetris 课程第 1–3 章（用 NAND 搭出整台计算机）；《数字设计和计算机体系结构》（Harris）第 1–5 章。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 210,
+    groups: [{ x: 8, y: 10, w: 560, h: 190, label: "组合电路：会计算" }, { x: 580, y: 10, w: 272, h: 190, label: "时序电路：会记忆" }],
+    nodes: [
+      { s: 1, x: 80, y: 105, t: "晶体管开关", w: 120 },
+      { s: 2, x: 210, y: 105, t: "逻辑门", w: 100 },
+      { s: 3, x: 335, y: 60, t: "全加器", w: 110 },
+      { s: 4, x: 335, y: 150, t: "多位加减", w: 110 },
+      { s: 5, x: 480, y: 105, t: "MUX 与 ALU", w: 130 },
+      { s: 6, x: 715, y: 60, t: "锁存器与寄存器", w: 160 },
+      { s: 7, x: 715, y: 150, t: "时钟与关键路径", w: 160 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 4, b: 5 }, { a: 2, b: 6, curve: -50, label: "加上反馈" }, { a: 6, b: 7 }]
+  });
+
+  /* 门的形状：x,y 为左上角，返回输出点 */
+  function gate(svg, type, x, y, on, o = {}) {
+    const w = o.w || 56, h = o.h || 44;
+    const base = type.replace(/^N(?!OT)/, "");
+    let d;
+    if (base === "AND") d = `M${x},${y} H${x + w / 2} A${h / 2},${h / 2} 0 0 1 ${x + w / 2},${y + h} H${x} Z`;
+    else if (base === "OR" || base === "XOR") d = `M${x},${y} Q${x + w * 0.3},${y + h / 2} ${x},${y + h} Q${x + w * 0.65},${y + h} ${x + w},${y + h / 2} Q${x + w * 0.65},${y} ${x},${y} Z`;
+    else d = `M${x},${y} L${x + w - 12},${y + h / 2} L${x},${y + h} Z`;
+    V.s("path", { d, cls: "v-box " + (on ? "hl" : "") }, svg);
+    if (base === "XOR") V.path(svg, `M${x - 8},${y} Q${x + w * 0.3 - 8},${y + h / 2} ${x - 8},${y + h}`, "");
+    const bubble = type === "NOT" || type === "NAND" || type === "NOR";
+    let ox = base === "NOT" ? x + w - 12 : x + w;
+    if (bubble) { V.circle(svg, ox + 5, y + h / 2, 5, ""); ox += 10; }
+    if (o.label) V.text(svg, x + w * 0.38, y + h / 2, o.label, "xs b mute");
+    return { out: [ox, y + h / 2], in1: [x, y + h * 0.3], in2: [x, y + h * 0.7], in0: [x, y + h / 2] };
+  }
+  function wire(svg, pts, on) {
+    const d = pts.map((p, i) => (i ? "L" : "M") + p[0] + "," + p[1]).join(" ");
+    const p = V.path(svg, d, on ? "hl" : "dim");
+    p.style.strokeWidth = on ? 3 : 2;
+    p.style.fill = "none";
+    return p;
+  }
+  function dot(svg, x, y, on) { const c = V.circle(svg, x, y, 3.5, on ? "hl" : ""); c.style.fill = on ? "var(--hl)" : "var(--text-3)"; c.style.stroke = "none"; }
+  function toggle(svg, x, y, label, v, fn) {
+    const g = V.g(svg, { cls: "v-click" });
+    V.rect(g, x, y, 44, 34, v ? "hl" : "", 6);
+    V.text(g, x + 22, y + 17, v, "b mono");
+    V.text(g, x - 8, y + 17, label, "sm b", "end");
+    g.style.cursor = "pointer";
+    g.addEventListener("click", fn);
+    return g;
+  }
+
+  /* 2.1 CMOS 反相器 */
+  (function () {
+    const host = V.$("#viz-cmos");
+    const svg = V.svg(host, 620, 300);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    let A = 0;
+    function sw(x, y1, y2, closed, label, sub) {
+      V.line(svg, x, y1, x, y1 + 18, closed ? "hl" : "");
+      if (closed) V.line(svg, x, y1 + 18, x, y2 - 18, "hl"); else V.line(svg, x, y1 + 18, x + 22, y2 - 24, "");
+      V.line(svg, x, y2 - 18, x, y2, closed ? "hl" : "");
+      V.circle(svg, x, y1 + 18, 3, ""); V.circle(svg, x, y2 - 18, 3, "");
+      V.text(svg, x + 40, (y1 + y2) / 2 - 8, label, "sm b", "start");
+      V.text(svg, x + 40, (y1 + y2) / 2 + 10, sub + (closed ? "：导通" : "：断开"), "xs " + (closed ? "hl b" : "mute"), "start");
+    }
+    function draw() {
+      V.clear(svg);
+      const x = 260, out = A ? 0 : 1;
+      V.line(svg, x - 60, 30, x + 60, 30, out ? "hl" : ""); V.text(svg, x + 70, 30, "电源 Vdd（1）", "sm", "start");
+      sw(x, 30, 140, !A, "PMOS", "输入为 0 时导通");
+      sw(x, 160, 270, !!A, "NMOS", "输入为 1 时导通");
+      V.line(svg, x, 140, x, 160, "");
+      V.line(svg, x - 60, 270, x + 60, 270, !out ? "hl" : ""); V.text(svg, x + 70, 270, "地 GND（0）", "sm", "start");
+      V.line(svg, x, 150, 470, 150, out ? "hl" : ""); dot(svg, x, 150, out);
+      V.box(svg, 470, 128, 90, 44, { label: "Y = " + out, cls: out ? "hl" : "", labelCls: "b mono" });
+      V.line(svg, 120, 150, 180, 150, A ? "hl" : ""); V.line(svg, 180, 85, 180, 215, A ? "hl" : ""); V.line(svg, 180, 85, x - 10, 85, A ? "hl dash" : "dash"); V.line(svg, 180, 215, x - 10, 215, A ? "hl dash" : "dash");
+      const g = toggle(svg, 70, 133, "A", A, () => { A ^= 1; draw(); });
+      V.text(svg, 300, 290, A ? "A = 1：NMOS 把输出拉到地，Y = 0" : "A = 0：PMOS 把输出接到电源，Y = 1", "sm b acc");
+    }
+    draw();
+  })();
+
+  /* 2.2 逻辑门 */
+  (function () {
+    const host = V.$("#viz-gates");
+    const row = V.controls(host);
+    let type = "AND", a = 1, b = 0;
+    const F = { AND: (a, b) => a & b, OR: (a, b) => a | b, XOR: (a, b) => a ^ b, NAND: (a, b) => 1 - (a & b), NOR: (a, b) => 1 - (a | b), NOT: a => 1 - a };
+    V.seg(row, Object.keys(F).map(k => [k, k]), type, v => { type = v; draw(); });
+    const svg = V.svg(host, 700, 200);
+    function draw() {
+      V.clear(svg);
+      const one = type === "NOT", y = F[type](a, b);
+      const G = gate(svg, type, 230, 70, y, { w: 80, h: 60 });
+      toggle(svg, 90, one ? 83 : 50, "A", a, () => { a ^= 1; draw(); });
+      wire(svg, [[134, one ? 100 : 67], [180, one ? 100 : 67], [180, one ? G.in0[1] : G.in1[1]], [one ? 230 : 230, one ? G.in0[1] : G.in1[1]]], a);
+      if (!one) { toggle(svg, 90, 116, "B", b, () => { b ^= 1; draw(); }); wire(svg, [[134, 133], [180, 133], [180, G.in2[1]], [230, G.in2[1]]], b); }
+      wire(svg, [G.out, [400, G.out[1]]], y);
+      V.box(svg, 400, G.out[1] - 17, 54, 34, { label: y, cls: y ? "hl" : "", labelCls: "b mono" });
+      V.text(svg, 270, 160, type, "b");
+      // 真值表
+      const tx = 520;
+      const rows = one ? [[0], [1]] : [[0, 0], [0, 1], [1, 0], [1, 1]];
+      V.text(svg, tx + 20, 20, "A", "sm b"); if (!one) V.text(svg, tx + 60, 20, "B", "sm b"); V.text(svg, tx + 110, 20, "Y", "sm b acc");
+      rows.forEach((r, i) => {
+        const cur = r[0] === a && (one || r[1] === b), yy = 36 + i * 32;
+        V.rect(svg, tx, yy, 140, 28, cur ? "hl" : i % 2 ? "fill" : "", 4);
+        V.text(svg, tx + 20, yy + 14, r[0], "mono"); if (!one) V.text(svg, tx + 60, yy + 14, r[1], "mono");
+        V.text(svg, tx + 110, yy + 14, F[type](...r), "mono b");
+      });
+    }
+    draw();
+  })();
+
+  /* 2.3 全加器 */
+  (function () {
+    const host = V.$("#viz-fa");
+    const svg = V.svg(host, 640, 290);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    let A = 1, B = 1, C = 0;
+    function draw() {
+      V.clear(svg);
+      const P = A ^ B, G = A & B, S = P ^ C, T = P & C, Co = G | T;
+      V.rect(svg, 150, 40, 100, 200, "region", 10); V.text(svg, 200, 32, "半加器 1", "xs mute");
+      toggle(svg, 60, 56, "A", A, () => { A ^= 1; draw(); });
+      toggle(svg, 60, 103, "B", B, () => { B ^= 1; draw(); });
+      toggle(svg, 60, 243, "Cin", C, () => { C ^= 1; draw(); });
+      // 导线（先画，门盖在上面）
+      wire(svg, [[104, 73], [170, 73]], A); wire(svg, [[110, 73], [110, 163], [170, 163]], A); dot(svg, 110, 73, A);
+      wire(svg, [[104, 120], [130, 120], [130, 91], [170, 91]], B); wire(svg, [[130, 120], [130, 181], [170, 181]], B); dot(svg, 130, 120, B);
+      wire(svg, [[104, 260], [300, 260], [300, 101], [330, 101]], C); wire(svg, [[300, 241], [330, 241]], C); dot(svg, 300, 241, C);
+      wire(svg, [[226, 82], [270, 82], [270, 83], [330, 83]], P); wire(svg, [[270, 83], [270, 223], [330, 223]], P); dot(svg, 270, 83, P);
+      wire(svg, [[226, 172], [420, 172], [420, 183], [470, 183]], G);
+      wire(svg, [[386, 232], [440, 232], [440, 201], [470, 201]], T);
+      wire(svg, [[386, 92], [560, 92]], S);
+      wire(svg, [[526, 192], [560, 192]], Co);
+      gate(svg, "XOR", 170, 60, P, { label: "XOR" });
+      gate(svg, "AND", 170, 150, G, { label: "AND" });
+      gate(svg, "XOR", 330, 70, S, { label: "XOR" });
+      gate(svg, "AND", 330, 210, T, { label: "AND" });
+      gate(svg, "OR", 470, 170, Co, { label: "OR" });
+      V.text(svg, 248, 70, "P=" + P, "xs mono b " + (P ? "hl" : "mute"));
+      V.text(svg, 248, 160, "G=" + G, "xs mono b " + (G ? "hl" : "mute"));
+      V.box(svg, 562, 75, 64, 34, { label: "S=" + S, cls: S ? "hl" : "", labelCls: "b mono" });
+      V.box(svg, 562, 175, 64, 34, { label: "Co=" + Co, cls: Co ? "hl" : "", labelCls: "b mono sm" });
+      V.text(svg, 330, 282, `${A} + ${B} + ${C} = ${A + B + C} = ${Co}${S}₂`, "sm b mono acc");
+    }
+    draw();
+  })();
+
+  /* 2.4 4 位加法器 */
+  (function () {
+    const host = V.$("#viz-rca");
+    const row = V.controls(host);
+    let A = [0, 1, 1, 0], B = [0, 1, 1, 1], sub = 0, t = 8; // A[0] 为最高位
+    V.seg(row, [[0, "加法"], [1, "减法"]], sub, v => { sub = v; draw(); });
+    V.slider(row, "时间（门延迟）：", 0, 8, t, 1, v => { t = v; draw(); });
+    const svg = V.svg(host, 760, 330);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function draw() {
+      V.clear(svg);
+      const a = A.slice().reverse(), b = B.slice().reverse(); // a[i] 为第 i 位
+      const bb = b.map(x => x ^ sub);
+      const c = [sub]; const s = [];
+      for (let i = 0; i < 4; i++) { s[i] = a[i] ^ bb[i] ^ c[i]; c[i + 1] = (a[i] & bb[i]) | ((a[i] ^ bb[i]) & c[i]); }
+      const readyC = i => i === 0 || t >= 2 * i, readyS = i => t >= 2 * i + 1;
+      // 位开关（左边为最高位）
+      for (let k = 0; k < 4; k++) {
+        const i = 3 - k, x = 70 + k * 165;
+        V.text(svg, x + 52, 12, "第 " + i + " 位", "xs mute");
+        toggle(svg, x + 30, 22, "a" + i, a[i], () => { A[k] ^= 1; draw(); });
+        toggle(svg, x + 100, 22, "b" + i, b[i], () => { B[k] ^= 1; draw(); });
+        if (sub) { V.text(svg, x + 122, 72, "⊕1 → " + bb[i], "xs b hl"); }
+        wire(svg, [[x + 52, 56], [x + 52, 110]], a[i]); wire(svg, [[x + 122, 56], [x + 122, 110]], bb[i]);
+        V.box(svg, x + 30, 110, 114, 70, { label: "FA", sub: "全加器", cls: readyS(i) ? "accent" : "" });
+        const sv = readyS(i) ? s[i] : "?";
+        wire(svg, [[x + 87, 180], [x + 87, 230]], readyS(i) && s[i]);
+        V.box(svg, x + 66, 230, 42, 34, { label: sv, cls: readyS(i) ? (s[i] ? "hl" : "") : "ghost", labelCls: "b mono" });
+        V.text(svg, x + 87, 276, "s" + i, "xs mute");
+        // 进位：从右（低位）向左
+        const cv = readyC(i + 1) ? c[i + 1] : "?";
+        if (k > 0) { wire(svg, [[x + 30, 145], [x - 21, 145]], readyC(i + 1) && c[i + 1]); V.text(svg, x + 5, 135, "c" + (i + 1) + "=" + cv, "xs mono b " + (readyC(i + 1) && c[i + 1] ? "hl" : "mute")); }
+        else { wire(svg, [[x + 30, 145], [x - 10, 145], [x - 10, 247], [x + 10, 247]], readyC(4) && c[4]); V.box(svg, x - 52, 230, 44, 34, { label: cv, cls: readyC(4) ? (c[4] ? "bad" : "") : "ghost", labelCls: "b mono" }); V.text(svg, x - 30, 276, "c4", "xs mute"); }
+      }
+      wire(svg, [[70 + 3 * 165 + 144, 145], [740, 145]], sub);
+      V.text(svg, 740, 130, "c0=" + sub, "xs mono b " + (sub ? "hl" : "mute"), "end");
+      const av = parseInt(A.join(""), 2), bv = parseInt(B.join(""), 2), sv = parseInt(s.slice().reverse().join(""), 2);
+      const sg = x => x >= 8 ? x - 16 : x;
+      const done = t >= 7;
+      V.text(svg, 380, 310, done ? `结果 ${s.slice().reverse().join("")}` : "部分位尚未稳定（?）", "sm b " + (done ? "acc" : "mute"));
+      out.innerHTML = (done ? `${sub ? "减法" : "加法"}：无符号 ${av} ${sub ? "−" : "+"} ${bv} → ${sv}${c[4] !== sub ? "（<b>无符号溢出/借位</b>，c4 = " + c[4] + "）" : ""}；补码 ${sg(av)} ${sub ? "−" : "+"} ${sg(bv)} → ${sg(sv)}${c[3] !== c[4] ? "（<b>有符号溢出</b>，c3 ≠ c4）" : ""}。` : `t = ${t}：进位还在一级一级地向高位传播，带“?”的输出还不可信。`) + `<br><span class="muted">每个全加器约需 2 个门延迟产生进位：第 i 位的进位在约 2i 个门延迟后才稳定，最高位的和要等约 ${2 * 3 + 1} 个门延迟。</span>`;
+    }
+    draw();
+  })();
+
+  /* 2.5 ALU */
+  (function () {
+    const host = V.$("#viz-alu");
+    const row = V.controls(host);
+    let A = 9, B = 5, op = "00";
+    V.slider(row, "A = ", 0, 15, A, 1, v => { A = v; draw(); });
+    V.slider(row, "B = ", 0, 15, B, 1, v => { B = v; draw(); });
+    V.seg(row, [["00", "00 AND"], ["01", "01 OR"], ["10", "10 ADD"], ["11", "11 SUB"]], op, v => { op = v; draw(); });
+    const svg = V.svg(host, 760, 280);
+    const b4 = x => (x & 15).toString(2).padStart(4, "0");
+    function draw() {
+      V.clear(svg);
+      const res = { "00": A & B, "01": A | B, "10": (A + B) & 15, "11": (A - B) & 15 };
+      const carry = op === "10" ? (A + B) > 15 : op === "11" ? A >= B : false;
+      const R = res[op], sg = x => x >= 8 ? x - 16 : x;
+      const ovf = op === "10" ? sg(A) + sg(B) !== sg(R) : op === "11" ? sg(A) - sg(B) !== sg(R) : false;
+      V.box(svg, 20, 40, 100, 40, { label: "A " + b4(A), labelCls: "mono b sm", cls: "info" });
+      V.box(svg, 20, 180, 100, 40, { label: "B " + b4(B), labelCls: "mono b sm", cls: "info" });
+      const units = [["00", "AND", 30], ["01", "OR", 90], ["10", "ADD", 150], ["11", "SUB", 210]];
+      units.forEach(([code, name, y]) => {
+        const on = code === op;
+        V.arrow(svg, 122, 60, 196, y + 20, { cls: on ? "hl" : "thin", head: false }); V.arrow(svg, 122, 200, 196, y + 24, { cls: on ? "hl" : "thin", head: false });
+        V.box(svg, 200, y, 110, 44, { label: name, sub: b4(res[code]), cls: on ? "hl" : "", subCls: "sub mono" });
+        V.arrow(svg, 312, y + 22, 396, y + 22, { cls: on ? "hl" : "thin" });
+        V.text(svg, 384, y + 12, code, "xs mono " + (on ? "b hl" : "mute"), "end");
+      });
+      V.s("path", { d: "M400,20 L460,50 L460,230 L400,260 Z", cls: "v-box fill" }, svg);
+      V.text(svg, 430, 140, "MUX", "b");
+      V.arrow(svg, 430, 275, 430, 248, { cls: "acc" }); V.text(svg, 440, 274, "操作码 " + op, "xs b acc", "start");
+      V.arrow(svg, 462, 140, 540, 140, { cls: "hl" });
+      V.box(svg, 544, 116, 110, 48, { label: b4(R), sub: `= ${R}（补码 ${sg(R)}）`, cls: "hl", labelCls: "b mono" });
+      const flags = [["Z", R === 0], ["N", R >= 8], ["C", carry], ["V", ovf]];
+      flags.forEach(([f, v], i) => { V.box(svg, 670 + (i % 2) * 44, 100 + Math.floor(i / 2) * 44, 38, 38, { label: f, sub: v ? 1 : 0, cls: v ? "accent" : "", labelCls: "b sm", subCls: "sub mono" }); });
+      V.text(svg, 714, 86, "标志位", "xs b mute");
+    }
+    draw();
+  })();
+
+  /* 2.6 SR 锁存器 */
+  (function () {
+    const host = V.$("#viz-sr");
+    const row = V.controls(host);
+    let S = 0, R = 0, Q = 0;
+    const settle = () => { if (S && !R) Q = 1; else if (R && !S) Q = 0; };
+    V.button(row, "S = 1（置位）", () => { S = 1; R = 0; settle(); draw(); }, "primary");
+    V.button(row, "R = 1（复位）", () => { S = 0; R = 1; settle(); draw(); });
+    V.button(row, "S = R = 0（保持）", () => { S = 0; R = 0; draw(); });
+    const svg = V.svg(host, 640, 250);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function draw() {
+      V.clear(svg);
+      const Qn = S && R ? 0 : 1 - Q;
+      const Qv = S && R ? 0 : Q;
+      V.box(svg, 40, 44, 50, 34, { label: "R=" + R, cls: R ? "hl" : "", labelCls: "b mono sm" });
+      V.box(svg, 40, 172, 50, 34, { label: "S=" + S, cls: S ? "hl" : "", labelCls: "b mono sm" });
+      wire(svg, [[90, 61], [250, 61]], R); wire(svg, [[90, 189], [250, 189]], S);
+      wire(svg, [[316, 70], [470, 70]], Qv); wire(svg, [[316, 180], [470, 180]], Qn);
+      // 交叉反馈
+      wire(svg, [[400, 70], [400, 110], [210, 140], [210, 171], [250, 171]], Qv); dot(svg, 400, 70, Qv);
+      wire(svg, [[400, 180], [400, 140], [220, 110], [220, 79], [250, 79]], Qn); dot(svg, 400, 180, Qn);
+      gate(svg, "NOR", 250, 48, Qv, { label: "NOR" });
+      gate(svg, "NOR", 250, 158, Qn, { label: "NOR" });
+      V.box(svg, 472, 52, 70, 36, { label: "Q=" + Qv, cls: Qv ? "hl" : "", labelCls: "b mono" });
+      V.box(svg, 472, 162, 70, 36, { label: "Q̄=" + Qn, cls: Qn ? "hl" : "", labelCls: "b mono" });
+      out.innerHTML = S ? "S = 1：下方或非门输出被强制为 0，反馈到上方，使 Q = 1。" : R ? "R = 1：上方或非门输出被强制为 0，Q = 0。" : `S = R = 0：两个或非门互相锁住对方，<b>保持</b>原来的 Q = ${Qv}。这就是“记忆”。`;
+    }
+    draw();
+  })();
+
+  /* 2.6 D 触发器时序图 */
+  (function () {
+    const host = V.$("#viz-dff");
+    const svg = V.svg(host, 760, 220);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const T = 24, clk = V.range(T).map(t => (t % 6) >= 3 ? 1 : 0);
+    const D = [0, 0, 1, 1, 1, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1, 1, 0, 1, 1, 0, 0, 0, 1, 1];
+    const Q = []; let q = 0;
+    for (let t = 0; t < T; t++) { if (t > 0 && clk[t] && !clk[t - 1]) q = D[t]; Q.push(q); }
+    const edges = V.range(1, T).filter(t => clk[t] && !clk[t - 1]);
+    const steps = V.range(T).map(t => ({ t, text: edges.includes(t) ? `t = ${t}：<b>上升沿</b>，采样 D = ${D[t]}，Q 变为 ${Q[t]}。` : `t = ${t}：没有上升沿，Q 保持 ${Q[t]}${D[t] !== Q[t] ? "（尽管 D = " + D[t] + "）" : ""}。` }));
+    V.stepper(host, { steps, auto: 450, start: T - 1, render(s) {
+      V.clear(svg);
+      const x0 = 70, u = 27;
+      const wave = (arr, y, name, cls) => {
+        V.text(svg, x0 - 14, y + 15, name, "sm b mono", "end");
+        let d = `M${x0},${y + 30 - arr[0] * 30}`;
+        for (let t = 0; t <= s.t; t++) { const yy = y + 30 - arr[t] * 30; d += ` L${x0 + t * u},${yy} L${x0 + (t + 1) * u},${yy}`; }
+        const p = V.path(svg, d, cls); p.style.strokeWidth = 2.5; p.style.fill = "none";
+      };
+      edges.forEach(t => { V.line(svg, x0 + t * u, 10, x0 + t * u, 200, "dash " + (t <= s.t ? "acc" : "dim")); });
+      wave(clk, 20, "CLK", "violet"); wave(D, 80, "D", "blue"); wave(Q, 140, "Q", "hl");
+      V.line(svg, x0 + (s.t + 1) * u, 10, x0 + (s.t + 1) * u, 200, "thin");
+      edges.filter(t => t <= s.t).forEach(t => V.circle(svg, x0 + t * u, 80 + 30 - D[t] * 30, 4, "hl"));
+    } });
+  })();
+
+  /* 2.7 关键路径 */
+  (function () {
+    const host = V.$("#viz-crit");
+    const row = V.controls(host);
+    let T = 6;
+    const paths = [{ name: "路径 1：2 个门", d: 3.0 }, { name: "路径 2：4 个门", d: 5.5 }, { name: "路径 3：6 个门（关键路径）", d: 7.5 }];
+    V.slider(row, "时钟周期 = ", 2, 12, T, 0.5, v => { T = v; draw(); }, v => v + " ns");
+    const svg = V.svg(host, 720, 210);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    function draw() {
+      V.clear(svg);
+      const x0 = 210, u = 40;
+      for (let t = 0; t <= 12; t += 2) { V.line(svg, x0 + t * u, 20, x0 + t * u, 170, "thin dash"); V.text(svg, x0 + t * u, 184, t + " ns", "xs mono mute"); }
+      paths.forEach((p, i) => {
+        const y = 30 + i * 46, late = p.d > T;
+        V.text(svg, x0 - 10, y + 14, p.name, "sm", "end");
+        V.s("rect", { x: x0, y, width: p.d * u, height: 28, rx: 4, cls: "v-bar " + (late ? "bad" : "ok") }, svg);
+        V.text(svg, x0 + p.d * u + 6, y + 14, p.d + " ns" + (late ? " ✗ 来不及" : " ✓"), "xs b " + (late ? "bad" : "ok"), "start");
+      });
+      V.line(svg, x0 + T * u, 14, x0 + T * u, 176, "acc").style.strokeWidth = 3;
+      V.text(svg, x0 + T * u, 200, "下一个上升沿", "xs b acc");
+      const ok = T >= 7.5;
+      out.innerHTML = ok ? `周期 ${T} ns ≥ 关键路径 7.5 ns，所有结果都能在下一个上升沿前算好。频率 = 1 / ${T} ns ≈ <b>${(1000 / T).toFixed(0)} MHz</b>（最高可达 1 / 7.5 ns ≈ 133 MHz）。` : `周期 ${T} ns 短于关键路径 7.5 ns：路径 3 的结果还没算出来，寄存器就锁存了，得到<b>错误的值</b>（时序违例）。这就是“超频”导致系统不稳定的原因。`;
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>计算机科学基础 · 课程总览</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="assets/cs.css">
+</head>
+<body data-page="home">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">计算机科学基础 · 6 门课 · 35 章</p>
+  <h1>一台计算机，怎样运行你的程序</h1>
+  <p class="lead">从晶体管到互联网，计算机是一层叠一层的<b>抽象</b>：每一层把下面的复杂细节藏起来，只给上面一个简单的接口。这六门课，就是沿着这些层次，一层一层把盖子掀开。</p>
+</header>
+
+<h2 id="stack">全景：一层层的抽象</h2>
+<p>下面这张图从下往上，是一台计算机从物理器件到应用程序的层次。<b>点击任意一层</b>，看它解决什么问题、在哪门课的哪一章学。</p>
+<div class="viz" id="viz-stack">
+  <p class="viz-title">计算机系统的抽象层次</p>
+  <p class="viz-hint">颜色表示所属课程；右侧括号是每门课覆盖的范围。</p>
+</div>
+
+<h2 id="journey">按下回车之后：六门课串成一条线</h2>
+<p>在浏览器地址栏输入网址、按下回车，到页面出现，大约只需几百毫秒。这短短的时间里，六门课的知识全部登场。逐步播放，看每一步发生在哪里、对应哪门课。</p>
+<div class="viz" id="viz-journey">
+  <p class="viz-title">一次网页请求的旅程</p>
+  <p class="viz-hint">橙色是当前步骤涉及的部件；底部文字标出对应课程与章节。</p>
+</div>
+
+<h2 id="courses">六门课</h2>
+<p>每门课 5–6 章。每一章都从一个<b>核心问题</b>开始，正文按“直觉 → 机制 → 细节”展开；进阶内容收在可折叠的“深入一点”里，第一遍可以跳过。</p>
+<div class="course-grid" id="course-grid"></div>
+
+<h2 id="route">学习路线</h2>
+<p>箭头表示“先学 A 会让 B 更容易”。实线是强依赖，虚线是有帮助但不必须。推荐顺序是课程编号 01 → 06，但网络和数据库可以并行。</p>
+<div class="viz" id="viz-route">
+  <p class="viz-title">课程依赖关系</p>
+  <p class="viz-hint">点击课程可直接进入。</p>
+</div>
+
+<h2 id="howto">每一章怎样读</h2>
+<div class="compare">
+  <div><h4>① 先看核心问题与本章地图</h4><p>章头的问题是全章要回答的事；“本章地图”画出各小节之间的关系。读完回头再看一遍这张图，检查自己能不能把它讲出来。</p></div>
+  <div><h4>② 每节先读“要点”</h4><p>每个小节开头的蓝框是这一节的结论。带着结论读正文，知道论证往哪里走。</p></div>
+  <div><h4>③ 亲手操作交互图</h4><p>图都可以点、拖、单步播放。先<b>预测</b>下一步会发生什么，再点“下一步”验证——这是建立直觉最快的方法。</p></div>
+  <div><h4>④ 想一想、深入一点</h4><p>橙色“想一想”是小测，先自己回答再展开。紫色“深入一点”是进阶内容，第一遍可以跳过。</p></div>
+  <div><h4>⑤ 章末小结与练习</h4><p>小结卡片是本章的知识清单；练习分 <span class="lvl e">基础</span><span class="lvl m">进阶</span><span class="lvl h">挑战</span> 三档，都附解答。</p></div>
+  <div><h4>⑥ 跑一跑配套代码</h4><p>每门课的 <code>代码示例/</code> 目录里有可以直接运行的 Python / C++ 程序，章末列出了与本章对应的文件。</p></div>
+</div>
+
+<h2 id="extras">配套资源</h2>
+<ul class="resources">
+  <li><a href="03-计算机组成原理/lab.html">试验台：从 0 到 1 造一台计算机</a> <span class="muted">— 九个版本，从手动计算器升级到有缓存和流水线的处理器。在「计算机组成」课程里。</span></li>
+  <li><a href="04-操作系统/lab.html">试验台：从 0 到 1 造虚拟内存</a> <span class="muted">— 七个版本，从直接使用物理地址到分页、TLB、缺页、置换和多级页表。在「操作系统」课程里。</span></li>
+  <li><a href="https://www.bilibili.com/video/BV1wi4y157D3/" target="_blank" rel="noopener">视频：从 0 到 1 设计一台计算机（Ele 实验室）</a> <span class="muted">— B 站视频，配合「计算机组成」第 2–3 章。</span></li>
+  <li><a href="textbooks.html">教材与资源</a> <span class="muted">— 每门课的经典教材、公开课与工具，以及与本课程各章的对应关系。</span></li>
+</ul>
+
+<p class="footer">进度保存在本机浏览器中（每章末尾可标记“已学完”）。</p>
+</main>
+
+<script src="assets/courses.js"></script>
+<script src="assets/cs.js"></script>
+<script src="assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const C = window.CS_COURSES;
+  const href = (cid, ch) => { const c = C.find(x => x.id === cid); return c.dir + (ch ? "/chapter-0" + ch + ".html" : "/index.html"); };
+
+  /* ---------- 1. 抽象层次 ---------- */
+  (function () {
+    const host = V.$("#viz-stack");
+    const layers = [ // 从上到下
+      { n: "应用：浏览器、聊天软件、训练脚本", c: "01", ch: 0, d: "我们每天使用的软件。它们由程序员用编程语言写成，调用操作系统、网络和数据库提供的服务。" },
+      { n: "数据库：持久、可查询的数据", c: "06", ch: 1, d: "把数据可靠地存下来，并允许用 SQL 这样的声明式语言查询。内部用 B+ 树做索引、用日志保证崩溃后不丢数据。" },
+      { n: "网络：机器之间的通信", c: "05", ch: 1, d: "把数据从一台机器送到另一台：应用层（HTTP）、传输层（TCP）、网络层（IP）、链路层（以太网）各司其职。" },
+      { n: "算法与数据结构", c: "02", ch: 1, d: "数据的组织方式和处理步骤。同一个问题，好的算法可以比差的快成千上万倍，并且与硬件无关。" },
+      { n: "编程语言与程序", c: "01", ch: 1, d: "人写给机器的指令。Python 被解释执行，C++ 被编译成机器码；它们都要处理类型、函数、内存和对象。" },
+      { n: "操作系统：进程、虚拟内存、文件", c: "04", ch: 1, d: "管理硬件的软件。它让每个程序都以为自己独占 CPU 和内存，并把磁盘上的字节组织成文件。" },
+      { n: "指令集：软件与硬件的约定", c: "03", ch: 3, d: "CPU 认识的全部指令（如 RISC-V、x86、ARM）。编译器的输出就是这些指令，它是软件和硬件之间最底层的接口。" },
+      { n: "处理器与存储层次", c: "03", ch: 4, d: "执行指令的硬件：数据通路、流水线、缓存。它决定一条指令要花几个时钟周期、一次内存访问要等多久。" },
+      { n: "数字逻辑：门、加法器、寄存器", c: "03", ch: 2, d: "用逻辑门搭出加法器（做计算）和触发器（存状态）。所有更复杂的硬件都是由它们组合而成。" },
+      { n: "晶体管与电路", c: "03", ch: 2, d: "物理层面：晶体管就是一个受电压控制的开关。开 = 1，关 = 0。（这一层属于电子工程，本课程只介绍到“开关”这个抽象。）" }
+    ];
+    const colorOf = { "01": "blue", "02": "violet", "03": "orange", "04": "green", "05": "aqua", "06": "magenta" };
+    const W = 760, H = 470, x0 = 20, bw = 470, lh = 40, gap = 4, y0 = 14;
+    const svg = V.svg(host, W, H, { label: "计算机系统抽象层次图" });
+    const groups = [];
+    layers.forEach((L, i) => {
+      const y = y0 + i * (lh + gap);
+      const g = V.g(svg, { cls: "v-click" });
+      const r = V.s("rect", { x: x0, y, width: bw, height: lh, rx: 8, cls: "v-box", style: `fill:color-mix(in srgb, var(--${colorOf[L.c]}) 16%, var(--surface));stroke:color-mix(in srgb, var(--${colorOf[L.c]}) 55%, var(--border))` }, g);
+      V.s("rect", { x: x0, y, width: 6, height: lh, rx: 3, style: `fill:var(--${colorOf[L.c]})` }, g);
+      V.text(g, x0 + 20, y + lh / 2, L.n, "", "start");
+      g.addEventListener("click", () => pick(i));
+      groups.push(r);
+    });
+    // 右侧括号：课程覆盖范围
+    const spans = [["01", 0, 0, "程序设计"], ["06", 1, 1, "数据库"], ["05", 2, 2, "网络"], ["02", 3, 3, "数据结构与算法"], ["01", 4, 4, "程序设计"], ["04", 5, 5, "操作系统"], ["03", 6, 9, "计算机组成"]];
+    spans.forEach(([cid, a, b, name], k) => {
+      const ya = y0 + a * (lh + gap) + 6, yb = y0 + b * (lh + gap) + lh - 6, x = x0 + bw + 18;
+      V.s("path", { d: `M${x},${ya} h8 V${yb} h-8`, cls: "v-line", style: `stroke:var(--${colorOf[cid]});stroke-width:2.4` }, svg);
+      const t = V.text(svg, x + 18, (ya + yb) / 2, "课程 " + cid + " · " + name, "sm b", "start");
+      t.style.fill = `var(--${colorOf[cid]})`;
+      t.style.cursor = "pointer";
+      t.addEventListener("click", () => location.href = href(cid));
+    });
+    V.text(svg, x0 + bw / 2, H - 6, "↑ 越往上越抽象，越接近人的需求；越往下越具体，越接近物理", "xs mute");
+    const out = V.stepText(host);
+    function pick(i) {
+      const L = layers[i];
+      groups.forEach((r, k) => r.style.strokeWidth = k === i ? 3 : 1.4);
+      const c = C.find(x => x.id === L.c);
+      out.innerHTML = `<b>${L.n}</b><br>${L.d}<br><a href="${href(L.c, L.ch)}">→ 去学：${c.title}${L.ch ? " · 第 " + L.ch + " 章「" + c.chapters[L.ch - 1].t + "」" : ""}</a>`;
+    }
+    pick(5);
+  })();
+
+  /* ---------- 2. 按下回车之后 ---------- */
+  (function () {
+    const host = V.$("#viz-journey");
+    const N = [
+      { id: "app", x: 110, y: 60, w: 150, label: "浏览器进程", sub: "你的程序" },
+      { id: "cpu", x: 110, y: 160, w: 150, label: "CPU + 缓存", sub: "执行指令" },
+      { id: "os", x: 110, y: 260, w: 150, label: "操作系统", sub: "系统调用 / 协议栈" },
+      { id: "nic", x: 110, y: 350, w: 150, h: 40, label: "网卡" },
+      { id: "dns", x: 380, y: 60, w: 130, label: "DNS 服务器", sub: "名字 → IP" },
+      { id: "r1", x: 330, y: 350, w: 110, h: 40, label: "路由器" },
+      { id: "r2", x: 470, y: 350, w: 110, h: 40, label: "路由器" },
+      { id: "snic", x: 650, y: 350, w: 150, h: 40, label: "服务器网卡" },
+      { id: "sos", x: 650, y: 260, w: 150, label: "服务器操作系统", sub: "TCP / 进程调度" },
+      { id: "web", x: 650, y: 160, w: 150, label: "Web 服务程序", sub: "处理请求" },
+      { id: "db", x: 650, y: 60, w: 150, label: "数据库", sub: "B+ 树索引" }
+    ];
+    const E = [
+      { a: "app", b: "cpu", line: 1 }, { a: "cpu", b: "os", line: 1 }, { a: "os", b: "nic", line: 1 },
+      { a: "nic", b: "r1" }, { a: "r1", b: "r2" }, { a: "r2", b: "snic" }, { a: "snic", b: "sos" }, { a: "sos", b: "web" }, { a: "web", b: "db" },
+      { a: "os", b: "dns", dash: true, curve: -20 }
+    ];
+    const D = V.diagram(host, { w: 760, h: 400, nodes: N, edges: E,
+      groups: [{ x: 22, y: 18, w: 178, h: 362, label: "" }, { x: 562, y: 18, w: 178, h: 362, label: "" }],
+      extra(svg) { V.text(svg, 110, 12, "你的电脑", "sm b mute"); V.text(svg, 650, 12, "服务器", "sm b mute"); V.text(svg, 400, 395, "互联网", "sm b mute"); } });
+    const steps = [
+      { on: ["app"], e: [], c: "01", ch: 1, text: "浏览器是一个用 C++ 写成的<b>程序</b>。你按下回车，它的事件循环收到按键事件，开始解析网址里的主机名和路径。" },
+      { on: ["app", "cpu"], e: [0], c: "03", ch: 3, text: "这些代码早已被编译成<b>机器指令</b>。CPU 一条条取指、译码、执行；用到的数据大多直接命中<b>缓存</b>，不必等内存。" },
+      { on: ["os", "dns"], e: [1, 9], c: "05", ch: 2, text: "要连接服务器，先得知道它的 IP 地址。浏览器通过<b>系统调用</b>请操作系统发出 <b>DNS 查询</b>，把 example.com 换成 93.184.215.14。" },
+      { on: ["os"], e: [1], c: "05", ch: 3, text: "操作系统的协议栈与服务器进行 <b>TCP 三次握手</b>，建立一条可靠的字节流连接；如果是 HTTPS，再做一次 <b>TLS 握手</b>协商密钥。" },
+      { on: ["os", "nic"], e: [2], c: "04", ch: 1, text: "浏览器调用 send() 写入 HTTP 请求。这是一次从<b>用户态进入内核态</b>的切换；内核把数据层层<b>封装</b>（TCP 段 → IP 包 → 以太网帧）交给网卡。" },
+      { on: ["nic", "r1", "r2", "snic"], e: [3, 4, 5], c: "05", ch: 4, text: "数据包在互联网上一跳一跳地前进。每台<b>路由器</b>查转发表，用<b>最长前缀匹配</b>决定下一跳；每一跳在链路层都换一次 MAC 地址，IP 地址不变。" },
+      { on: ["snic", "sos"], e: [6], c: "04", ch: 2, text: "服务器网卡收到帧，触发<b>中断</b>。内核逐层拆开封装，找到监听 443 端口的那个套接字，唤醒正在等待的 Web 服务<b>进程</b>。" },
+      { on: ["web"], e: [7], c: "04", ch: 3, text: "Web 服务程序往往用多个<b>线程</b>同时处理成千上万个请求，共享的数据必须用<b>锁</b>保护，否则会出现竞态条件。" },
+      { on: ["web", "db"], e: [8], c: "06", ch: 3, text: "页面需要的数据存放在<b>数据库</b>里。一条 SQL 被优化器编排成执行计划，沿 <b>B+ 树索引</b>只读几个磁盘页，就从上亿行里找到目标。" },
+      { on: ["db"], e: [], c: "02", ch: 4, text: "B+ 树、哈希表、排序——数据库内部到处是<b>数据结构与算法</b>。正是它们让“上亿行里找一行”只需要几毫秒。" },
+      { on: ["web", "sos", "snic", "r2", "r1", "nic", "os", "app"], e: [3, 4, 5, 6, 7, 2, 1, 0], c: "05", ch: 1, text: "响应沿原路返回。浏览器解析 HTML、执行脚本、排版、绘制——你看到了页面。全程通常只有<b>几百毫秒</b>。" }
+    ];
+    V.stepper(host, { steps, auto: 2200, render(st) {
+      N.forEach(n => D.set(n.id, st.on.includes(n.id) ? "hl" : ""));
+      E.forEach((e, k) => D.edgeCls(k, st.e.includes(k) ? "hl" : (e.dash ? "" : "")));
+      const c = C.find(x => x.id === st.c);
+      st.text = st.text.replace(/<p class="small muted">.*$/, "") + `<p class="small muted" style="margin:6px 0 0">对应：<a href="${href(st.c, st.ch)}">${c.title} · 第 ${st.ch} 章「${c.chapters[st.ch - 1].t}」</a></p>`;
+    } });
+  })();
+
+  /* ---------- 3. 学习路线 ---------- */
+  (function () {
+    const host = V.$("#viz-route");
+    const N = C.map((c, i) => ({ id: c.id, label: c.short, sub: "课程 " + c.id, href: href(c.id),
+      x: [110, 300, 300, 500, 680, 680][i], y: [130, 50, 210, 210, 120, 300][i], w: 150, h: 52,
+      cls: "", rx: 10 }));
+    const D = V.diagram(host, { w: 790, h: 350, nodes: N, edges: [
+      { a: "01", b: "02" }, { a: "01", b: "03" }, { a: "03", b: "04" }, { a: "04", b: "05" }, { a: "04", b: "06" },
+      { a: "02", b: "06", dash: true, label: "B+ 树、哈希", curve: 0 }, { a: "02", b: "05", dash: true, label: "最短路径" }, { a: "02", b: "04", dash: true }
+    ] });
+    N.forEach(n => { const el = D.nodes[n.id].shapeEl; el.style.fill = `color-mix(in srgb, var(--${C.find(c => c.id === n.id).color}) 14%, var(--surface))`; el.style.stroke = `var(--${C.find(c => c.id === n.id).color})`; });
+  })();
+});
+</script>
+</body>
+</html>

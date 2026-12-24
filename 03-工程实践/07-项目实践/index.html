@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>项目实践 · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="07">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">课程 07 · 综合</p>
+  <h1>项目实践</h1>
+  <p class="lead">前六门课各讲了系统里的一块：命令行、Git、数据、实验、训练、部署。这门课把它们用在同一个项目上。项目很小：给一段课程文字，猜它出自哪门课。第 1 章讲动手之前和刚动手时的事：把问题写清楚、测基线、做最小可行版本、写设计文档、排里程碑。试验台从一个 30 行的脚本开始，每个版本只解决上一版暴露出的一个工程问题，七个版本后长成一个有数据清单、测试、实验记录、服务、监控和持续集成的小系统。第 2 章讲上线以后：复盘、技术债、机器学习系统特有的债、持续更新和交接。页面上的每个数字都来自脚本的真实运行。</p>
+</header>
+
+<h2 id="map">课程地图</h2>
+<p>先读第 1 章，知道一个项目该从哪里开始；再走试验台，看一个脚本怎样一步步长成系统；最后读第 2 章，看系统上线以后会遇到什么。试验台的每一版都用到了前面某门课的内容，地图上的虚线框标出了出处。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">从一个问题到一个能长期维护的系统</p>
+  <p class="viz-hint">点击方框进入对应的章节或试验台；虚线框是相关的其他课程。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="lab">试验台</h2>
+<p>这门课的主体。同一个朴素贝叶斯分类器，外面一层层加上工程的部件；每一版都是一个完整可运行的目录。可以先读第 1 章再走试验台，也可以先走一遍试验台，再读两章找其中的道理。</p>
+<div class="chapter-cards" id="lab-cards"></div>
+<table>
+  <thead><tr><th>版本</th><th>解决的问题</th><th>加了什么</th><th>怎样确认它做到了</th></tr></thead>
+  <tbody>
+    <tr><td><a href="lab.html#v0">v0</a></td><td>（最小可行版本）</td><td>一个 30 行的脚本</td><td>能跑出准确率，但连跑三次是 82.7%、82.3%、81.3%，换个目录就找不到数据</td></tr>
+    <tr><td><a href="lab.html#v1">v1</a></td><td>结果每次不同</td><td>配置文件、固定种子、参数检查</td><td>同样的配置跑两次都是 80.0%；参数名写错、类型不对立即报错</td></tr>
+    <tr><td><a href="lab.html#v2">v2</a></td><td>成绩虚高，数据被悄悄改动</td><td>数据清单、按章划分</td><td>按章划分 48.1%（随机划分的 80.0% 是虚高）；数据改一个标点，拒绝训练</td></tr>
+    <tr><td><a href="lab.html#v3">v3</a></td><td>改了代码不知道有没有改坏</td><td>NumPy 模型、参照实现、17 个测试</td><td>三个故意引入的 bug 都被测试抓住，其中一个让准确率不降反升</td></tr>
+    <tr><td><a href="lab.html#v4">v4</a></td><td>结果对不上号，在测试集上调参</td><td>实验记录、按章的交叉验证</td><td>20 组参数第二次运行 0.3 秒，全部读旧记录；测试集只在最后看一次</td></tr>
+    <tr><td><a href="lab.html#v5">v5</a></td><td>只能在训练脚本里用</td><td>制品、HTTP 服务、温度校准、冒烟测试</td><td>599 段的服务结果和离线逐段一致；服务悄悄截断输入时，195 段不一致，冒烟测试失败</td></tr>
+    <tr><td><a href="lab.html#v6">v6</a></td><td>上线后不知道好不好，发布靠记性</td><td>请求日志、监控、持续集成、发布与回滚</td><td>七成新内容进来后，4 个窗口全部报警；四种有问题的改动，各被持续集成的一步拦下</td></tr>
+  </tbody>
+</table>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>会写 Python。最好学过前六门课，但不是必须：试验台每一版用到的概念，页面上都会简短解释，并指向讲它的那一章。朴素贝叶斯只用到“数一数每个字在每门课里出现了几次”，不需要学过机器学习。</p></div>
+  <div><h4>学习环境</h4><p>Python 3.12、NumPy 2.2，v0 到 v2 只用标准库。数据是 <a href="../03-数据工程/index.html">03-数据工程</a> 清洗好的 2593 个段落（12 门课），代码按相对路径找到它，不用联网。v5 以后的服务只在 127.0.0.1 上监听，默认端口 8401。</p></div>
+  <div><h4>学习方法</h4><p>每个版本都进入它自己的目录运行，先跑一遍页面上的命令，对照输出；再做“试一试”里的改动，看结果怎样变。v4 以后会在版本目录里写 runs/、artifacts/、logs/、releases/，想从头再来，删掉这几个目录即可。</p></div>
+</div>
+
+<h2 id="code">配套代码</h2>
+<p>都在本课程的 <a href="代码示例/">代码示例/</a> 目录下。演示脚本可以多给一个文件名，把结果存成 JSON 给网页画图用，不给也能正常运行。</p>
+<table>
+  <thead><tr><th>文件</th><th>用在</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="代码示例/lab/">lab/v0 … lab/v6</a></td><td>试验台</td><td>七个版本，每个都是完整可运行的目录；v3 以后用 <code>python -m unittest</code> 跑测试</td></tr>
+    <tr><td><a href="代码示例/lab_demo.py">lab_demo.py</a></td><td>试验台</td><td>把七个版本依次跑一遍，并故意引入几个 bug 和坏改动，看谁能抓住它们（大约两三分钟；量延迟的部分请在机器空闲时运行）</td></tr>
+    <tr><td><a href="代码示例/baselines_demo.py">baselines_demo.py</a></td><td>第 1 章</td><td>六种基线、两种划分；前 k 个候选；置信度与覆盖率；混淆矩阵；学习曲线</td></tr>
+    <tr><td><a href="代码示例/debt_demo.py">debt_demo.py</a></td><td>第 2 章</td><td>牵一发而动全身；各部分的代码行数；反馈回路；来了新的课；自动生成模型说明</td></tr>
+    <tr><td><a href="代码示例/snapshot_new.py">snapshot_new.py</a></td><td>试验台 v6、第 2 章</td><td>用 03-数据工程 的抽取和清洗步骤，从工程实践前六门课的网页里取出 1103 个段落，当作“上线以后新来的课”，存到 <a href="代码示例/data/">data/new-paragraphs.jsonl</a></td></tr>
+  </tbody>
+</table>
+
+<h2 id="extras">学完之后</h2>
+<p>学完这门课，你应该能：把一个模糊的需求写成可以检验的问题，在看到结果之前定下成功的标准；先用基线量出问题有多难，再决定值不值得上复杂的方法；用最小可行版本尽早把整条路走通，用一页设计文档让别人在你写代码之前挑毛病；让结果可重复（配置、种子、数据清单），让评估诚实（按使用场景划分、测试集只看一次）；用测试、实验记录、制品和冒烟测试保证改动不会悄悄出错；不靠标签监控模型，用持续集成让每次发布都走同样的检查；写对事不对人的复盘，识别并偿还技术债，处理新类别和反馈回路，留下别人接得住的文档。</p>
+<p>回到<a href="../index.html">工程实践</a>的总览，或者在第 2 章的最后一节看看之后可以往哪里走。</p>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.diagram("#course-map", { w: 880, h: 300,
+    nodes: [
+      { id: "c1", x: 150, y: 150, w: 210, h: 70, label: "1 从问题到第一个版本", sub: "问题定义 · 基线 · 最小可行版本", href: "chapter-01.html", cls: "accent" },
+      { id: "lab", x: 440, y: 150, w: 210, h: 70, label: "试验台：从脚本到系统", sub: "v0 一个脚本 → v6 监控与持续集成", href: "lab.html", cls: "accent" },
+      { id: "c2", x: 730, y: 150, w: 210, h: 70, label: "2 复盘与长期维护", sub: "复盘 · 技术债 · 持续更新", href: "chapter-02.html", cls: "accent" },
+      { id: "git", x: 250, y: 50, w: 150, h: 52, label: "02 Git 与协作", sub: "测试 · 持续集成", cls: "ghost", href: "../02-Git与协作/index.html" },
+      { id: "data", x: 440, y: 40, w: 150, h: 52, label: "03 数据工程", sub: "划分 · 数据版本", cls: "ghost", href: "../03-数据工程/index.html" },
+      { id: "exp", x: 630, y: 50, w: 150, h: 52, label: "04 实验管理与评测", sub: "实验记录 · 比较", cls: "ghost", href: "../04-实验管理与评测/index.html" },
+      { id: "ops", x: 440, y: 262, w: 150, h: 52, label: "06 部署与运维", sub: "服务 · 监控 · 发布", cls: "ghost", href: "../06-部署与运维/index.html" }
+    ],
+    edges: [
+      { a: "c1", b: "lab", label: "第一个版本" },
+      { a: "lab", b: "c2", label: "上线以后" },
+      { a: "git", b: "lab", dash: true }, { a: "data", b: "lab", dash: true },
+      { a: "exp", b: "lab", dash: true }, { a: "ops", b: "lab", dash: true }
+    ]
+  });
+});
+</script>
+</body>
+</html>

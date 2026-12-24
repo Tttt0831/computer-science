@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CNN 与 Transformer · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="04">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">阶段 04 · 模型</p>
+  <h1>CNN 与 Transformer</h1>
+  <p class="lead">阶段 03 的全连接网络在 FashionMNIST 上怎么调都停在 0.88 左右。这一阶段换一个思路：把关于数据的知识写进网络结构。图像的知识是“有用的图案是局部的、出现在哪里都一样”，于是有了卷积；序列的知识是“任何两个位置都可能相关”，于是有了注意力。最后用注意力搭一个小 GPT，在这套课程自己的中文正文上训练，让它生成文字。</p>
+</header>
+
+<h2 id="map">阶段地图</h2>
+<p>第 1 章是图像，第 2、3 章是序列，两条线在第 1 章的残差连接处会合：Transformer 的每个块里也有残差连接。第 2 章是第 3 章的前提；第 1 章可以单独读。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">两种结构，一个共同的零件</p>
+  <p class="viz-hint">点击方框进入对应章节。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>阶段 03 的训练循环、过拟合与早停、BatchNorm；阶段 01 的矩阵乘法和广播。第 2 章会频繁用到 <code>view</code>、<code>transpose</code> 和 <code>softmax(dim=-1)</code>，对形状变换不熟可以先回看阶段 01。</p></div>
+  <div><h4>学习环境</h4><p>第 1 章用 FashionMNIST（阶段 03 已下载）。第 2 章的 <code>attention_cost.py</code> 和第 3 章的训练需要 GPU：本阶段的数字都来自一块 4 GB 显存的 RTX 3050 笔记本显卡。小 GPT 的语料由脚本从本地课程页面中提取，不需要下载。</p></div>
+  <div><h4>学习方法</h4><p>注意力的公式只有一行，难点在形状。读第 2 章时，每看到一个张量就问自己：它的形状是什么，每一维代表什么。第 3 章的小 GPT 不到 300 行，建议对照代码读一遍，再改几个超参数自己训练。</p></div>
+</div>
+
+<h2 id="code">配套代码</h2>
+<p>都在本阶段的 <a href="代码示例/">代码示例/</a> 目录下，在命令行里运行（例如 <code>python conv_basics.py</code>）。GPU 上的结果每次可能有微小差别。</p>
+<table>
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="代码示例/conv_basics.py">conv_basics.py</a></td><td>1</td><td>手写卷积与 F.conv2d 对比、输出尺寸公式、参数量</td></tr>
+    <tr><td><a href="代码示例/mlp_vs_cnn.py">mlp_vs_cnn.py</a></td><td>1</td><td>逐层形状、MLP 与 CNN 的准确率和平移测试</td></tr>
+    <tr><td><a href="代码示例/residual_demo.py">residual_demo.py</a></td><td>1</td><td>浅层、普通深层、残差深层网络的训练对比</td></tr>
+    <tr><td><a href="代码示例/attention_basics.py">attention_basics.py</a></td><td>2</td><td>手算注意力、缩放、两种掩码、手写多头注意力、在线 softmax</td></tr>
+    <tr><td><a href="代码示例/attention_cost.py">attention_cost.py</a></td><td>2</td><td>手写注意力与 SDPA 的时间和显存随序列长度的变化</td></tr>
+    <tr><td><a href="代码示例/corpus.py">corpus.py</a></td><td>3</td><td>从课程页面提取中文正文，存成语料快照</td></tr>
+    <tr><td><a href="代码示例/tokenize_demo.py">tokenize_demo.py</a></td><td>3</td><td>字符级词表、字节对合并、嵌入层就是查表</td></tr>
+    <tr><td><a href="代码示例/gpt.py">gpt.py</a></td><td>3</td><td>小 GPT 的模型定义</td></tr>
+    <tr><td><a href="代码示例/train_gpt.py">train_gpt.py</a></td><td>3</td><td>训练小 GPT；<code>--no-pos</code> 去掉位置嵌入作对照</td></tr>
+    <tr><td><a href="代码示例/inspect_gpt.py">inspect_gpt.py</a></td><td>3</td><td>参数分布、位置嵌入、逐位置预测、注意力头</td></tr>
+    <tr><td><a href="代码示例/generate.py">generate.py</a></td><td>3</td><td>温度、top-k 与贪心解码</td></tr>
+  </tbody>
+</table>
+
+<h2 id="extras">学完之后</h2>
+<p>第 2 章量过：序列长 8192 时，手写注意力光打分矩阵就要 1 GB；第 3 章的小 GPT 训练 3000 步要 3 分钟。模型再大一点，问题就从“结构对不对”变成了“算得够不够快、显存够不够用”。阶段 05 讲 GPU 上的性能：混合精度、性能分析、多卡训练。阶段 06 讲训练好的模型怎样交付使用，包括大语言模型推理里最重要的 KV 缓存。</p>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ch = n => "chapter-0" + n + ".html";
+  V.diagram("#course-map", { w: 860, h: 270,
+    nodes: [
+      { id: "p", x: 90, y: 135, w: 150, h: 60, label: "阶段 03", sub: "训练循环 · 过拟合", cls: "ghost" },
+      { id: "c1", x: 320, y: 62, w: 210, h: 66, label: "1 卷积神经网络", sub: "局部连接 · 权重共享 · 池化", href: ch(1), cls: "accent" },
+      { id: "c2", x: 320, y: 208, w: 210, h: 66, label: "2 注意力机制", sub: "Q · K · V · 掩码 · 多头", href: ch(2), cls: "accent" },
+      { id: "res", x: 580, y: 62, w: 190, h: 60, label: "残差连接", sub: "第 1 章 · 深层网络能训练", href: ch(1) + "#s6" },
+      { id: "c3", x: 580, y: 208, w: 210, h: 66, label: "3 Transformer 与语言模型", sub: "词元 · 位置 · 小 GPT", href: ch(3), cls: "accent" },
+      { id: "n", x: 790, y: 208, w: 110, h: 60, label: "阶段 05", sub: "性能与分布式", cls: "ghost" }
+    ],
+    edges: [{ a: "p", b: "c1" }, { a: "p", b: "c2" }, { a: "c1", b: "res" }, { a: "res", b: "c3" }, { a: "c2", b: "c3" }, { a: "c3", b: "n", dash: true }]
+  });
+});
+</script>
+</body>
+</html>

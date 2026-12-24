@@ -1,0 +1,519 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 5 章 图算法 · 数据结构与算法 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="02" data-chapter="5">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">数据结构与算法 · 第 5 章</p>
+  <h1>图算法</h1>
+  <p class="lead">地图上的路口和道路、社交网络中的人和关注、课程之间的先修关系、互联网上的路由器——只要有“东西”和“东西之间的关系”，就是一张图。树是没有环的特殊的图；放开这个限制，问题更丰富，算法也更有趣。</p>
+  <p class="question"><b>核心问题</b>怎样在一张图上系统地探索，并找到最短的路径、合理的顺序和最省的连接？</p>
+  <div class="chips"><span class="chip">约 110 分钟</span><span class="chip">7 节</span><span class="chip">交互：迷宫 BFS · DFS · 拓扑排序 · Dijkstra · Bellman-Ford · Kruskal</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>图与图的表示</h2>
+<div class="key"><b>图</b> G = (V, E) 由顶点集 V 和边集 E 组成。边可以有方向（<b>有向图</b>）、可以有权重（<b>带权图</b>）。在程序中最常用<b>邻接表</b>表示：每个顶点存一个邻居列表，空间 O(V + E)；<b>邻接矩阵</b>用 V×V 的表格，能 O(1) 判断两点是否相连，但空间是 O(V²)。</div>
+<div class="viz" id="viz-repr">
+  <p class="viz-title">同一张图的两种表示</p>
+  <p class="viz-hint">点击一个顶点，查看它在邻接矩阵和邻接表中对应的部分。</p>
+</div>
+<pre data-lang="py">
+graph = {                     # 邻接表：dict[顶点] = 邻居列表
+    0: [1, 2], 1: [0, 2, 3], 2: [0, 1, 4],
+    3: [1, 4, 5], 4: [2, 3], 5: [3],
+}
+weighted = {"A": [("B", 4), ("C", 2)], ...}   # 带权图：邻居和边权一起存
+</pre>
+<p>现实中的图大多是<b>稀疏</b>的：社交网络有数十亿用户，但每人只关注几百人，E 远小于 V²。邻接矩阵在这里完全不可行，邻接表是默认选择。下面所有算法都以邻接表为前提。</p>
+</section>
+
+<section class="sec">
+<h2>广度优先搜索</h2>
+<div class="key"><b>BFS</b> 从起点出发，先访问所有距离为 1 的顶点，再访问距离为 2 的，一圈一圈向外扩展，用<b>队列</b>实现。在<b>无权图</b>中，BFS 第一次到达某个顶点时走的就是最短路径。时间 O(V + E)。</div>
+<div class="viz" id="viz-bfs">
+  <p class="viz-title">迷宫中的 BFS</p>
+  <p class="viz-hint">点击格子添加或拆除墙壁。数字是从起点出发的步数，像水波一样一层层扩散。</p>
+</div>
+<pre data-lang="py">
+from collections import deque
+
+def bfs(graph, start):
+    dist = {start: 0}
+    parent = {start: None}
+    q = deque([start])
+    while q:
+        u = q.popleft()
+        for v in graph[u]:
+            if v not in dist:          # 第一次见到 v：这就是最短距离
+                dist[v] = dist[u] + 1
+                parent[v] = u          # 记录来路，用于还原路径
+                q.append(v)
+    return dist, parent
+</pre>
+<p>为什么先到的就是最短？队列保证了出队顺序按距离不减：所有距离为 d 的顶点都在距离为 d + 1 的顶点之前出队。所以 v 第一次被发现时，发现它的 u 已经是离起点最近的可能前驱。</p>
+<div class="warn">一定要在<b>入队时</b>就标记“已访问”，而不是出队时。否则同一个顶点可能被多个邻居重复加入队列，稠密图上队列会膨胀到 O(E)，甚至算出错误的距离。</div>
+</section>
+
+<section class="sec">
+<h2>深度优先搜索</h2>
+<div class="key"><b>DFS</b> 沿着一条路一直走到底，走不通再<b>回溯</b>到上一个岔路口，用递归（或显式的<b>栈</b>）实现。它不能直接求最短路，但擅长回答结构性问题：连通吗？有环吗？有哪些连通分量？时间同样是 O(V + E)。</div>
+<div class="viz" id="viz-dfs">
+  <p class="viz-title">DFS 的访问过程</p>
+  <p class="viz-hint">右侧是递归调用栈。橙色粗边是“树边”——DFS 实际走过的边，它们构成一棵 DFS 树。</p>
+</div>
+<pre data-lang="py">
+def dfs(graph, u, visited, order):
+    visited.add(u)
+    order.append(u)
+    for v in graph[u]:
+        if v not in visited:
+            dfs(graph, v, visited, order)    # 深入；返回时就是“回溯”
+</pre>
+<table>
+  <thead><tr><th>问题</th><th>用 DFS / BFS 怎样解决</th></tr></thead>
+  <tbody>
+    <tr><td>两点是否连通</td><td>从一点出发搜索，看能否到达另一点</td></tr>
+    <tr><td>连通分量个数</td><td>对每个未访问的顶点启动一次搜索，启动次数就是分量数</td></tr>
+    <tr><td>无向图是否有环</td><td>DFS 时遇到一个已访问、且不是父节点的邻居</td></tr>
+    <tr><td>有向图是否有环</td><td>DFS 时遇到一个“正在栈中”（还没回溯完）的顶点</td></tr>
+    <tr><td>无权最短路</td><td>只能用 BFS</td></tr>
+  </tbody>
+</table>
+<div class="warn">Python 递归深度默认上限约 1000。在大图（如 10⁵ 个顶点的链状图）上递归 DFS 会栈溢出，需改为显式栈的迭代版本，或用 <code>sys.setrecursionlimit</code> 谨慎调大。</div>
+</section>
+
+<section class="sec">
+<h2>拓扑排序</h2>
+<div class="key">在<b>有向无环图</b>（DAG）中，<b>拓扑排序</b>把顶点排成一列，使每条边都从前指向后——“先修课排在后续课之前”。Kahn 算法：反复取出<b>入度为 0</b>（没有未完成的前置条件）的顶点，并删去它发出的边。</div>
+<div class="viz" id="viz-topo">
+  <p class="viz-title">课程先修关系的拓扑排序（Kahn 算法）</p>
+  <p class="viz-hint">顶点旁的数字是当前入度。入度为 0 的顶点进入队列。</p>
+</div>
+<pre data-lang="py">
+from collections import deque
+
+def topo_sort(graph):                     # graph[u] = u 指向的顶点列表
+    indeg = {u: 0 for u in graph}
+    for u in graph:
+        for v in graph[u]:
+            indeg[v] += 1
+    q = deque(u for u in graph if indeg[u] == 0)
+    order = []
+    while q:
+        u = q.popleft()
+        order.append(u)
+        for v in graph[u]:
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                q.append(v)
+    if len(order) &lt; len(graph):
+        raise ValueError("图中有环，不存在拓扑序")
+    return order
+</pre>
+<p>如果图中有环，环上的顶点入度永远不会降到 0，最后 order 会比顶点数少——这同时是一个<b>检测环</b>的方法。拓扑排序的应用：构建系统决定编译顺序（Make、Bazel）、包管理器决定安装顺序（pip、apt）、电子表格决定公式的计算顺序、任务调度。</p>
+</section>
+
+<section class="sec">
+<h2>最短路径：Dijkstra</h2>
+<div class="key">边有权重时，BFS 的“先到即最短”不再成立。<b>Dijkstra 算法</b>维护每个顶点的当前最短距离估计，每次从<b>未确定</b>的顶点中取出距离最小的一个，把它<b>确定</b>下来，再用它<b>松弛</b>所有邻居。用优先队列（堆）实现，时间 O((V + E) log V)。<b>前提：所有边权非负。</b></div>
+<div class="viz" id="viz-dij">
+  <p class="viz-title">Dijkstra（起点 A）</p>
+  <p class="viz-hint">绿色：已确定最短距离。橙色：本步取出的顶点。顶点上方是当前距离估计；粗边是当前的最短路径树。</p>
+</div>
+<pre data-lang="py">
+import heapq
+
+def dijkstra(graph, src):
+    dist = {src: 0}
+    pq = [(0, src)]                        # (距离, 顶点)
+    done = set()
+    while pq:
+        d, u = heapq.heappop(pq)
+        if u in done:                      # 堆里可能有过期的旧记录，跳过
+            continue
+        done.add(u)
+        for v, w in graph[u]:
+            nd = d + w
+            if nd &lt; dist.get(v, float("inf")):   # 松弛：找到了更短的路
+                dist[v] = nd
+                heapq.heappush(pq, (nd, v))
+    return dist
+</pre>
+<p>为什么取出的最小值就是最终答案？假设 u 是当前未确定顶点中估计值最小的。任何其他到 u 的路径都必须先经过某个未确定的顶点 x，而 dist[x] ≥ dist[u]，再加上非负的边权，只会更长。这正是需要“边权非负”的地方。</p>
+<p>Dijkstra 是地图导航、网络路由（OSPF 协议，「计算机网络」第 4 章）的基础。实际的导航系统还会用 <b>A*</b> 算法——在 Dijkstra 的基础上加一个“到终点还有多远”的估计，优先朝目标方向搜索。</p>
+</section>
+
+<section class="sec">
+<h2>负权边与全源最短路</h2>
+<div class="key">有负权边时 Dijkstra 会出错：已经“确定”的顶点，可能之后被一条负边改得更短。<b>Bellman-Ford</b> 算法不做“确定”，而是把所有边反复松弛 V − 1 轮，O(VE)；如果第 V 轮还能松弛，说明存在<b>负环</b>（最短路无意义）。</div>
+<div class="viz" id="viz-bf">
+  <p class="viz-title">Dijkstra 为什么会错，Bellman-Ford 怎样做对</p>
+  <p class="viz-hint">B → A 的边权为 −3。Bellman-Ford 按固定顺序逐条松弛所有边。</p>
+</div>
+<p>为什么 V − 1 轮就够？任何最短路径最多包含 V − 1 条边。第 k 轮结束后，所有“最多用 k 条边”的最短路径都已经算对了。</p>
+<h3>全源最短路：Floyd-Warshall</h3>
+<p>需要<b>任意两点</b>之间的最短距离时，<b>Floyd-Warshall</b> 用三重循环的动态规划（第 6 章）完成：依次允许路径经过顶点 0、1、…、k 作为中转，O(V³)。代码短得惊人，适合几百个顶点以内的稠密图：</p>
+<pre data-lang="py">
+def floyd(dist):                  # dist[i][j]：边权，不相连为 inf，dist[i][i] = 0
+    n = len(dist)
+    for k in range(n):            # k 必须在最外层
+        for i in range(n):
+            for j in range(n):
+                if dist[i][k] + dist[k][j] &lt; dist[i][j]:
+                    dist[i][j] = dist[i][k] + dist[k][j]
+</pre>
+<table>
+  <thead><tr><th>情形</th><th>算法</th><th>时间</th></tr></thead>
+  <tbody>
+    <tr><td>无权图，单源</td><td>BFS</td><td>O(V + E)</td></tr>
+    <tr><td>非负权，单源</td><td>Dijkstra</td><td>O((V + E) log V)</td></tr>
+    <tr><td>有负权，单源</td><td>Bellman-Ford</td><td>O(VE)</td></tr>
+    <tr><td>DAG（可有负权）</td><td>按拓扑序松弛一遍</td><td>O(V + E)</td></tr>
+    <tr><td>全源</td><td>Floyd-Warshall</td><td>O(V³)</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2>最小生成树与并查集</h2>
+<div class="key">给一张带权无向连通图，选出一些边把所有顶点连起来，使总权重最小——这些边必然构成一棵树，叫<b>最小生成树</b>（MST）。<b>Kruskal 算法</b>：把边按权重从小到大排序，依次考虑，只要不形成环就选入。判断“是否成环”用<b>并查集</b>。</div>
+<div class="viz" id="viz-mst">
+  <p class="viz-title">Kruskal 算法</p>
+  <p class="viz-hint">绿色：选入 MST。红色虚线：会成环，丢弃。下方是并查集的 parent 数组。</p>
+</div>
+<pre data-lang="py">
+class DSU:                                   # 并查集（Disjoint Set Union）
+    def __init__(self, n):
+        self.parent = list(range(n))
+    def find(self, x):                       # 找 x 所在集合的代表
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]   # 路径压缩
+            x = self.parent[x]
+        return x
+    def union(self, a, b):
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return False                     # 已在同一集合：再连就成环
+        self.parent[ra] = rb
+        return True
+
+def kruskal(n, edges):                       # edges: [(w, u, v)]
+    dsu, total, chosen = DSU(n), 0, []
+    for w, u, v in sorted(edges):
+        if dsu.union(u, v):
+            total += w
+            chosen.append((u, v, w))
+    return total, chosen
+</pre>
+<p>并查集支持两个操作：“x 和 y 在同一组吗”（find）和“合并两组”（union）。配合<b>路径压缩</b>和<b>按秩合并</b>，每次操作的均摊代价几乎是常数。Kruskal 的瓶颈是排序，总计 O(E log E)。</p>
+<p>贪心为什么在这里是对的？<b>切割性质</b>：把顶点任意分成两组，横跨两组的最轻边一定属于某棵最小生成树。Kruskal 每次选的边恰好是某个切割上的最轻边。第 6 章会进一步讨论什么时候贪心能得到最优解。另一种常用算法 <b>Prim</b> 从一个顶点出发，每次加入离当前树最近的顶点，形式上和 Dijkstra 非常相似。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>表示</b>稀疏图用邻接表 O(V + E)；稠密图或需 O(1) 判边时用邻接矩阵。</div>
+  <div><b>BFS</b>队列，逐层扩展；无权图最短路。入队时标记访问。</div>
+  <div><b>DFS</b>栈 / 递归，走到底再回溯；连通性、环、分量。</div>
+  <div><b>拓扑排序</b>DAG 上反复取入度为 0 的顶点；顺带检测环。</div>
+  <div><b>Dijkstra</b>非负权单源最短路；优先队列，每次确定最近的顶点。</div>
+  <div><b>负权与全源</b>Bellman-Ford 处理负权并检测负环；Floyd-Warshall 求全源。</div>
+  <div><b>MST</b>Kruskal：边排序 + 并查集判环；贪心由切割性质保证正确。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>一个 m × n 的网格中，'1' 是陆地，'0' 是水，上下左右相连的陆地构成一个岛屿。写函数统计岛屿数量，并给出复杂度。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>遍历每个格子，遇到未访问的陆地就计数加 1，并从它出发用 DFS 或 BFS 把整座岛标记为已访问。每个格子最多被访问常数次，O(mn)。这就是“连通分量计数”。</div></details></li>
+  <li><p>课程表问题：给定 n 门课和先修关系列表，判断能否修完所有课程。如果能，给出一个可行顺序。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>建有向图（先修课 → 后续课），做 Kahn 拓扑排序。若输出的顶点数等于 n，返回该顺序；否则存在环（互为先修），无法完成。O(V + E)。</div></details></li>
+  <li><p>在下图上手动运行 Dijkstra（起点 S），写出每个顶点的最终距离和顶点被确定的顺序：S→A 7，S→B 2，B→A 3，A→C 1，B→C 8。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>确定顺序：S(0) → B(2) → A(5，经 B) → C(6，经 B、A)。注意 A 的初始估计是 7，被 B 松弛为 5；C 先被 B 估计为 10，再被 A 改为 6。</div></details></li>
+  <li><p>一个“状态”可以看作顶点、一次操作看作边。用 BFS 求：只用“加 1”和“乘 2”两种操作，从 1 变到 100 最少需要几步？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>从 1 开始 BFS，每个数 x 的邻居是 x + 1 和 2x（超过 100 的可以剪掉）。答案 8 步：1→2→3→6→12→24→25→50→100。很多“最少操作次数”的问题都可以建模成隐式图上的 BFS——图不必事先建好，邻居在需要时计算。</div></details></li>
+  <li><p>说明为什么 Dijkstra 不能处理负权边，但“给所有边加上同一个足够大的常数使其非负”也不能解决问题。<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>加常数 c 后，一条有 k 条边的路径总长增加 kc，边数多的路径被惩罚得更多，最短路径可能改变。例如 S→T 直连权 1，S→A→T 为 2 和 −2（总 0，更短）；都加 2 后直连为 3，绕路为 4 + 0 = 4，最短路变成了直连。正确做法是 Bellman-Ford，或 Johnson 算法（用一次 Bellman-Ford 求出每个顶点的“势”来重新赋权，保证新权非负且不改变最短路）。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/bfs.py">bfs.py</a> <span class="muted">— BFS 与路径还原</span></li>
+  <li><a href="代码示例/topological.py">topological.py</a> <span class="muted">— 拓扑排序</span></li>
+  <li><a href="代码示例/dijkstra.py">dijkstra.py</a> <span class="muted">— Dijkstra</span></li>
+  <li><a href="代码示例/minimum_spanning_tree.py">minimum_spanning_tree.py</a> <span class="muted">— Kruskal 与并查集</span></li>
+  <li><b>延伸</b> <span class="muted">— 《算法》（Sedgewick）第 4 章“图”；《算法导论》第 20–23 章；Red Blob Games 的 A* 交互教程。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 210,
+    groups: [{ x: 8, y: 10, w: 400, h: 190, label: "遍历" }, { x: 420, y: 10, w: 432, h: 190, label: "带权：最优化" }],
+    nodes: [
+      { s: 1, x: 85, y: 105, t: "图的表示", w: 120 },
+      { s: 2, x: 245, y: 60, t: "BFS", w: 110 },
+      { s: 3, x: 245, y: 150, t: "DFS", w: 110 },
+      { s: 4, x: 360, y: 150, t: "拓扑排序", w: 90 },
+      { s: 5, x: 520, y: 60, t: "Dijkstra", w: 120 },
+      { s: 6, x: 690, y: 60, t: "负权 / 全源", w: 140 },
+      { s: 7, x: 600, y: 150, t: "最小生成树", w: 140 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 1, b: 3 }, { a: 3, b: 4, line: true }, { a: 2, b: 5, label: "加上权重" }, { a: 5, b: 6 }]
+  });
+
+  /* 5.1 表示 */
+  (function () {
+    const host = V.$("#viz-repr");
+    const svg = V.svg(host, 780, 260);
+    const P = { 0: { x: 60, y: 60 }, 1: { x: 170, y: 40 }, 2: { x: 90, y: 170 }, 3: { x: 250, y: 130 }, 4: { x: 190, y: 220 }, 5: { x: 320, y: 220 } };
+    const E = [[0, 1], [0, 2], [1, 2], [1, 3], [2, 4], [3, 4], [3, 5]];
+    const adj = {}; Object.keys(P).forEach(k => adj[k] = []); E.forEach(([a, b]) => { adj[a].push(b); adj[b].push(a); });
+    Object.values(adj).forEach(l => l.sort());
+    let sel = 1;
+    function draw() {
+      V.clear(svg);
+      V.drawGraph(svg, P, E.map(([a, b]) => ({ a, b })), { r: 18, nodeCls: id => +id === sel ? "hl" : adj[sel].includes(+id) ? "info" : "", edgeCls: e => e.a === sel || e.b === sel ? "hl" : "" });
+      Object.keys(P).forEach(id => { const c = V.circle(svg, P[id].x, P[id].y, 22, ""); c.style.fill = "transparent"; c.style.stroke = "none"; c.style.cursor = "pointer"; c.addEventListener("click", () => { sel = +id; draw(); }); });
+      // 矩阵
+      const mx = 380, my = 40, c = 24;
+      V.text(svg, mx + 3 * c, 14, "邻接矩阵", "xs b mute");
+      for (let i = 0; i < 6; i++) {
+        V.text(svg, mx + i * c + c / 2, my - 10, i, "xs mono mute");
+        V.text(svg, mx - 10, my + i * c + c / 2, i, "xs mono mute");
+        for (let j = 0; j < 6; j++) {
+          const on = adj[i].includes(j);
+          V.rect(svg, mx + j * c, my + i * c, c - 2, c - 2, i === sel ? (on ? "hl" : "fill") : on ? "accent" : "ghost", 3);
+          V.text(svg, mx + j * c + c / 2 - 1, my + i * c + c / 2 - 1, on ? 1 : 0, "xs mono " + (on ? "b" : "mute"));
+        }
+      }
+      // 邻接表
+      const lx = 560;
+      V.text(svg, lx + 60, 14, "邻接表", "xs b mute");
+      for (let i = 0; i < 6; i++) {
+        const y = 30 + i * 36;
+        V.box(svg, lx, y, 30, 28, { label: i, cls: i === sel ? "hl" : "fill", labelCls: "b mono sm" });
+        adj[i].forEach((v, k) => { V.arrow(svg, lx + 32 + k * 40, y + 14, lx + 40 + k * 40, y + 14, { cls: "thin" }); V.box(svg, lx + 42 + k * 40, y, 30, 28, { label: v, cls: i === sel ? "hl" : "accent", labelCls: "mono sm" }); });
+      }
+      V.text(svg, 380, 236, `6 个顶点，7 条边：矩阵 36 格，邻接表 6 + 14 项`, "xs mute", "start");
+    }
+    draw();
+  })();
+
+  /* 5.2 迷宫 BFS */
+  (function () {
+    const host = V.$("#viz-bfs");
+    const W = 14, H = 8, S = [1, 1], G = [12, 6];
+    const wall = new Set(["4,0", "4,1", "4,2", "4,3", "4,4", "8,3", "8,4", "8,5", "8,6", "8,7", "2,5", "3,5", "4,5", "11,1", "11,2", "11,3", "10,5", "11,5", "12,5"]);
+    const svg = V.svg(host, 720, 392);
+    let st;
+    function compute() {
+      const key = (x, y) => x + "," + y, dist = { [key(...S)]: 0 }, par = {}, layers = [[S]];
+      let fr = [S];
+      while (fr.length) {
+        const nf = [];
+        fr.forEach(([x, y]) => [[1, 0], [-1, 0], [0, 1], [0, -1]].forEach(([dx, dy]) => {
+          const nx = x + dx, ny = y + dy, k = key(nx, ny);
+          if (nx < 0 || ny < 0 || nx >= W || ny >= H || wall.has(k) || k in dist) return;
+          dist[k] = dist[key(x, y)] + 1; par[k] = key(x, y); nf.push([nx, ny]);
+        }));
+        if (nf.length) layers.push(nf);
+        fr = nf;
+      }
+      const steps = [];
+      let gl = null;
+      layers.forEach((L, d) => { steps.push({ d, dist, text: `第 ${d} 层：${L.length} 个格子距离起点 ${d} 步。` + (L.some(([x, y]) => x === G[0] && y === G[1]) ? " <b>到达终点！</b>" : "") }); if (gl == null && L.some(([x, y]) => x === G[0] && y === G[1])) gl = d; });
+      const path = [];
+      if (key(...G) in dist) { let k = key(...G); while (k) { path.push(k); k = par[k]; } }
+      steps.push({ d: layers.length - 1, dist, path, text: path.length ? `沿 parent 从终点倒推回起点，得到最短路径：<b>${path.length - 1} 步</b>。` : "终点不可达：BFS 扩展完所有能到的格子也没遇到它。" });
+      return steps;
+    }
+    st = V.stepper(host, { steps: compute(), auto: 450, render(s) {
+      V.clear(svg);
+      const c = 48, x0 = 24, y0 = 4;
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const k = x + "," + y, d = s.dist[k];
+        const isS = x === S[0] && y === S[1], isG = x === G[0] && y === G[1];
+        const inPath = s.path && s.path.includes(k);
+        const cls = wall.has(k) ? "dim" : inPath ? "ok" : isS || isG ? "violet" : d != null && d <= s.d ? (d === s.d ? "hl" : "info") : "ghost";
+        const r = V.rect(svg, x0 + x * c, y0 + y * c, c - 3, c - 3, cls, 4);
+        if (wall.has(k)) r.style.fill = "var(--text-3)";
+        r.style.cursor = "pointer";
+        r.addEventListener("click", () => { if (isS || isG) return; wall.has(k) ? wall.delete(k) : wall.add(k); st.setSteps(compute(), 0); st.go(st.steps.length - 1); });
+        if (isS) V.text(svg, x0 + x * c + c / 2 - 1, y0 + y * c + c / 2 - 1, "起", "b sm");
+        else if (isG) V.text(svg, x0 + x * c + c / 2 - 1, y0 + y * c + c / 2 - 1, "终", "b sm");
+        else if (d != null && d <= s.d && !wall.has(k)) V.text(svg, x0 + x * c + c / 2 - 1, y0 + y * c + c / 2 - 1, d, "xs mono");
+      }
+    } });
+  })();
+
+  /* 5.3 DFS */
+  (function () {
+    const host = V.$("#viz-dfs");
+    const svg = V.svg(host, 760, 280);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const P = { A: { x: 80, y: 60 }, B: { x: 200, y: 50 }, C: { x: 140, y: 160 }, D: { x: 320, y: 110 }, E: { x: 260, y: 230 }, F: { x: 420, y: 220 }, G: { x: 440, y: 60 } };
+    const E = [["A", "B"], ["A", "C"], ["B", "D"], ["C", "E"], ["D", "E"], ["D", "G"], ["E", "F"], ["B", "C"]];
+    const adj = {}; Object.keys(P).forEach(k => adj[k] = []); E.forEach(([a, b]) => { adj[a].push(b); adj[b].push(a); }); Object.values(adj).forEach(l => l.sort());
+    const steps = [], vis = new Set(), order = [], tree = [], stack = [];
+    const snap = (o) => steps.push(Object.assign({ vis: new Set(vis), order: order.slice(), tree: tree.slice(), stack: stack.slice() }, o));
+    (function dfs(u, p) {
+      vis.add(u); order.push(u); stack.push(u); if (p) tree.push(p + u);
+      snap({ cur: u, text: `进入 ${u}，标记已访问。邻居：${adj[u].join(", ")}。` });
+      adj[u].forEach(v => {
+        if (!vis.has(v)) dfs(v, u);
+        else if (v !== p) snap({ cur: u, chk: [u, v], text: `${u} 的邻居 ${v} 已访问过（且不是来路）：这条边形成<b>环</b>，不走。` });
+      });
+      stack.pop();
+      snap({ cur: stack[stack.length - 1], back: u, text: `${u} 的邻居都处理完了，<b>回溯</b>${stack.length ? "到 " + stack[stack.length - 1] : "，搜索结束"}。` });
+    })("A", null);
+    steps[steps.length - 1].text += ` 访问顺序：${order.join(" ")}。`;
+    V.stepper(host, { steps, auto: 900, render(s) {
+      V.clear(svg);
+      const isT = (a, b) => s.tree.includes(a + b) || s.tree.includes(b + a);
+      V.drawGraph(svg, P, E.map(([a, b]) => ({ a, b })), { r: 18, nodeCls: id => id === s.cur ? "hl" : s.stack.includes(id) ? "info" : s.vis.has(id) ? "ok" : "", edgeCls: e => s.chk && (e.a + e.b === s.chk.join("") || e.b + e.a === s.chk.join("")) ? "bad dash" : isT(e.a, e.b) ? "hl" : "" });
+      E.forEach(([a, b]) => { if (isT(a, b)) { const l = V.line(svg, P[a].x, P[a].y, P[b].x, P[b].y, "hl"); l.style.strokeWidth = 4; l.style.opacity = .35; } });
+      // 调用栈
+      V.text(svg, 640, 14, "调用栈", "xs b mute");
+      s.stack.forEach((u, i) => V.box(svg, 590, 236 - i * 34, 100, 28, { label: `dfs(${u})`, cls: i === s.stack.length - 1 ? "hl" : "info", labelCls: "mono sm b" }));
+      V.text(svg, 20, 268, "访问顺序：" + s.order.join(" → "), "sm mono b", "start");
+    } });
+  })();
+
+  /* 5.4 拓扑排序 */
+  (function () {
+    const host = V.$("#viz-topo");
+    const svg = V.svg(host, 760, 250);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const N = { P: { x: 70, y: 120, label: "程设" }, D: { x: 210, y: 60, label: "数据结构" }, C: { x: 210, y: 180, label: "计组" }, O: { x: 360, y: 120, label: "操作系统" }, N: { x: 510, y: 60, label: "网络" }, B: { x: 510, y: 180, label: "数据库" } };
+    const E = [["P", "D"], ["P", "C"], ["C", "O"], ["D", "O"], ["O", "N"], ["D", "B"], ["O", "B"]];
+    const indeg = {}; Object.keys(N).forEach(k => indeg[k] = 0); E.forEach(([, b]) => indeg[b]++);
+    const q = Object.keys(N).filter(k => !indeg[k]), order = [], gone = new Set();
+    const steps = [{ indeg: Object.assign({}, indeg), q: q.slice(), order: [], gone: new Set(), text: `计算每个顶点的入度。入度为 0 的只有 程设，入队。` }];
+    while (q.length) {
+      const u = q.shift(); order.push(u);
+      const freed = [];
+      E.forEach(([a, b]) => { if (a === u) { indeg[b]--; gone.add(a + b); if (!indeg[b]) { q.push(b); freed.push(N[b].label); } } });
+      steps.push({ indeg: Object.assign({}, indeg), q: q.slice(), order: order.slice(), gone: new Set(gone), cur: u, text: `取出 <b>${N[u].label}</b> 加入结果，删去它的出边。` + (freed.length ? ` ${freed.join("、")} 入度降为 0，入队。` : "") });
+    }
+    steps[steps.length - 1].text += ` 拓扑序：${order.map(k => N[k].label).join(" → ")}。`;
+    V.stepper(host, { steps, auto: 1100, render(s) {
+      V.clear(svg);
+      E.forEach(([a, b]) => { const A = N[a], B = N[b], p1 = V.clip({ x: A.x, y: A.y, w: 96, h: 40 }, B.x, B.y), p2 = V.clip({ x: B.x, y: B.y, w: 96, h: 40 }, A.x, A.y, 5); V.arrow(svg, p1[0], p1[1], p2[0], p2[1], { cls: s.gone.has(a + b) ? "dim dash" : "" }); });
+      Object.entries(N).forEach(([k, n]) => {
+        const done = s.order.includes(k);
+        V.box(svg, n.x - 48, n.y - 20, 96, 40, { label: n.label, cls: k === s.cur ? "hl" : done ? "ok" : s.q.includes(k) ? "info" : "", labelCls: "b sm" });
+        if (!done) V.text(svg, n.x + 52, n.y - 22, "入度 " + s.indeg[k], "xs mono b " + (s.indeg[k] ? "mute" : "acc"), "start");
+      });
+      V.text(svg, 610, 30, "队列", "xs b mute", "start");
+      s.q.forEach((k, i) => V.box(svg, 610, 42 + i * 32, 110, 26, { label: N[k].label, cls: "info", labelCls: "sm" }));
+      V.text(svg, 20, 236, "结果：" + s.order.map(k => N[k].label).join(" → "), "sm b", "start");
+    } });
+  })();
+
+  /* 共享：带权图 */
+  const WP = { A: { x: 70, y: 150 }, B: { x: 220, y: 60 }, C: { x: 220, y: 240 }, D: { x: 420, y: 60 }, E: { x: 420, y: 240 }, F: { x: 570, y: 150 } };
+  const WE = [["A", "B", 4], ["A", "C", 2], ["B", "C", 1], ["B", "D", 5], ["C", "E", 10], ["C", "D", 8], ["D", "E", 2], ["D", "F", 6], ["E", "F", 3]];
+
+  /* 5.5 Dijkstra */
+  (function () {
+    const host = V.$("#viz-dij");
+    const svg = V.svg(host, 780, 300);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const adj = {}; Object.keys(WP).forEach(k => adj[k] = []); WE.forEach(([a, b, w]) => { adj[a].push([b, w]); adj[b].push([a, w]); });
+    const dist = { A: 0 }, par = {}, done = new Set();
+    const steps = [{ dist: { A: 0 }, par: {}, done: new Set(), text: "dist[A] = 0，其余为 ∞。所有顶点都未确定。" }];
+    while (done.size < 6) {
+      let u = null; Object.keys(dist).forEach(k => { if (!done.has(k) && (u == null || dist[k] < dist[u])) u = k; });
+      done.add(u);
+      const upd = [];
+      adj[u].forEach(([v, w]) => { if (!done.has(v) && dist[u] + w < (dist[v] ?? Infinity)) { upd.push(`${v}: ${dist[v] ?? "∞"} → ${dist[u] + w}`); dist[v] = dist[u] + w; par[v] = u; } });
+      steps.push({ dist: Object.assign({}, dist), par: Object.assign({}, par), done: new Set(done), cur: u, text: `取出未确定中最小的 <b>${u}（${dist[u]}）</b>，确定它。` + (upd.length ? `松弛邻居：${upd.join("，")}。` : "没有可以更新的邻居。") });
+    }
+    steps[steps.length - 1].text += " 全部确定。粗边构成最短路径树。";
+    V.stepper(host, { steps, auto: 1300, render(s) {
+      V.clear(svg);
+      const inT = (a, b) => s.par[b] === a || s.par[a] === b;
+      V.drawGraph(svg, WP, WE.map(([a, b, w]) => ({ a, b, w })), { r: 20, nodeCls: id => id === s.cur ? "hl" : s.done.has(id) ? "ok" : s.dist[id] != null ? "info" : "", edgeCls: e => inT(e.a, e.b) ? "ok" : "", nodeSub: id => s.dist[id] == null ? "∞" : s.dist[id] });
+      WE.forEach(([a, b]) => { if (inT(a, b)) { const l = V.line(svg, WP[a].x, WP[a].y, WP[b].x, WP[b].y, "ok"); l.style.strokeWidth = 5; l.style.opacity = .3; } });
+      V.text(svg, 700, 30, "dist", "xs b mute");
+      Object.keys(WP).forEach((k, i) => { V.box(svg, 650, 44 + i * 38, 40, 30, { label: k, cls: s.done.has(k) ? "ok" : "fill", labelCls: "b sm" }); V.box(svg, 694, 44 + i * 38, 60, 30, { label: s.dist[k] ?? "∞", cls: k === s.cur ? "hl" : "", labelCls: "b" }); });
+    } });
+  })();
+
+  /* 5.6 Bellman-Ford */
+  (function () {
+    const host = V.$("#viz-bf");
+    const svg = V.svg(host, 760, 240);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const P = { S: { x: 70, y: 120 }, A: { x: 260, y: 50 }, B: { x: 260, y: 190 }, C: { x: 440, y: 50 } };
+    const E = [["S", "A", 4], ["S", "B", 5], ["B", "A", -3], ["A", "C", 2]];
+    const d = { S: 0, A: Infinity, B: Infinity, C: Infinity };
+    const steps = [{ d: Object.assign({}, d), text: "Dijkstra 会先确定 A = 4（因为 4 &lt; 5），再算出 C = 6。但经过 B 的路径 S→B→A 只有 5 − 3 = 2。下面看 Bellman-Ford。" }];
+    for (let round = 1; round <= 2; round++) {
+      let changed = false;
+      E.forEach(([a, b, w], i) => {
+        const nd = d[a] + w, ok = nd < d[b];
+        steps.push({ d: Object.assign({}, d, ok ? { [b]: nd } : {}), e: i, ok, round, text: `第 ${round} 轮，松弛 ${a}→${b}（${w}）：d[${a}] + ${w} = ${isFinite(nd) ? nd : "∞"}` + (ok ? ` &lt; ${isFinite(d[b]) ? d[b] : "∞"}，<b>更新 d[${b}] = ${nd}</b>。` : `，不更短。`) });
+        if (ok) { d[b] = nd; changed = true; }
+      });
+      if (!changed) { steps.push({ d: Object.assign({}, d), round, text: `第 ${round} 轮没有任何更新，提前结束。最终 A = 2，C = 4（Dijkstra 给出的 A = 4、C = 6 是错的）。` }); break; }
+    }
+    V.stepper(host, { steps, auto: 1100, render(s) {
+      V.clear(svg);
+      V.drawGraph(svg, P, E.map(([a, b, w]) => ({ a, b, w })), { r: 20, directed: true, edgeCls: (e, k) => k === s.e ? (s.ok ? "ok" : "hl") : k === 2 ? "bad" : "", nodeSub: id => isFinite(s.d[id]) ? s.d[id] : "∞" });
+      V.text(svg, 640, 30, "d[ ]（Bellman-Ford）", "xs b mute");
+      Object.keys(P).forEach((k, i) => { V.box(svg, 600, 44 + i * 36, 36, 28, { label: k, cls: "fill", labelCls: "b sm" }); V.box(svg, 640, 44 + i * 36, 54, 28, { label: isFinite(s.d[k]) ? s.d[k] : "∞", cls: "", labelCls: "b" }); });
+      V.text(svg, 640, 200, "Dijkstra：A=4, C=6 ✗", "xs bad b");
+    } });
+  })();
+
+  /* 5.7 Kruskal */
+  (function () {
+    const host = V.$("#viz-mst");
+    const svg = V.svg(host, 780, 340);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const ids = Object.keys(WP), idx = Object.fromEntries(ids.map((k, i) => [k, i]));
+    const parent = ids.map((_, i) => i);
+    const find = x => { while (parent[x] !== x) x = parent[x]; return x; };
+    const sorted = WE.map((e, i) => [e[2], i]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => x[1]);
+    const state = {}; let total = 0;
+    const steps = [{ state: {}, parent: parent.slice(), total: 0, text: "按边权从小到大排序：" + sorted.map(i => `${WE[i][0]}${WE[i][1]}(${WE[i][2]})`).join("、") + "。初始每个顶点自成一组。" }];
+    let cnt = 0;
+    for (const i of sorted) {
+      const [a, b, w] = WE[i], ra = find(idx[a]), rb = find(idx[b]);
+      if (ra === rb) { state[i] = "rej"; steps.push({ state: Object.assign({}, state), parent: parent.slice(), total, cur: i, text: `${a}–${b}（${w}）：find(${a}) = find(${b}) = ${ids[ra]}，已在同一组，加入会成环，<b>丢弃</b>。` }); }
+      else { parent[ra] = rb; state[i] = "ok"; total += w; cnt++; steps.push({ state: Object.assign({}, state), parent: parent.slice(), total, cur: i, text: `${a}–${b}（${w}）：两端属于不同组（${ids[ra]}、${ids[rb]}），<b>选入</b>，union 合并。总权重 ${total}。` + (cnt === ids.length - 1 ? ` 已选 ${cnt} = V − 1 条边，完成。` : "") }); }
+      if (cnt === ids.length - 1) break;
+    }
+    V.stepper(host, { steps, auto: 1300, render(s) {
+      V.clear(svg);
+      V.drawGraph(svg, WP, WE.map(([a, b, w]) => ({ a, b, w })), { r: 20, edgeCls: (e, k) => k === s.cur ? (s.state[k] === "rej" ? "bad dash" : "hl") : s.state[k] === "ok" ? "ok" : s.state[k] === "rej" ? "bad dash" : "dim" });
+      WE.forEach(([a, b], k) => { if (s.state[k] === "ok") { const l = V.line(svg, WP[a].x, WP[a].y, WP[b].x, WP[b].y, "ok"); l.style.strokeWidth = 5; l.style.opacity = .3; } });
+      V.text(svg, 690, 30, "总权重 " + s.total, "sm b acc");
+      V.text(svg, 50, 300, "parent", "xs b mute");
+      V.drawArray(svg, s.parent.map(p => ids[p]), { x: 90, y: 284, w: 40, h: 30, gap: 4, index: i => ids[i], cls: (i, v) => s.parent[i] === i ? "accent" : "" });
+      V.text(svg, 370, 300, "parent[x] = x 的是一组的代表（紫色）", "xs mute", "start");
+    } });
+  })();
+});
+</script>
+</body>
+</html>

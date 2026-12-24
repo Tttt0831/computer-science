@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>试验台：从 0 到 1 造虚拟内存 · 操作系统 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+<link rel="stylesheet" href="lab/lab.css">
+</head>
+<body data-page="lab" data-course="04" data-lab="vm">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">操作系统 · 试验台</p>
+  <h1>从 0 到 1 造虚拟内存</h1>
+  <p class="lead">先造最简陋的原型：程序直接使用物理地址，什么保护都没有。之后每一版只解决上一版暴露出的一个问题：基址与界限、分页、TLB、按需调页、页面置换、多级页表。走完七个版本，就得到了现代操作系统内存管理的骨架。</p>
+  <p class="question"><b>核心问题</b>好几个程序同时运行，怎样让每个程序都以为自己独占一大片内存，又互不干扰？</p>
+  <div class="chips"><span class="chip">7 个版本</span><span class="chip">同一台模拟机逐步升级</span><span class="chip">可编辑访存脚本</span><span class="chip">配合第 4 章</span></div>
+</header>
+
+<div class="chapter-map" id="evo"><p class="map-title">进化路线：每一版解决上一版的一个问题</p></div>
+
+<section class="sec">
+<h2 id="how">怎样使用这个试验台</h2>
+<p>每一版都按同一个顺序展开：<b>上一版遇到的问题 → 这一版加入的机制 → 在机器上运行 → 自己改一改</b>。所有版本共用同一台模拟机：</p>
+<ul>
+  <li><b>物理内存</b> 128 字节，分成 8 个<b>页框</b>，每个 16 字节。页框 0（地址 0x00–0x0F）归操作系统内核。</li>
+  <li>程序发出的<b>虚拟地址</b>是 8 位（0x00–0xFF），分页以后就是 16 个<b>页</b>，每页 16 字节。</li>
+  <li>每个场景是一段<b>访存脚本</b>，一行一次访存：<code>A W 0x24 11</code> 表示进程 A 往虚拟地址 0x24 写入 11，<code>A R 0x24</code> 表示读。<code>exit A</code> 结束进程，<code>start C 64</code> 装入一个需要 64 字节的新进程（只用于 v1）。</li>
+</ul>
+<p>画面分三栏：左边是 CPU 发出的访存（分页后还有地址拆分和 TLB），中间是地址翻译用到的结构（寄存器或页表），右边是物理内存，鼠标停在格子上能看到地址和数值。<b>下一步</b>前进一个动作，<b>完成这次访存</b>跳到这次访存结束。下方是脚本清单和统计，<b>✎ 改脚本</b>可以自己写访存序列。新出现的部件标着橙色的“新”字。</p>
+<p>下表列出每个机制在哪一版出现：</p>
+<div id="matrix"></div>
+</section>
+
+<section class="sec" id="v0">
+<h2>v0 直接用物理地址</h2>
+<div class="adds"><span>物理内存 128 字节</span><span>内核占 0x00–0x0F</span><span>程序里的地址就是物理地址</span></div>
+<div class="key">最简单的做法是不做任何翻译：程序里写的地址就是物理内存的地址。早期的计算机、今天的很多单片机都是这样工作的。只运行一个程序时，这没有任何问题。</div>
+<div class="viz" id="v0-bench">
+  <p class="viz-title">v0：两个程序共用物理内存</p>
+  <p class="viz-hint">逐步执行，看第 3 行 A 读回来的值，以及第 4 行写到了哪里。</p>
+</div>
+<p>试一试：</p>
+<ol>
+  <li>第 3 行 A 读到的是 22，不是自己写的 11。两个程序编写时都假设 0x24 可以随便用，谁也不知道对方的存在。</li>
+  <li>第 4 行 B 往 0x08 写入 99，改掉了内核的数据。没有任何机制拦住它：一个有 bug 的程序就能让整个系统崩溃。</li>
+  <li>打开“改脚本”，把 B 的地址都改成 0x44 再运行。这回 A 能读回 11，但前提是编程时就商量好谁用哪一段地址。程序一多、大小一变，就没法商量了。</li>
+</ol>
+<div class="next-problem"><b>问题</b>需要两样东西：<b>隔离</b>，程序只能访问自己的内存；<b>重定位</b>，程序不用关心自己被放在物理内存的什么位置。</div>
+</section>
+
+<section class="sec" id="v1">
+<h2>v1 基址与界限：给每个程序一段连续内存</h2>
+<div class="adds"><span>MMU</span><span>基址寄存器</span><span>界限寄存器</span><span class="prob">解决：程序互相覆盖</span></div>
+<div class="key">在 CPU 和内存之间加一个<b>内存管理单元（MMU）</b>，里面只有两个寄存器。每次访存，MMU 先检查虚拟地址是否小于<b>界限</b>，越界就触发异常、交给内核处理；没越界就加上<b>基址</b>，得到物理地址。每个程序都以为自己的地址从 0 开始。切换进程时，内核把新进程的基址和界限装进这两个寄存器。</div>
+<p class="formula">物理地址 = 基址 + 虚拟地址　（要求 虚拟地址 &lt; 界限）</p>
+<div class="viz" id="v1-bench">
+  <p class="viz-title">v1：基址 + 界限</p>
+  <p class="viz-hint">先看“隔离与越界”，再切换到“外部碎片”。</p>
+</div>
+<p>试一试：</p>
+<ol>
+  <li>同一个虚拟地址 0x24，A 的落在物理地址 0x34，B 的落在 0x64。A 读回了自己的 11。</li>
+  <li>B 访问 0x40：超出了它的界限 0x30，MMU 触发异常，内核终止 B。出错的只有 B，A 和内核都没受影响。</li>
+  <li>切换到“外部碎片”：A 结束后，空闲内存一共 64 字节，可是分成了 16 字节和 48 字节两块，需要 64 字节的 C 装不下；改成 40 字节，C 才放进了 0x50 开始的空洞。</li>
+</ol>
+<p>能不能把 B 往前挪，把两块空闲拼起来？可以，这叫<b>紧缩</b>。B 的数据要整块复制，复制期间 B 不能运行，再改掉它的基址。因为程序只用虚拟地址，挪动后程序本身不用改，这正是重定位的好处。但每次都整块复制，代价太大。</p>
+<div class="next-problem"><b>问题</b>每个进程必须占<b>一整块连续</b>的物理内存：进程来来去去，空闲内存就被切碎（外部碎片）。进程要增长也难：堆和栈之间预留的空间不管用没用，都得占着。能不能把进程切成小块，分散地放？</div>
+</section>
+
+<section class="sec" id="v2">
+<h2>v2 分页与页表：切成小块分散存放</h2>
+<div class="adds"><span>页 · 页框（16 字节）</span><span>每个进程一张页表</span><span>有效位 · 可写位</span><span class="prob">解决：必须连续存放</span></div>
+<div class="key">把虚拟地址空间和物理内存都切成同样大小的块：虚拟的叫<b>页</b>，物理的叫<b>页框</b>。每个进程有一张<b>页表</b>，第 i 项记下虚拟页 i 放在哪个页框。虚拟地址的高 4 位是<b>页号 VPN</b>，查表换成<b>页框号 PFN</b>；低 4 位是页内<b>偏移</b>，原样保留。任何一个空闲页框都能用，外部碎片就没有了。</div>
+<p class="formula">物理地址 = 页表[VPN].PFN × 16 + 偏移</p>
+<div class="viz" id="v2-bench">
+  <p class="viz-title">v2：页表翻译</p>
+  <p class="viz-hint">中间是当前进程的页表。灰色行是无效项：这一页不属于进程的任何区域。</p>
+</div>
+<p>试一试：</p>
+<ol>
+  <li>A 和 B 的 0x24 都在虚拟页 2，分别映射到页框 6 和页框 2。隔离是页表自然带来的：A 的页表里根本没有指向 B 的页框的项。</li>
+  <li>栈放在地址空间的顶端（页 15），代码在底部（页 0）。中间的页 3–14 都是无效项，不占任何物理内存，堆和栈以后可以各自往中间长。</li>
+  <li>页表项里还有<b>可写位</b>。B 往只读的代码页写，被内核以<b>保护错误</b>终止。A 访问页 4，页表项无效：<b>段错误</b>。C 程序里的 “Segmentation fault” 就是这样来的。</li>
+  <li>看统计：6 次访存，实际访问了 10 次内存。成功的 4 次每次都要先读一次页表，被终止的 2 次也读了页表。</li>
+</ol>
+<div class="next-problem"><b>问题</b>页表放在内存里，每次访存都要先读一次页表，访存次数翻倍，程序慢了一半。</div>
+</section>
+
+<section class="sec" id="v3">
+<h2>v3 TLB：缓存最近用过的翻译</h2>
+<div class="adds"><span>TLB（4 项）</span><span>进程号 ASID</span><span class="prob">解决：每次访存多查一次页表</span></div>
+<div class="key">程序的访存有<b>局部性</b>：刚访问过的页，很可能马上再访问。于是在 MMU 里放一个很小、很快的缓存，记住最近用过的几条翻译，叫 <b>TLB</b>（快表）。命中时直接得到 PFN，不用读页表；未命中才去查页表，再把结果存进 TLB。</div>
+<div class="viz" id="v3-bench">
+  <p class="viz-title">v3：带 TLB 的地址翻译</p>
+  <p class="viz-hint">左下是 TLB。切换上方的两种做法，对比进程切换之后的命中情况。</p>
+</div>
+<p>试一试：</p>
+<ol>
+  <li>11 次访存，TLB 命中 7 次，实际访问内存 15 次。没有 TLB 要 22 次。</li>
+  <li>切换到“切换进程时清空 TLB”：A 切回来以后两页都要重新查表，命中降到 5 次，访存升到 17 次。不清空又不行，因为 TLB 里 A 的 “VPN 0 → PFN 3” 会被 B 误用。现代 CPU 给每条 TLB 记录加上进程号（x86 叫 PCID，ARM 叫 ASID），切换时就不用清空了。</li>
+  <li>切换到“顺序读一个数组”：8 次访存只有第 1 次未命中。真实系统的页是 4 KB，一次未命中之后可以连续命中上千次，TLB 命中率通常在 99% 以上。</li>
+</ol>
+<div class="next-problem"><b>问题</b>到目前为止，进程的每一页都必须事先装进物理内存。程序比物理内存大就跑不起来；而且很多页（错误处理代码、没用到的数组）从头到尾都不会被访问，却白白占着页框。</div>
+</section>
+
+<section class="sec" id="v4">
+<h2>v4 缺页与按需调页：用到才装入</h2>
+<div class="adds"><span>“在内存”位</span><span>缺页异常</span><span>磁盘上的程序文件</span><span class="prob">解决：所有页都要事先装入</span></div>
+<div class="key">页表项再多一位：<b>在内存</b>。进程启动时一页也不装，所有页都是“有效但不在内存”。第一次访问某一页时，MMU 发现它不在内存，触发<b>缺页异常</b>。内核找一个空闲页框，从磁盘读入这一页（代码页），或者直接清零（第一次使用的数据页和栈页），改好页表项，再让刚才那条访存<b>重新执行</b>。这就是<b>按需调页</b>。</div>
+<div class="viz" id="v4-bench">
+  <p class="viz-title">v4：按需调页</p>
+  <p class="viz-hint">页表多了“在内存”和“脏”两列；浅灰色行是有效但还不在内存的页。右下方是磁盘。</p>
+</div>
+<p>试一试：</p>
+<ol>
+  <li>6 次访存发生了 4 次缺页：页 0、2、15、1。页 3、4、5 虽然有效，却从没被访问，始终不占物理内存。</li>
+  <li>两个代码页从磁盘上的程序文件读入（磁盘读 2 次）；数据页和栈页第一次使用时直接清零，不用读盘。</li>
+  <li>每次缺页都要多走一遍：查页表 → 异常 → 装入 → 改页表 → 重新查页表。读磁盘比访问内存慢得多：SSD 上约 0.1 毫秒，是访存的上千倍；机械硬盘要慢十万倍。所以缺页必须少。</li>
+</ol>
+<div class="next-problem"><b>问题</b>页框总有用完的时候。这一版遇到没有空闲页框的情况，只能报告“内存不足”。</div>
+</section>
+
+<section class="sec" id="v5">
+<h2>v5 页面置换：腾出页框给新页</h2>
+<div class="adds"><span>脏位</span><span>交换区</span><span>置换算法：FIFO · LRU · 时钟</span><span class="prob">解决：页框用完</span></div>
+<div class="key">没有空闲页框时，选一页作为<b>牺牲页</b>腾出页框。如果它被改过（<b>脏位</b> = 1），磁盘上没有最新的内容，要先写到磁盘上的<b>交换区</b>；没改过的页（代码页、只读过的页）直接丢弃，需要时再从原处读回。牺牲页的页表项改为“不在内存”，以后再访问它，又会缺页，再从交换区读回来。选谁当牺牲页，由<b>置换算法</b>决定。</div>
+<div class="viz" id="v5-bench">
+  <p class="viz-title">v5：页面置换</p>
+  <p class="viz-hint">切换置换算法，对比缺页次数。注意数据页 2 被换出时的“写回交换区”，以及最后读 0x24 时从哪里读回。</p>
+</div>
+<p>试一试：</p>
+<ol>
+  <li><b>FIFO</b> 换出最早装入的页：7 次缺页。访问 0x58 时它换出了代码页 0，可紧接着的 0x07 又要用代码页 0，只好再读一遍磁盘。</li>
+  <li><b>LRU</b> 换出最久没用的页：6 次缺页。代码页 0 刚刚用过，被保留下来；换出的是数据页 2。</li>
+  <li>数据页 2 写过 11，被换出时是脏的，先写回交换区。最后读 0x24 时缺页，从交换区读回，读到的仍是 11。对进程来说，这一页从没离开过。</li>
+  <li><b>时钟</b>算法这次和 FIFO 一样，也是 7 次。4 个页的引用位都是 1，指针转一圈把它们全部清零，又回到页框 1。只有一部分页最近被访问过、另一部分没有时，引用位才能把它们区分开。</li>
+</ol>
+<p>LRU 要记录每一次访问的先后，硬件代价太大。真实系统用<b>时钟算法</b>这类近似方法：硬件只在访问时把页表项的引用位置 1，内核定期扫描清零。Linux 用两条链表（活跃、不活跃）加引用位来近似 LRU。</p>
+<p>页框数和缺页次数并不总是此消彼长。下面用一个经典的访问序列比较三种算法：</p>
+<div class="viz" id="belady">
+  <p class="viz-title">缺页次数与页框数</p>
+  <p class="viz-hint">横轴是分配给进程的页框数。可以修改访问序列，或者点按钮换一个序列。OPT 是理论最优：总是换出将来最晚才用到的页。</p>
+</div>
+<div class="next-problem"><b>问题</b>本机的虚拟地址只有 8 位，页表 16 项。换成 32 位地址、4 KB 页，一张单级页表有 2<sup>20</sup> 项，每项 4 字节，就是 4 MB，而且每个进程一张，不管用多少内存都要这么大。64 位地址更是根本放不下。</div>
+</section>
+
+<section class="sec" id="v6">
+<h2>v6 多级页表：页表也按需分配</h2>
+<div class="adds"><span>一级页表（页目录）</span><span>二级页表按需分配</span><span class="prob">解决：页表太大</span></div>
+<div class="key">把页表本身也分页。虚拟页号再拆成两段：高位在<b>一级页表</b>里找到一张<b>二级页表</b>，低位在二级页表里找到 PFN。地址空间里没用到的一大片区域，一级页表项直接标成无效，对应的二级页表根本不分配。代价是 TLB 未命中时，要多访问几次内存。</div>
+<div class="viz" id="walk2">
+  <p class="viz-title">两级页表的一次翻译</p>
+  <p class="viz-hint">还是进程 A（代码页 0、数据页 2、栈页 15），把 4 位页号拆成 2 + 2 位。选一个地址，逐步看翻译过程。</p>
+</div>
+<p>同样的思路放大到真实规模：</p>
+<div class="viz" id="sizes">
+  <p class="viz-title">页表有多大</p>
+  <p class="viz-hint">假设进程用了 4 MB 代码、一段堆和 8 MB 栈。拖动滑块改变堆的大小。</p>
+</div>
+<ul>
+  <li><b>TLB 更重要了</b>：四级页表的一次 TLB 未命中最多要访问 4 次内存。处理器会把中间几级的页表项也缓存起来（页遍历缓存）。</li>
+  <li><b>大页</b>：让某一级的页表项直接指向一个 2 MB 或 1 GB 的大页框，少走一两级，一条 TLB 记录也能覆盖更大的范围。数据库和深度学习框架常用大页来减少 TLB 未命中。</li>
+  <li><b>页表也是内核管理的数据</b>：页表放在物理页框里，fork 时复制页表，配合写时复制（第 4 章）就能几乎不花代价地创建进程。</li>
+</ul>
+</section>
+
+<section class="sec" id="free">
+<h2>自由实验台</h2>
+<p>选一个版本和场景，或者打开“改脚本”自己写。可以试试：在 v5 里写一段让时钟算法和 FIFO 结果不同的脚本；在 v3 里连续访问 5 个不同的页，看 TLB 怎样替换。</p>
+<div class="viz" id="free-bench">
+  <p class="viz-title">自由实验台</p>
+  <p class="viz-hint">切换版本会换成那一版的场景。</p>
+</div>
+<h3>机器约定</h3>
+<ul>
+  <li>物理内存 128 字节 = 8 个页框 × 16 字节，页框 0 是内核。虚拟地址 8 位 = 16 页 × 16 字节，页号是高 4 位，偏移是低 4 位。</li>
+  <li>页表项：有效、在内存、PFN、可写、脏（另有引用位，供时钟算法使用）。代码页只读，数据页和栈页可写。读写只读页、访问无效页都会终止进程。</li>
+  <li>TLB 4 项，满了替换最久没用的一条。v3 可选是否带进程号；之后的版本都带。</li>
+  <li>“实际访问内存”统计数据访问和页表读取；缺页处理时内核自己的访存不计入。代码页的内容来自程序文件（图中用虚构的机器码表示）。</li>
+  <li>“一步”是教学用的功能动作，不对应真实的时钟周期。</li>
+</ul>
+</section>
+
+<section class="end" id="summary">
+<h2>小结</h2>
+<div class="summary-grid">
+  <div><b>虚拟地址</b>让程序不用关心自己在物理内存的什么位置。<b>MMU</b> 在每次访存时翻译地址，并检查有没有越权。</div>
+  <div><b>基址与界限</b>最简单，但要求连续存放，会产生外部碎片。<b>分页</b>把内存切成同样大小的块，任何空闲页框都能用。</div>
+  <div><b>页表</b>记录每一页的位置和权限，每次访存都要查。<b>TLB</b> 利用局部性缓存翻译结果；带进程号就不用在切换时清空。</div>
+  <div><b>缺页异常</b>让页可以用到才装入；<b>置换</b>让进程用到的内存可以超过物理内存。<b>多级页表</b>让页表大小跟着实际用量走。</div>
+</div>
+</section>
+
+<section class="end" id="exercises">
+<h2>练习</h2>
+<ol class="exercises">
+  <li><p>在 v1 的“隔离与越界”里，B 的基址是 0x40、界限是 0x30。B 能访问的虚拟地址范围是多少？对应哪些物理地址？如果把 B 的界限改成 0x50，会出什么问题？</p><span class="lvl e">基础</span>
+    <details><summary>参考答案</summary><p>虚拟地址 0x00–0x2F，对应物理地址 0x40–0x6F。界限改成 0x50 后，B 能访问到物理地址 0x8F，超出了 128 字节的物理内存（0x7F 为止）。所以内核设置基址和界限时，必须保证整段都落在物理内存里，而且不与别的进程重叠。</p></details></li>
+  <li><p>在 v2 里，A 的页表把页 0、2、15 映射到页框 3、6、1。虚拟地址 0x2B 和 0xF0 分别对应哪个物理地址？0x3B 呢？</p><span class="lvl e">基础</span>
+    <details><summary>参考答案</summary><p>0x2B：页 2、偏移 11，6 × 16 + 11 = 107 = 0x6B。0xF0：页 15、偏移 0，1 × 16 = 0x10。0x3B 在页 3，页表项无效，段错误。可以在“改脚本”里加上这几行验证。</p></details></li>
+  <li><p>在 v3 的“局部性与进程切换”脚本末尾加一行 <code>B R 0x27</code>。两种 TLB 做法下，这一行分别是命中还是未命中？为什么？</p><span class="lvl m">进阶</span>
+    <details><summary>参考答案</summary><p>带进程号时命中：B 的“VPN 2 → PFN 2”还留在 TLB 里（4 项正好装下 A、B 各两条）。切换时清空的做法下未命中：切回 A 时 TLB 被清空，再切到 B 时又清空一次，B 的翻译早就没了。</p></details></li>
+  <li><p>在 v5 的场景里，LRU 一共写了 2 次磁盘。如果把第 2、3 行的写操作（<code>W</code>）都改成读（<code>R</code>），LRU 会写几次磁盘？缺页次数会变吗？</p><span class="lvl m">进阶</span>
+    <details><summary>参考答案</summary><p>写 0 次磁盘，缺页仍是 6 次。换出的还是数据页 2 和 3，但它们没被写过，是干净的，而且是第一次使用时清零得到的，丢弃后下次再清零即可。缺页次数由访问了哪些页决定，和读还是写无关；要不要写盘由脏位决定。另外，最后一行读 0x24 会读到 0，因为 11 从来没写进去。</p></details></li>
+  <li><p>用 Belady 图的“经典序列”解释：为什么 FIFO 在 4 个页框时反而比 3 个页框多缺页一次？LRU 为什么不会这样？</p><span class="lvl h">挑战</span>
+    <details><summary>参考答案</summary><p>序列 1 2 3 4 1 2 5 1 2 3 4 5。<b>3 个页框</b>：访问 4 时换出 1，接着 1、2 各缺页一次、被重新装入，成了最新的页；访问 5 时换出的是 4，随后的 1、2 都命中，最后共 9 次。<b>4 个页框</b>：1、2 第二次访问直接命中，装入时间没有更新，仍是最老的；访问 5 换出 1，接着 1 缺页换出 2，2 缺页换出 3……一路连锁，共 10 次。FIFO 只看装入时间，不看最近有没有用过，多一个页框反而让马上要用的页一直排在最老的位置。LRU 是“栈算法”：任何时刻，n 个页框里的页一定也在 n + 1 个页框里，所以页框越多，命中只会越多，不会出现这种异常。</p></details></li>
+  <li><p>32 位地址、4 KB 页、两级页表（10 + 10 + 12）。一个进程只用了地址空间最低的 4 MB 和最高的 4 MB，它的页表一共占多少内存？和单级页表比呢？</p><span class="lvl h">挑战</span>
+    <details><summary>参考答案</summary><p>每张二级页表 1024 项 × 4 字节 = 4 KB，覆盖 1024 × 4 KB = 4 MB。最低和最高的 4 MB 各需要一张二级页表，再加一张一级页表，共 3 × 4 KB = 12 KB。单级页表固定 4 MB，是它的 341 倍。</p></details></li>
+</ol>
+</section>
+
+<section class="end" id="more">
+<h2>延伸</h2>
+<ul class="resources">
+  <li><a href="chapter-04.html">第 4 章 虚拟内存</a> <span class="muted">— 页表项格式、多级页表、写时复制与内存映射文件</span></li>
+  <li><a href="chapter-02.html">第 2 章 进程与调度</a> <span class="muted">— 进程切换时内核要保存和恢复什么，包括页表基址寄存器</span></li>
+  <li><a href="../03-计算机组成原理/lab.html">试验台：从 0 到 1 造一台计算机</a> <span class="muted">— 本试验台的 CPU 一侧：缓存与这里的 TLB 是同一个思路</span></li>
+  <li><a href="../03-计算机组成原理/chapter-05.html">计算机组成原理 第 5 章 存储层次与缓存</a> <span class="muted">— 局部性、缓存组织方式与替换策略</span></li>
+  <li><a href="https://pages.cs.wisc.edu/~remzi/OSTEP/" target="_blank" rel="noopener">OSTEP：Operating Systems: Three Easy Pieces</a> <span class="muted">— 第 13–24 章正是从基址界限一路讲到置换策略，免费在线阅读</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script src="lab/vm.js"></script>
+<script src="lab/vm-presets.js"></script>
+<script src="lab/vm-extra.js"></script>
+<script>
+V.ready(function () {
+  /* 进化路线 */
+  const VERS = [["v0", "直接用物理地址", "没有翻译"], ["v1", "基址与界限", "隔离 · 重定位"], ["v2", "分页与页表", "分散存放"], ["v3", "TLB", "翻译的缓存"], ["v4", "按需调页", "缺页异常"], ["v5", "页面置换", "脏页 · 交换区"], ["v6", "多级页表", "页表按需分配"]];
+  const nodes = VERS.map(([id, name, key], k) => ({ id, x: 74 + k * 142, y: 82, w: 128, h: 54, label: id + " " + name, sub: key, href: "#" + id, cls: k === 0 ? "" : "accent" }));
+  V.diagram("#evo", { w: 1000, h: 128,
+    groups: [
+      { x: 4, y: 18, w: 282, h: 100, label: "隔离" },
+      { x: 288, y: 18, w: 282, h: 100, label: "分页" },
+      { x: 572, y: 18, w: 282, h: 100, label: "比物理内存更大" },
+      { x: 856, y: 18, w: 140, h: 100, label: "更大的地址空间" }],
+    nodes,
+    edges: nodes.slice(1).map((n, k) => ({ a: nodes[k].id, b: n.id }))
+  });
+
+  /* 机制演化表 */
+  const parts = [["物理内存 · 内核区", 0], ["基址 · 界限寄存器", 1, 1], ["页表（每个进程一张）", 2], ["有效位 · 可写位", 2], ["TLB", 3], ["“在内存”位 · 缺页异常", 4], ["磁盘：程序文件", 4], ["脏位 · 交换区 · 置换算法", 5], ["多级页表", 6]];
+  V.table("#matrix", ["机制"].concat(VERS.map(v => v[0])), parts.map(([p, a, b]) => [p].concat(VERS.map((v, k) => k === a ? '<span class="new">新</span>' : k > a && (b == null || k <= b) ? '<span class="on">●</span>' : ""))), { cls: "matrix" });
+
+  /* 各版本 */
+  [0, 1, 2, 3, 4, 5].forEach(v => VM.bench("#v" + v + "-bench", { ver: v, presets: VM_PRESETS[v], opt: v === 5 ? { policy: "fifo" } : {} }));
+  VMX.belady("#belady");
+  VMX.walk2("#walk2");
+  VMX.sizes("#sizes");
+
+  /* 自由实验台 */
+  const fb = V.$("#free-bench");
+  const row = V.controls(fb); row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0";
+  const holder = V.h("div");
+  let fver = 5;
+  V.seg(row, [0, 1, 2, 3, 4, 5].map(v => [v, "v" + v]), fver, v => { fver = v; mk(); });
+  function mk() { holder.innerHTML = ""; VM.bench(holder, { ver: fver, presets: VM_PRESETS[fver], newMark: false }); }
+  fb.appendChild(holder);
+  mk();
+});
+</script>
+</body>
+</html>

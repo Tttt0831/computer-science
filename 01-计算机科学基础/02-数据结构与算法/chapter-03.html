@@ -1,0 +1,539 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 3 章 排序与查找 · 数据结构与算法 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="02" data-chapter="3">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">数据结构与算法 · 第 3 章</p>
+  <h1>排序与查找</h1>
+  <p class="lead">有序的数据好用得多：可以二分查找，可以快速去重、合并、找中位数。排序因此成为最常用、也被研究得最透彻的算法问题。这一章从二分查找出发，经过三种经典排序，一直讲到排序速度的理论极限。</p>
+  <p class="question"><b>核心问题</b>怎样把数据排好序？排好序之后能多快地找到东西？排序最快能有多快？</p>
+  <div class="chips"><span class="chip">约 110 分钟</span><span class="chip">8 节</span><span class="chip">交互：二分 · 排序动画 · 归并树 · 划分 · 决策树 · 双指针</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>二分查找</h2>
+<div class="key">在<b>有序</b>数组中查找，每次和中间元素比较，就能排除一半。n 个元素最多比较约 log₂n 次：100 万个元素只需 20 次。关键是用<b>半开区间 [lo, hi)</b> 和明确的不变量来写，避免边界错误。</div>
+<pre data-lang="py">
+def lower_bound(a, target):
+    """返回第一个 ≥ target 的位置（不存在则为 len(a)）。"""
+    lo, hi = 0, len(a)            # 不变量：答案在 [lo, hi] 中；
+    while lo &lt; hi:                #   a[0..lo) 都 &lt; target，a[hi..n) 都 ≥ target
+        mid = (lo + hi) // 2
+        if a[mid] &lt; target:
+            lo = mid + 1          # mid 及左边都太小，排除
+        else:
+            hi = mid              # mid 可能就是答案，保留在右边界
+    return lo
+</pre>
+<div class="viz" id="viz-bs">
+  <p class="viz-title">二分查找 lower_bound</p>
+  <p class="viz-hint">灰色是已排除的部分。修改目标值，观察每一步怎样缩小范围。</p>
+</div>
+<p><code>lower_bound</code> 比“找到就返回下标”的版本更有用：它能回答“target 在不在”（检查 <code>a[lo] == target</code>），也能回答“应该插在哪里才能保持有序”“有多少个元素小于 target”。Python 的 <code>bisect.bisect_left</code>、C++ 的 <code>std::lower_bound</code> 就是它。</p>
+<details class="deep"><summary>二分的本质：在单调的判定上找分界点</summary><div class="body">
+<p>二分查找不只用于数组。只要有一个判定 P(x)，它在某个分界点之前全为假、之后全为真（单调），就能二分找到分界点。例如：“最小的速度 v，使得能在 H 小时内吃完所有香蕉”——速度越大越容易满足，于是对 v 二分，每次检查一个 v 是否可行。这种技巧叫<b>二分答案</b>。</p>
+<p><code>git bisect</code>（「程序设计」第 6 章）也是同一个思路：判定是“这个版本有 bug”，它对提交历史是单调的。</p>
+</div></details>
+</section>
+
+<section class="sec">
+<h2>选择排序与插入排序</h2>
+<div class="key">两种最朴素的 O(n²) 排序。<b>选择排序</b>：每轮从未排序部分<b>选出最小</b>的，放到已排序部分末尾。<b>插入排序</b>：每次取下一个元素，在已排序部分中<b>向前插入</b>到正确位置，像整理手里的扑克牌。</div>
+<div class="viz" id="viz-sort">
+  <p class="viz-title">排序过程</p>
+  <p class="viz-hint">橙色：正在比较；绿色：已就位。点击“播放”观看全过程，或换一组数据。</p>
+</div>
+<div class="code-pair">
+<pre data-lang="py" data-title="选择排序">
+def selection_sort(a):
+    n = len(a)
+    for i in range(n):
+        m = i
+        for j in range(i + 1, n):
+            if a[j] &lt; a[m]:
+                m = j
+        a[i], a[m] = a[m], a[i]
+</pre>
+<pre data-lang="py" data-title="插入排序">
+def insertion_sort(a):
+    for i in range(1, len(a)):
+        x = a[i]
+        j = i - 1
+        while j &gt;= 0 and a[j] &gt; x:
+            a[j + 1] = a[j]       # 大的后移
+            j -= 1
+        a[j + 1] = x
+</pre>
+</div>
+<p>两者最坏都是 O(n²)，但性格不同：选择排序无论输入如何都要比较 n(n−1)/2 次；插入排序对<b>几乎有序</b>的数据非常快——每个元素只需往前挪一两步，接近 O(n)。所以插入排序常被用作高级排序算法在小规模子数组上的收尾（Python 的 Timsort 就这样做）。</p>
+</section>
+
+<section class="sec">
+<h2>归并排序：分而治之</h2>
+<div class="key"><b>分治</b>：把数组分成两半，分别（递归地）排好序，再把两个有序数组<b>合并</b>成一个。合并只需两个指针各扫一遍，O(n)。递归树有 log n 层，每层合并总共 O(n)，总计 <b>O(n log n)</b>，而且最坏情况也是如此。</div>
+<div class="viz" id="viz-merge">
+  <p class="viz-title">归并排序：先拆到底，再两两合并</p>
+  <p class="viz-hint">上半部分是拆分，下半部分是合并。每一行就是递归树的一层。</p>
+</div>
+<pre data-lang="py">
+def merge_sort(a):
+    if len(a) &lt;= 1:
+        return a
+    mid = len(a) // 2
+    left, right = merge_sort(a[:mid]), merge_sort(a[mid:])
+    return merge(left, right)
+
+def merge(x, y):
+    out, i, j = [], 0, 0
+    while i &lt; len(x) and j &lt; len(y):
+        if x[i] &lt;= y[j]:          # 用 &lt;= 保证稳定：相等时先取左边的
+            out.append(x[i]); i += 1
+        else:
+            out.append(y[j]); j += 1
+    out.extend(x[i:]); out.extend(y[j:])
+    return out
+</pre>
+<p>归并排序的代价是需要 O(n) 的额外空间存放合并结果。它的优点是性能稳定、天然稳定（见 3.7），并且只需顺序访问数据，适合排序存不进内存的大文件（<b>外部排序</b>：分块排好写回磁盘，再多路归并）。</p>
+</section>
+
+<section class="sec">
+<h2>快速排序：划分</h2>
+<div class="key">另一种分治：选一个<b>基准</b>（pivot），把数组<b>划分</b>成“小于基准”和“大于等于基准”两部分，基准就落在最终位置上，再分别递归排序两部分。划分是原地进行的，不需要额外数组。</div>
+<div class="viz" id="viz-part">
+  <p class="viz-title">Lomuto 划分（基准取最后一个元素）</p>
+  <p class="viz-hint">绿色区域 a[lo..i) 都小于基准；橙色区域 a[i..j) 都大于等于基准；j 是正在检查的元素。</p>
+</div>
+<pre data-lang="py">
+import random
+
+def quick_sort(a, lo=0, hi=None):
+    if hi is None: hi = len(a) - 1
+    if lo &gt;= hi: return
+    k = random.randint(lo, hi)            # 随机选基准，避免最坏情况
+    a[k], a[hi] = a[hi], a[k]
+    p = partition(a, lo, hi)
+    quick_sort(a, lo, p - 1)
+    quick_sort(a, p + 1, hi)
+
+def partition(a, lo, hi):
+    pivot, i = a[hi], lo                   # 不变量：a[lo..i) &lt; pivot ≤ a[i..j)
+    for j in range(lo, hi):
+        if a[j] &lt; pivot:
+            a[i], a[j] = a[j], a[i]
+            i += 1
+    a[i], a[hi] = a[hi], a[i]              # 基准放到两区之间
+    return i
+</pre>
+<p>如果每次基准都恰好在中间，递归树有 log n 层，总代价 O(n log n)。但如果每次都选到最小（或最大）的元素，比如对<b>已排序</b>数组总取最后一个元素当基准，每次只能分出一个元素，递归树退化成一条链，代价 O(n²)。<b>随机选择基准</b>使得最坏情况几乎不可能发生，期望代价 O(n log n)。</p>
+<div class="note">快速排序平均比归并排序更快：原地操作、内存访问连续、内循环极其简单。C++ 的 <code>std::sort</code> 用的是 introsort——以快速排序为主，递归太深时切换为堆排序（保证最坏 O(n log n)），小区间改用插入排序。</div>
+</section>
+
+<section class="sec">
+<h2>比较排序的下界</h2>
+<div class="key">只通过“比较两个元素大小”来排序的算法，最坏情况下至少需要 <b>log₂(n!) ≈ n log₂n</b> 次比较。所以归并排序、堆排序在渐近意义上已经是最优的，不可能有 O(n) 的比较排序。</div>
+<p>证明思路：任何比较排序都可以画成一棵<b>决策树</b>——每个内部节点是一次比较，每片叶子是一种最终排列。n 个元素有 n! 种可能的排列，每一种都必须是某片叶子，所以至少有 n! 片叶子。高度为 h 的二叉树最多有 2ʰ 片叶子，因此 2ʰ ≥ n!，即 h ≥ log₂(n!)。</p>
+<div class="viz" id="viz-dtree">
+  <p class="viz-title">排序 3 个元素 a, b, c 的决策树</p>
+  <p class="viz-hint">3! = 6 种排列对应 6 片叶子，树高至少 ⌈log₂6⌉ = 3：最坏情况必须比较 3 次。</p>
+</div>
+<div class="viz" id="viz-race">
+  <p class="viz-title">实测：比较次数与理论下界</p>
+  <p class="viz-hint">对随机数组实际运行并计数（每个 n 取 5 次平均）。虚线是 log₂(n!)，任何比较排序的最坏情况都不能低于它。</p>
+</div>
+<p>由斯特林公式，log₂(n!) = n log₂n − 1.44n + O(log n)。从图中可以看到归并排序紧贴着下界，而插入排序的 n²/4 很快就远远甩开了。</p>
+</section>
+
+<section class="sec">
+<h2>不靠比较的排序</h2>
+<div class="key">如果元素是<b>范围不大的整数</b>，可以不比较，直接把每个值“投”进对应的桶里计数——<b>计数排序</b>，O(n + k)，k 是值的范围。<b>基数排序</b>按位（个位、十位……）依次做稳定的计数排序，可以处理更大范围的整数。</div>
+<div class="viz" id="viz-csort">
+  <p class="viz-title">计数排序（值域 0–5）</p>
+  <p class="viz-hint">第一遍：数每个值出现了几次。第二遍：按值从小到大依次输出。</p>
+</div>
+<pre data-lang="py">
+def counting_sort(a, k):          # 元素都在 0..k-1
+    count = [0] * k
+    for x in a:
+        count[x] += 1
+    out = []
+    for v in range(k):
+        out.extend([v] * count[v])
+    return out
+</pre>
+<p>这并不违反下界：下界只针对比较排序，而计数排序利用了“元素是小整数”这一额外信息，直接用值当数组下标。代价是需要 O(k) 的空间——如果值域是 0 到 10⁹，这个方法就不可行了，基数排序把大整数拆成若干位，每位只有 10（或 256）种取值，以此绕开这个问题。</p>
+</section>
+
+<section class="sec">
+<h2>稳定性与真实世界的排序</h2>
+<div class="key">排序是<b>稳定</b>的，指相等的元素排序后保持原来的相对顺序。当按一个字段排序、而记录还有其他字段时，稳定性很重要：先按姓名排、再按成绩稳定排序，成绩相同的人仍按姓名有序。</div>
+<div class="viz" id="viz-stable">
+  <p class="viz-title">按分数升序排序：稳定 vs 不稳定</p>
+  <p class="viz-hint">Ann 和 Bob 都是 85 分，原本 Ann 在前。</p>
+</div>
+<table>
+  <thead><tr><th>算法</th><th>平均</th><th>最坏</th><th>额外空间</th><th>稳定</th><th>特点</th></tr></thead>
+  <tbody>
+    <tr><td>插入排序</td><td>O(n²)</td><td>O(n²)</td><td>O(1)</td><td>是</td><td>小规模或几乎有序时最快</td></tr>
+    <tr><td>选择排序</td><td>O(n²)</td><td>O(n²)</td><td>O(1)</td><td>否</td><td>交换次数最少（n − 1 次）</td></tr>
+    <tr><td>归并排序</td><td>O(n log n)</td><td>O(n log n)</td><td>O(n)</td><td>是</td><td>性能稳定；外部排序</td></tr>
+    <tr><td>快速排序</td><td>O(n log n)</td><td>O(n²)</td><td>O(log n) 栈</td><td>否</td><td>实践中通常最快</td></tr>
+    <tr><td>堆排序（第 4 章）</td><td>O(n log n)</td><td>O(n log n)</td><td>O(1)</td><td>否</td><td>原地且最坏有保证</td></tr>
+    <tr><td>计数 / 基数排序</td><td>O(n + k)</td><td>O(n + k)</td><td>O(n + k)</td><td>是</td><td>只适用于整数等特定键</td></tr>
+  </tbody>
+</table>
+<p>Python 的 <code>sorted</code> 和 <code>list.sort</code> 使用 <b>Timsort</b>：它在数据中寻找已经有序的片段（run），用插入排序扩展短片段，再像归并排序一样合并。它稳定、最坏 O(n log n)，对现实中常见的“部分有序”数据接近 O(n)。</p>
+<pre data-lang="py">
+students = [("Ann", 85), ("Cat", 70), ("Bob", 85), ("Dan", 90)]
+students.sort(key=lambda s: s[0])                  # 先按次要键（姓名）
+students.sort(key=lambda s: s[1], reverse=True)    # 再按主要键（分数），稳定
+# [('Dan', 90), ('Ann', 85), ('Bob', 85), ('Cat', 70)]
+# 等价于一次排序：students.sort(key=lambda s: (-s[1], s[0]))
+</pre>
+</section>
+
+<section class="sec">
+<h2>双指针与滑动窗口</h2>
+<div class="key">在有序数组或序列上，用两个下标协同移动，每一步都<b>排除一批不可能的答案</b>，把 O(n²) 的枚举降到 O(n)。两个指针相向而行叫<b>对撞指针</b>；同向而行、维护一段区间叫<b>滑动窗口</b>。</div>
+<div class="viz" id="viz-tp">
+  <p class="viz-title">双指针</p>
+  <p class="viz-hint">左：在有序数组中找和为 17 的两个数。右：找不含重复字符的最长子串。</p>
+</div>
+<p>为什么对撞指针不会错过答案？若 a[l] + a[r] &lt; target，那么 a[l] 和<b>任何</b> r' ≤ r 的组合都更小（数组有序），a[l] 不可能是答案的一部分，可以安全地排除，l 右移。对称地，和太大时排除 a[r]。每一步排除一个元素，最多 n 步。</p>
+<pre data-lang="py">
+def longest_unique(s):
+    seen, left, best = set(), 0, 0
+    for right, ch in enumerate(s):
+        while ch in seen:            # 窗口内有重复：从左边收缩
+            seen.remove(s[left]); left += 1
+        seen.add(ch)
+        best = max(best, right - left + 1)
+    return best
+</pre>
+<p>滑动窗口中每个字符最多进窗口一次、出窗口一次，所以虽然有嵌套的 while，总代价仍是 O(n)（和第 1 章练习 2 是同样的分析）。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>二分查找</b>有序数组中 O(log n)；半开区间 + 不变量；本质是在单调判定上找分界点。</div>
+  <div><b>O(n²) 排序</b>选择排序每轮选最小；插入排序向前插入，几乎有序时接近 O(n)。</div>
+  <div><b>归并排序</b>拆半递归 + 线性合并；稳定，最坏 O(n log n)，需 O(n) 额外空间。</div>
+  <div><b>快速排序</b>划分后递归；随机基准期望 O(n log n)，最坏 O(n²)；原地，实践中最快。</div>
+  <div><b>下界</b>比较排序至少 log₂(n!) ≈ n log n 次比较（决策树论证）。</div>
+  <div><b>非比较排序</b>计数 / 基数排序利用键的结构，O(n + k)。</div>
+  <div><b>稳定性</b>相等元素保持原序；多关键字排序依赖它。Python 用稳定的 Timsort。</div>
+  <div><b>双指针</b>每步排除一批答案，O(n²) → O(n)。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>用 <code>lower_bound</code> 实现 <code>count(a, x)</code>：返回有序数组 a 中 x 出现的次数，要求 O(log n)。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div><code>return lower_bound(a, x + 1) - lower_bound(a, x)</code>（整数）。一般情况用 upper_bound（第一个 &gt; x 的位置，把条件改为 <code>a[mid] &lt;= target</code>）减去 lower_bound。</div></details></li>
+  <li><p>对数组 [5, 4, 3, 2, 1]，插入排序共做了多少次比较和移动？对 [1, 2, 3, 4, 5] 呢？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>逆序时第 i 个元素要和前面 i 个都比较并移动，共 1 + 2 + 3 + 4 = 10 次移动（比较也约 10 次），这是最坏情况 n(n−1)/2。已排序时每个元素只比较 1 次、不移动，共 4 次比较——O(n)。</div></details></li>
+  <li><p>用归并排序的思路，在 O(n log n) 时间内统计数组中的<b>逆序对</b>数量（i &lt; j 且 a[i] &gt; a[j] 的对数）。<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>在合并两个有序半边 x、y 时，每当取出 y[j]（因为 y[j] &lt; x[i]），x 中从 i 开始剩下的 len(x) − i 个元素都大于 y[j]，都与它构成逆序对，计数加上 len(x) − i。总数 = 左半内部 + 右半内部 + 合并时跨两半的逆序对。合并仍是 O(n)，总复杂度不变。</div></details></li>
+  <li><p>快速排序对“所有元素都相等”的数组表现如何（使用本章的 Lomuto 划分）？怎样改进？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>所有元素都不小于基准，每次划分 i 都停在 lo，基准落在最左边，只分出一个元素——退化为 O(n²)，随机选基准也无济于事。改进：<b>三路划分</b>，把数组分成 &lt; pivot、= pivot、&gt; pivot 三段，只递归两端，等于基准的那一段直接就位。全相等时一次划分就结束，O(n)。</div></details></li>
+  <li><p>给定 n 个区间，把重叠的区间合并（如 [1,3],[2,6],[8,10] → [1,6],[8,10]）。说明为什么要先排序，复杂度是多少。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>按左端点排序后，可能重叠的区间一定相邻，只需线性扫描一遍：当前区间左端点 ≤ 上一个合并区间的右端点就合并（右端点取最大），否则开始新区间。排序 O(n log n) + 扫描 O(n) = O(n log n)。“先排序，再线性扫描”是极其常见的解题模式。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/binary_search.py">binary_search.py</a> <span class="muted">— 半开区间的 lower_bound</span></li>
+  <li><a href="代码示例/insertion_sort.py">insertion_sort.py</a>、<a href="代码示例/merge_sort.py">merge_sort.py</a>、<a href="代码示例/quick_sort.py">quick_sort.py</a> <span class="muted">— 三种排序</span></li>
+  <li><a href="代码示例/two_pointers.py">two_pointers.py</a> <span class="muted">— 双指针</span></li>
+  <li><a href="代码示例/standard_search.cpp">standard_search.cpp</a> <span class="muted">— C++ 的 sort、lower_bound 与迭代器区间</span></li>
+  <li><b>延伸</b> <span class="muted">— 《算法》（Sedgewick）第 2 章；《算法导论》第 2、7、8 章；Python 源码中的 listsort.txt（Timsort 设计说明）。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 210,
+    groups: [{ x: 8, y: 10, w: 150, h: 190, label: "查找" }, { x: 170, y: 10, w: 520, h: 190, label: "排序" }, { x: 702, y: 10, w: 150, h: 190, label: "应用" }],
+    nodes: [
+      { s: 1, x: 83, y: 105, t: "二分查找", w: 120 },
+      { s: 2, x: 255, y: 65, t: "选择 / 插入", w: 140 },
+      { s: 3, x: 420, y: 65, t: "归并排序", w: 130 },
+      { s: 4, x: 580, y: 65, t: "快速排序", w: 130 },
+      { s: 5, x: 420, y: 155, t: "比较的下界", w: 130 },
+      { s: 6, x: 580, y: 155, t: "非比较排序", w: 130 },
+      { s: 7, x: 255, y: 155, t: "稳定性", w: 140 },
+      { s: 8, x: 777, y: 105, t: "双指针", w: 120 }
+    ],
+    edges: [{ a: 2, b: 3, label: "n² → n log n" }, { a: 3, b: 4 }, { a: 3, b: 5 }, { a: 5, b: 6, label: "绕开" }, { a: 1, b: 8, curve: 70 }]
+  });
+
+  /* 3.1 二分查找 */
+  (function () {
+    const host = V.$("#viz-bs");
+    const a = [2, 5, 8, 12, 16, 23, 38, 41, 56, 64, 72, 77, 83, 88, 91, 99];
+    let target = 64;
+    const row = V.controls(host);
+    V.input(row, "目标值 target = ", String(target), v => { const x = parseInt(v); if (!isNaN(x)) { target = x; st.setSteps(mk()); } }, { style: "width:5em;font-family:var(--mono)" });
+    const svg = V.svg(host, 760, 150);
+    function mk() {
+      let lo = 0, hi = a.length;
+      const steps = [{ lo, hi, text: `lo = 0，hi = ${a.length}。答案在 [${lo}, ${hi}] 中。` }];
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1, small = a[mid] < target;
+        steps.push({ lo, hi, mid, text: `mid = (${lo} + ${hi}) // 2 = ${mid}，a[${mid}] = ${a[mid]} ${small ? "&lt;" : "≥"} ${target}。` + (small ? `mid 及左边都太小，lo = ${mid + 1}。` : `mid 可能是答案，hi = ${mid}。`) });
+        if (small) lo = mid + 1; else hi = mid;
+      }
+      const found = lo < a.length && a[lo] === target;
+      steps.push({ lo, hi, done: true, found, text: `lo == hi == ${lo}，结束。共比较 ${steps.length - 1} 次。` + (found ? `a[${lo}] == ${target}，<b>找到</b>。` : lo < a.length ? `a[${lo}] = ${a[lo]} ≠ ${target}：<b>不存在</b>，它应插在下标 ${lo}。` : `所有元素都小于 ${target}，应插在末尾。`) });
+      return steps;
+    }
+    const st = V.stepper(host, { steps: mk(), auto: 1100, render(s) {
+      V.clear(svg);
+      const ptr = [{ i: s.lo, label: "lo", cls: "blue", tcls: "blue", below: true, dx: s.lo === s.hi ? -10 : 0 }, { i: s.hi, label: "hi", cls: "violet", tcls: "violet", below: true, dx: s.lo === s.hi ? 10 : 0 }];
+      if (s.mid != null) ptr.push({ i: s.mid, label: "mid", cls: "hl", tcls: "hl" });
+      V.drawArray(svg, a, { x: 20, y: 46, w: 42, h: 38, gap: 4, pointers: ptr, cls: i => s.done && i === s.lo && s.found ? "ok" : i === s.mid ? "hl" : i < s.lo || i >= s.hi ? "dim" : "" });
+    } });
+  })();
+
+  /* 3.2 排序动画 */
+  (function () {
+    const host = V.$("#viz-sort");
+    const row = V.controls(host);
+    let algo = "ins", data = [], st;
+    V.seg(row, [["sel", "选择排序"], ["ins", "插入排序"]], algo, v => { algo = v; st.setSteps(mk()); });
+    V.button(row, "随机数据", () => { data = rnd(); st.setSteps(mk()); });
+    V.button(row, "几乎有序", () => { data = V.range(1, 17).map(x => x * 6); [[3, 4], [10, 11], [13, 14]].forEach(([i, j]) => { const t = data[i]; data[i] = data[j]; data[j] = t; }); st.setSteps(mk()); });
+    V.button(row, "逆序", () => { data = V.range(1, 17).map(x => (17 - x) * 6); st.setSteps(mk()); });
+    const svg = V.svg(host, 720, 230);
+    function rnd() { return V.range(16).map(() => 6 + Math.floor(Math.random() * 94)); }
+    data = [42, 18, 77, 5, 63, 30, 91, 24, 55, 12, 70, 36, 84, 48, 9, 66];
+    function mk() {
+      const a = data.slice(), steps = []; let cmp = 0, mv = 0;
+      const push = (o) => steps.push(Object.assign({ a: a.slice(), cmp, mv }, o));
+      push({ done: -1, text: "初始数组。" });
+      if (algo === "sel") {
+        for (let i = 0; i < a.length; i++) {
+          let m = i;
+          for (let j = i + 1; j < a.length; j++) { cmp++; if (a[j] < a[m]) m = j; push({ c: [j, m], done: i - 1, text: `第 ${i + 1} 轮：在 a[${i}..] 中找最小，当前最小 a[${m}] = ${a[m]}` }); }
+          [a[i], a[m]] = [a[m], a[i]]; mv++;
+          push({ sw: [i, m], done: i, text: `把最小值 ${a[i]} 交换到位置 ${i}。` });
+        }
+      } else {
+        for (let i = 1; i < a.length; i++) {
+          let j = i;
+          push({ c: [j], done: -1, pre: i, text: `取 a[${i}] = ${a[i]}，向前插入。` });
+          while (j > 0) { cmp++; if (a[j - 1] > a[j]) { [a[j - 1], a[j]] = [a[j], a[j - 1]]; mv++; j--; push({ c: [j], done: -1, pre: i + 1, text: `前一个更大，交换。` }); } else { push({ c: [j - 1, j], done: -1, pre: i + 1, text: `a[${j - 1}] = ${a[j - 1]} ≤ ${a[j]}，停止。` }); break; } }
+        }
+        push({ done: a.length - 1, text: "完成。" });
+      }
+      steps.forEach(s => s.text += `<br><span class="muted">比较 ${s.cmp} 次，${algo === "sel" ? "交换" : "移动"} ${s.mv} 次</span>`);
+      return steps;
+    }
+    st = V.stepper(host, { steps: mk(), auto: 140, render(s) {
+      V.clear(svg);
+      V.drawBars(svg, s.a, { x: 20, y: 10, w: 680, h: 190, max: 100, cls: i => (s.c || []).includes(i) || (s.sw || []).includes(i) ? "hl" : (i <= s.done) || (s.pre != null && i < s.pre && algo === "ins") ? "ok" : "blue" });
+    } });
+  })();
+
+  /* 3.3 归并树 */
+  (function () {
+    const host = V.$("#viz-merge");
+    const svg = V.svg(host, 760, 400);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const A = [38, 27, 43, 3, 9, 82, 10, 5];
+    const split = [[A], [A.slice(0, 4), A.slice(4)], [A.slice(0, 2), A.slice(2, 4), A.slice(4, 6), A.slice(6)], A.map(x => [x])];
+    const merge = [split[2].map(g => g.slice().sort((x, y) => x - y)), [A.slice(0, 4).sort((x, y) => x - y), A.slice(4).sort((x, y) => x - y)], [A.slice().sort((x, y) => x - y)]];
+    const rows = split.concat(merge);
+    const texts = ["原数组。", "拆成两半。", "继续拆。", "拆到每段只有 1 个元素：单个元素天然有序（递归的基本情况）。", "两两合并：[38]+[27] → [27, 38]，以此类推。每次合并用两个指针从小到大挑。", "合并长度为 2 的有序段，得到长度为 4 的有序段。", "最后一次合并得到整个有序数组。共 3 层合并，每层处理 8 个元素：8 × 3 = n log₂n。"];
+    V.stepper(host, { steps: rows.map((r, k) => ({ k, text: texts[k] })), auto: 1200, render(s) {
+      V.clear(svg);
+      rows.forEach((groups, k) => {
+        if (k > s.k) return;
+        const y = 14 + k * 54, cw = 36, gg = 18;
+        const total = groups.reduce((t, g) => t + g.length * cw, 0) + (groups.length - 1) * gg;
+        let x = (760 - total) / 2;
+        groups.forEach(g => {
+          V.drawArray(svg, g, { x, y, w: cw - 2, h: 32, gap: 2, index: false, cls: () => k === s.k ? (k >= 4 ? "ok" : "hl") : k >= 4 ? "accent" : "" });
+          x += g.length * cw + gg;
+        });
+        V.text(svg, 14, y + 16, k < 4 ? "拆" : "合", "xs b " + (k < 4 ? "mute" : "acc"), "start");
+      });
+      if (s.k >= 3) V.line(svg, 40, 14 + 3 * 54 + 43, 720, 14 + 3 * 54 + 43, "thin dash");
+    } });
+  })();
+
+  /* 3.4 划分 */
+  (function () {
+    const host = V.$("#viz-part");
+    const svg = V.svg(host, 700, 160);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const a = [7, 2, 9, 4, 1, 8, 3, 6], hi = a.length - 1, pivot = a[hi];
+    let i = 0;
+    const steps = [{ a: a.slice(), i, j: 0, text: `基准 pivot = a[${hi}] = ${pivot}。i = 0：“小于区”为空。` }];
+    for (let j = 0; j < hi; j++) {
+      if (a[j] < pivot) {
+        steps.push({ a: a.slice(), i, j, cmp: true, text: `a[${j}] = ${a[j]} &lt; ${pivot}：交换 a[${i}] 与 a[${j}]，i 右移。` });
+        [a[i], a[j]] = [a[j], a[i]]; i++;
+        steps.push({ a: a.slice(), i, j: j + 1, text: `“小于区”扩大到 a[0..${i})。` });
+      } else steps.push({ a: a.slice(), i, j: j + 1, cmp: true, jj: j, text: `a[${j}] = ${a[j]} ≥ ${pivot}：留在“大于等于区”，只移动 j。` });
+    }
+    steps.push({ a: a.slice(), i, j: hi, text: `j 扫描完毕。把基准与 a[${i}] 交换，放到两区之间。` });
+    [a[i], a[hi]] = [a[hi], a[i]];
+    steps.push({ a: a.slice(), i, j: hi + 1, final: true, text: `完成：基准 ${pivot} 落在下标 ${i}，这正是它在排好序的数组中的位置。左边都更小，右边都更大，接下来分别递归。` });
+    V.stepper(host, { steps, auto: 1100, render(s) {
+      V.clear(svg);
+      V.drawArray(svg, s.a, { x: 110, y: 56, w: 56, h: 42, gap: 4,
+        cls: k => s.final ? (k === s.i ? "violet" : k < s.i ? "ok" : "hl") : k === hi ? "violet" : k === (s.jj != null ? s.jj : s.cmp ? s.j : -1) ? "info" : k < s.i ? "ok" : k < s.j ? "hl" : "",
+        pointers: s.final ? [{ i: s.i, label: "pivot 就位", cls: "violet", tcls: "violet" }] : [{ i: s.i, label: "i", cls: "ok", tcls: "ok", below: true }, { i: s.jj != null ? s.jj : s.j, label: "j", cls: "blue", tcls: "blue" }] });
+      if (!s.final) V.text(svg, 110 + hi * 60 + 28, 140, "pivot", "xs b violet");
+    } });
+  })();
+
+  /* 3.5 决策树 */
+  (function () {
+    const host = V.$("#viz-dtree");
+    const T = { v: "a<b?", l: { v: "b<c?", l: { v: "a b c" }, r: { v: "a<c?", l: { v: "a c b" }, r: { v: "c a b" } } }, r: { v: "a<c?", l: { v: "b a c" }, r: { v: "b<c?", l: { v: "b c a" }, r: { v: "c b a" } } } };
+    const svg = V.svg(host, 720, 270);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const g = V.g(svg, { transform: "translate(40,10)" });
+    const res = V.drawTree(g, T, { dx: 74, dy: 74, r: 22, shape: "box", cls: n => n.l ? "" : "ok", label: n => n.v });
+    res.L.nodes.forEach(n => { if (n.l) { V.text(g, res.X(n) - 30, res.Y(n) + 36, "是", "xs ok b"); V.text(g, res.X(n) + 30, res.Y(n) + 36, "否", "xs bad b"); } });
+  })();
+
+  /* 3.5 比较次数实测 */
+  (function () {
+    const host = V.$("#viz-race");
+    function count(alg, n) {
+      let tot = 0;
+      for (let rep = 0; rep < 5; rep++) {
+        const a = V.range(n).map(() => Math.random()); let c = 0;
+        const lt = (x, y) => (c++, x < y);
+        if (alg === "ins") { for (let i = 1; i < n; i++) { let j = i; while (j > 0 && lt(a[j], a[j - 1])) { [a[j], a[j - 1]] = [a[j - 1], a[j]]; j--; } } }
+        if (alg === "mer") { (function ms(x) { if (x.length < 2) return x; const m = x.length >> 1, L = ms(x.slice(0, m)), R = ms(x.slice(m)), o = []; let i = 0, j = 0; while (i < L.length && j < R.length) o.push(lt(R[j], L[i]) ? R[j++] : L[i++]); return o.concat(L.slice(i), R.slice(j)); })(a); }
+        if (alg === "qs") { (function qs(lo, hi) { if (lo >= hi) return; const k = lo + Math.floor(Math.random() * (hi - lo + 1)); [a[k], a[hi]] = [a[hi], a[k]]; let i = lo; for (let j = lo; j < hi; j++) if (lt(a[j], a[hi])) { [a[i], a[j]] = [a[j], a[i]]; i++; } [a[i], a[hi]] = [a[hi], a[i]]; qs(lo, i - 1); qs(i + 1, hi); })(0, n - 1); }
+        tot += c;
+      }
+      return tot / 5;
+    }
+    const ns = V.range(1, 17).map(k => k * 8);
+    const lf = n => { let s = 0; for (let k = 2; k <= n; k++) s += Math.log2(k); return s; };
+    V.chart(host, { w: 680, h: 320,
+      x: { min: 8, max: 128, label: "数组长度 n", name: "n", ticks: [8, 32, 64, 96, 128] },
+      y: { min: 0, max: 2400, label: "比较次数", ticks: [0, 600, 1200, 1800, 2400], tipFmt: v => Math.round(v) },
+      series: [
+        { name: "插入排序", slot: 1, pts: ns.map(n => [n, count("ins", n)]).map(p => [p[0], p[1] > 2500 ? null : p[1]]) },
+        { name: "快速排序", slot: 2, pts: ns.map(n => [n, count("qs", n)]) },
+        { name: "归并排序", slot: 3, pts: ns.map(n => [n, count("mer", n)]) },
+        { name: "下界 log₂(n!)", slot: 4, pts: ns.map(n => [n, lf(n)]), dash: true }
+      ] });
+  })();
+
+  /* 3.6 计数排序 */
+  (function () {
+    const host = V.$("#viz-csort");
+    const svg = V.svg(host, 700, 250);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const a = [3, 1, 4, 1, 5, 2, 4, 0, 3], K = 6;
+    const cnt = Array(K).fill(0), steps = [{ cnt: cnt.slice(), out: [], text: "count 数组全为 0。" }];
+    a.forEach((x, i) => { cnt[x]++; steps.push({ cnt: cnt.slice(), out: [], i, b: x, text: `a[${i}] = ${x}：count[${x}] 加 1。` }); });
+    const out = [];
+    for (let v = 0; v < K; v++) { for (let k = 0; k < cnt[v]; k++) out.push(v); steps.push({ cnt: cnt.slice(), out: out.slice(), b: v, phase2: true, text: `输出 count[${v}] = ${cnt[v]} 个 ${v}。` }); }
+    steps[steps.length - 1].text += " 完成：没有做任何一次元素之间的比较。";
+    V.stepper(host, { steps, auto: 800, render(s) {
+      V.clear(svg);
+      V.text(svg, 20, 20, "输入 a", "xs b mute", "start");
+      V.drawArray(svg, a, { x: 90, y: 8, w: 40, h: 32, gap: 4, index: false, cls: i => i === s.i ? "hl" : s.i != null && i < s.i || s.phase2 ? "dim" : "" });
+      V.text(svg, 20, 100, "count", "xs b mute", "start");
+      V.drawArray(svg, s.cnt, { x: 90, y: 82, w: 60, h: 36, gap: 6, cls: i => i === s.b ? "hl" : "accent" });
+      V.text(svg, 90 + K * 66 + 10, 100, "← 下标就是值", "xs mute", "start");
+      V.text(svg, 20, 196, "输出", "xs b mute", "start");
+      V.drawArray(svg, s.out.concat(Array(a.length - s.out.length).fill("")), { x: 90, y: 178, w: 40, h: 32, gap: 4, index: false, cls: i => i < s.out.length ? "ok" : "ghost" });
+    } });
+  })();
+
+  /* 3.7 稳定性 */
+  (function () {
+    const host = V.$("#viz-stable");
+    const svg = V.svg(host, 720, 220);
+    host.insertBefore(svg, host.querySelector(".viz-hint").nextSibling);
+    const src = [["Ann", 85], ["Bob", 85], ["Cat", 70], ["Dan", 90]];
+    const stable = src.slice().sort((x, y) => x[1] - y[1]);
+    const sel = src.slice();
+    for (let i = 0; i < sel.length; i++) { let m = i; for (let j = i + 1; j < sel.length; j++) if (sel[j][1] < sel[m][1]) m = j; [sel[i], sel[m]] = [sel[m], sel[i]]; }
+    const col = (x, title, list, note) => {
+      V.text(svg, x + 75, 16, title, "sm b");
+      list.forEach(([n, sc], k) => {
+        const tie = sc === 85;
+        V.box(svg, x, 32 + k * 40, 150, 32, { label: `${n} · ${sc}`, cls: tie ? (n === "Ann" ? "info" : "violet") : "", labelCls: "mono b sm" });
+      });
+      if (note) V.text(svg, x + 75, 210, note.t, "sm b " + note.c);
+    };
+    col(20, "原始顺序", src);
+    col(280, "稳定排序（Timsort）", stable, { t: "✓ Ann 仍在 Bob 前", c: "ok" });
+    col(540, "选择排序（不稳定）", sel, { t: "✗ Bob 跑到了 Ann 前", c: "bad" });
+    V.arrow(svg, 180, 100, 270, 100, { cls: "thin" }); V.arrow(svg, 440, 100, 530, 100, { cls: "thin", dash: true });
+  })();
+
+  /* 3.8 双指针 */
+  (function () {
+    const host = V.$("#viz-tp");
+    const row = V.controls(host);
+    const svg = V.svg(host, 720, 150);
+    let mode = "sum", st;
+    V.seg(row, [["sum", "对撞指针：两数之和"], ["win", "滑动窗口：最长无重复子串"]], mode, v => { mode = v; st.setSteps(mk()); });
+    const A = [1, 3, 4, 6, 8, 11, 13, 15], T = 17, S = "abcabcbb";
+    function mk() {
+      const steps = [];
+      if (mode === "sum") {
+        let l = 0, r = A.length - 1;
+        while (l < r) {
+          const s = A[l] + A[r];
+          steps.push({ l, r, text: `a[${l}] + a[${r}] = ${A[l]} + ${A[r]} = ${s}` + (s === T ? `，<b>等于 ${T}，找到</b>。` : s < T ? `&lt; ${T}：a[${l}] 和谁配都不够大，排除它，l 右移。` : `&gt; ${T}：a[${r}] 和谁配都太大，排除它，r 左移。`), found: s === T });
+          if (s === T) break; if (s < T) l++; else r--;
+        }
+      } else {
+        const seen = new Set(); let left = 0, best = 0, bl = 0;
+        for (let right = 0; right < S.length; right++) {
+          const ch = S[right];
+          while (seen.has(ch)) { steps.push({ L: left, R: right, best, bl, text: `“${ch}” 已在窗口中，从左收缩：移出 “${S[left]}”。`, bad: true }); seen.delete(S[left]); left++; }
+          seen.add(ch);
+          if (right - left + 1 > best) { best = right - left + 1; bl = left; }
+          steps.push({ L: left, R: right, best, bl, text: `加入 “${ch}”，窗口 [${left}, ${right}] = “${S.slice(left, right + 1)}”，长度 ${right - left + 1}。最长 ${best}。` });
+        }
+        steps.push({ L: bl, R: bl + best - 1, best, bl, done: true, text: `结束：最长无重复子串长度 <b>${best}</b>（如 “${S.slice(bl, bl + best)}”）。每个字符最多进出窗口各一次，O(n)。` });
+      }
+      return steps;
+    }
+    st = V.stepper(host, { steps: mk(), auto: 1100, render(s) {
+      V.clear(svg);
+      if (mode === "sum") {
+        V.drawArray(svg, A, { x: 110, y: 50, w: 56, h: 40, gap: 6, cls: i => s.found && (i === s.l || i === s.r) ? "ok" : i === s.l || i === s.r ? "hl" : i < s.l || i > s.r ? "dim" : "", pointers: [{ i: s.l, label: "l", cls: "blue", tcls: "blue" }, { i: s.r, label: "r", cls: "violet", tcls: "violet" }] });
+        V.text(svg, 60, 70, "target = " + T, "sm b mono", "middle");
+      } else {
+        V.rect(svg, 110 + s.L * 62 - 4, 44, (s.R - s.L + 1) * 62 + 2, 52, s.done ? "ok" : s.bad ? "bad" : "accent", 8);
+        V.drawArray(svg, [...S], { x: 110, y: 50, w: 56, h: 40, gap: 6, cls: i => i === s.R ? "hl" : "" });
+        V.text(svg, 60, 70, "best = " + s.best, "sm b mono");
+      }
+    } });
+  })();
+});
+</script>
+</body>
+</html>

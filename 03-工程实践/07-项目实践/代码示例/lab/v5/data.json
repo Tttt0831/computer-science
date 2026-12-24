@@ -1,0 +1,7 @@
+{
+  "path": "../../../../03-数据工程/代码示例/data/paragraphs-clean.jsonl",
+  "sha256": "c63daba585f285a3c161ffa2a7029c656778ebdfdb1cfd137fb9f70b283b628b",
+  "rows": 2593,
+  "fields": ["id", "course", "chapter", "text"],
+  "note": "03-数据工程 clean.py 清洗后的段落；数据改了，哈希也要改"
+}

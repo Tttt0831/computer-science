@@ -1,0 +1,565 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 6 章 恢复、复制与 NoSQL · 数据库系统 · 计算机科学基础</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="06" data-chapter="6">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">数据库系统 · 第 6 章</p>
+  <h1>恢复、复制与 NoSQL</h1>
+  <p class="lead">前几章默认机器永远不会出问题。现实中，进程会崩溃、电源会中断、磁盘会损坏、整个机房会断网，数据量也会大到一台机器装不下。这一章先看单机数据库怎样用<b>预写日志</b>在崩溃后恢复到正确状态，再走出单机：用<b>复制</b>应对机器故障，用<b>分片</b>应对数据量，理解分布式系统中一致性与可用性的取舍，最后认识为这些场景而生的各类 <b>NoSQL</b> 数据库。</p>
+  <p class="question"><b>核心问题</b>机器崩溃、磁盘损坏、数据量超过一台机器时，数据库怎样应对？</p>
+  <div class="chips"><span class="chip">约 160 分钟</span><span class="chip">7 节</span><span class="chip">交互：故障与恢复手段 · 预写日志 · ARIES 三遍扫描 · 主从复制 · 一致性哈希 · Quorum 读写 · 向量检索</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>故障的类型</h2>
+<div class="key">按影响范围，故障分为：<b>事务故障</b>（单个事务出错或被主动回滚）、<b>系统崩溃</b>（进程崩溃或断电，内存内容丢失，磁盘完好）、<b>介质故障</b>（磁盘损坏，本机数据丢失）、<b>站点灾难</b>（整个机房不可用），以及常被忽视的<b>人为误操作</b>（错误的 DELETE、有 bug 的数据迁移）。不同的故障丢失的东西不同，需要不同的恢复手段。</div>
+<div class="viz" id="viz-fail">
+  <p class="viz-title">每种故障丢失了什么，靠什么恢复</p>
+  <p class="viz-hint">数据存放在四个层级中，越往右越安全、也越昂贵。选择一种故障查看。</p>
+</div>
+<p>注意最后一种：误操作会像正常写入一样被复制到所有副本，所以<b>复制不是备份</b>。只有保留了历史的备份（定期全量备份 + 归档的日志，可以恢复到任意时间点）才能救回误删的数据。备份还必须定期<b>演练恢复</b>：<code>backup_restore.py</code> 用 SQLite 的在线备份接口复制数据库，然后在副本上运行 <code>PRAGMA integrity_check</code> 确认它真的可用。</p>
+</section>
+
+<section class="sec">
+<h2>预写日志 WAL</h2>
+<div class="key">为了性能，数据库在内存的缓冲池中修改页面，并不立即写回磁盘。为了在崩溃后恢复，它维护一份只追加的<b>日志</b>，每条记录描述一次修改（事务、页面、旧值、新值）。<b>预写日志（WAL）</b>规则：① 一个被修改的页写回磁盘之前，描述这次修改的日志必须先落盘；② 事务提交之前，它的所有日志（包括提交记录）必须先落盘。</div>
+<div class="viz" id="viz-wal">
+  <p class="viz-title">一次转账在内存和磁盘之间的流动</p>
+  <p class="viz-hint">单步执行，在任意一步按“此刻断电”，看重启后能恢复出什么。也可以切换为违反 WAL 规则的版本。</p>
+</div>
+<p>为什么要这么麻烦，而不是提交时直接把修改过的页写回磁盘？因为日志是<b>顺序追加</b>的小记录，而数据页散落在磁盘各处，随机写一整页（通常 8 KB）比顺序追加几十字节慢得多。WAL 让数据库可以采用最灵活的缓冲策略：允许把未提交事务的脏页写回磁盘（<b>steal</b>，崩溃后靠日志中的旧值撤销），也不要求提交时把脏页写回（<b>no-force</b>，崩溃后靠日志中的新值重做）。代价是恢复时既要重做也要撤销，这正是下一节的内容。</p>
+</section>
+
+<section class="sec">
+<h2>检查点与恢复</h2>
+<div class="key">如果每次恢复都从日志开头扫描，日志越长恢复越慢。<b>检查点</b>定期在日志中记录当时的活跃事务和脏页，恢复时从最近的检查点开始即可。经典的 <b>ARIES</b> 恢复算法分三遍：<b>分析</b>（从检查点向后扫，找出崩溃时的活跃事务和脏页）、<b>重做</b>（从最早的脏页记录开始，重放所有修改，把数据库恢复到崩溃那一刻）、<b>撤销</b>（从后往前撤销未提交事务的修改）。</div>
+<div class="viz" id="viz-aries">
+  <p class="viz-title">ARIES 恢复的三遍扫描</p>
+  <p class="viz-hint">崩溃时 T1、T3 已提交，T2 尚未提交。每个页面记着最后一次修改它的日志编号（pageLSN）。单步执行。</p>
+</div>
+<p>两个细节值得注意。第一，重做阶段“重复历史”：连未提交的 T2 的修改也重做，先把数据库恢复到崩溃的那一刻，再统一撤销——这让算法简单且正确。比较 pageLSN 与日志编号可以跳过已经落盘的修改，保证重做是<b>幂等</b>的。第二，撤销时写入<b>补偿日志记录（CLR）</b>，如果恢复过程中再次崩溃，下一次恢复不会把已经撤销的修改再撤销一遍。真实系统使用<b>模糊检查点</b>：做检查点时不暂停事务，也不强制刷写所有脏页，只记下脏页表，所以重做的起点可能早于检查点。</p>
+</section>
+
+<section class="sec">
+<h2>复制</h2>
+<div class="key"><b>复制</b>在多台机器上保存相同的数据，用于容错、扩展读能力和就近访问。最常见的是<b>主从复制</b>：所有写入发往主库，主库把变更日志（往往就是 WAL）发送给从库重放。关键的取舍在于主库何时回复客户端“写入成功”：等所有从库确认（<b>同步</b>）、只等一个从库（<b>半同步</b>）、还是写完本地就回复（<b>异步</b>）。</div>
+<div class="viz" id="viz-repl">
+  <p class="viz-title">三种复制方式，以及主库在回复后立即崩溃</p>
+  <p class="viz-hint">时间从上往下流动。选择复制方式，再打开“主库崩溃”，看切换到从库后那次已确认的写入还在不在。</p>
+</div>
+<p>异步复制下，从库总是落后主库一点（<b>复制延迟</b>），通常不到一秒，负载高时可能达到几分钟。这会带来一些反直觉的现象：用户刚提交一条评论，刷新页面时读请求被发往一台还没收到它的从库，评论“消失”了。解决方法包括<b>读自己的写</b>（用户刚写过的数据从主库读）、<b>单调读</b>（同一用户总是读同一个从库）等。从库之间还可以用哈希比对数据是否一致：<code>dataset_manifest.py</code> 对排序后的记录计算 SHA-256 摘要，两份数据内容相同则摘要相同，与记录的存储顺序无关。</p>
+<p>主库故障时需要<b>故障切换</b>：选出数据最新的从库提升为新主库，让客户端和其他从库改连它。难点在于判断主库是否真的挂了（可能只是网络慢），以及避免<b>脑裂</b>——旧主库恢复后仍以为自己是主库，两边同时接受写入。</p>
+</section>
+
+<section class="sec">
+<h2>分区与分片</h2>
+<div class="key">数据量或写入量超过一台机器时，就要把数据切成多份（<b>分片</b>，也叫分区），分散到多个节点。两种基本方法：<b>按范围</b>（如按用户名首字母，范围查询高效，但容易出现热点）和<b>按哈希</b>（负载均匀，但范围查询要询问所有分片）。按哈希分片时，用 <code>hash(key) mod N</code> 决定节点最简单，但节点数 N 一变，几乎所有键都要搬家。</div>
+<div class="viz" id="viz-ring">
+  <p class="viz-title">增加一个节点时，有多少键要迁移</p>
+  <p class="viz-hint">48 个键分布在 N 个节点上，颜色表示所属节点。把节点数从 N − 1 增加到 N，加粗边框的键需要迁移。</p>
+</div>
+<p><b>一致性哈希</b>把键和节点都映射到同一个环上，每个键归顺时针方向遇到的第一个节点。增加节点时，只有新节点逆时针方向一段弧上的键需要迁移，平均只占 1/N。为了让每个节点分到的弧长更均匀，每个物理节点在环上放多个<b>虚拟节点</b>。Cassandra、DynamoDB 等都基于这一思想；另一种常见做法是预先切出固定数量的分片（例如 1024 个），节点增减时只移动整个分片（Redis Cluster 的 16384 个槽）。</p>
+</section>
+
+<section class="sec">
+<h2>CAP 与一致性</h2>
+<div class="key">有了多个副本，就要问：读到的是不是最新的值？<b>CAP 定理</b>指出：当网络发生<b>分区</b>（P）时，系统只能在<b>一致性</b>（C，所有节点看到同样的最新数据）和<b>可用性</b>（A，每个请求都能得到响应）之间二选一。无主复制的系统常用 <b>Quorum</b> 机制调节这一取舍：数据有 N 个副本，写入需要 W 个副本确认，读取询问 R 个副本；只要 <b>W + R &gt; N</b>，读集合与写集合必然有交集，就能读到最新值。</div>
+<div class="viz" id="viz-quorum">
+  <p class="viz-title">Quorum 读写</p>
+  <p class="viz-hint">先把 x 从 v1 改写为 v2（写入 W 个副本），再从 R 个副本读取，取版本最新的值。调整参数，或让网络分区使客户端只能连到部分副本。</p>
+</div>
+<p>CAP 常被误解为“三选二”，其实网络分区不是可以选择放弃的东西，真正的选择只发生在分区期间。没有分区时，系统面对的是另一个取舍：<b>延迟与一致性</b>——等更多副本确认会更一致，但更慢（PACELC）。一致性也不只“强”和“弱”两档：<b>线性一致性</b>让整个系统像只有一份数据；<b>因果一致性</b>保证有因果关系的操作被所有人以相同顺序看到；<b>最终一致性</b>只保证停止写入后各副本终将相同。</p>
+</section>
+
+<section class="sec">
+<h2>NoSQL 家族</h2>
+<div class="key"><b>NoSQL</b> 泛指非关系型的数据库，它们放弃关系模型的部分能力（任意连接、跨行事务、固定模式），换取特定场景下的扩展性、性能或建模便利。主要家族：<b>键值</b>、<b>文档</b>、<b>宽列</b>、<b>图</b>，以及随大模型兴起的<b>向量</b>数据库。今天的界限已经很模糊：PostgreSQL 支持 JSON 文档和向量索引，许多 NoSQL 也加上了 SQL 接口和事务。</div>
+<div class="viz" id="viz-nosql">
+  <p class="viz-title">五种数据模型</p>
+  <p class="viz-hint">选择一个家族，查看它的数据长什么样、怎样查询、适合什么场景。</p>
+</div>
+<p>向量数据库存储的是<b>嵌入向量</b>：文本、图片经过模型编码后得到的几百到几千维的数字数组，语义相近的内容在空间中距离相近。查询是“找出和这个向量最相似的 k 个”。<code>vector_search.py</code> 用余弦相似度做精确的暴力搜索；数据量大时只能用<b>近似最近邻（ANN）</b>索引，牺牲一点准确率换取数量级的速度提升，用 <b>recall@k</b> 衡量损失（<code>retrieval_recall.py</code>）。下面用二维平面演示最常见的 IVF 索引：</p>
+<div class="viz" id="viz-vec">
+  <p class="viz-title">精确搜索与 IVF 近似搜索</p>
+  <p class="viz-hint">点击平面任意位置移动查询点（红色）。IVF 先把向量聚成 4 个簇，查询时只在离查询最近的 nprobe 个簇里搜索。</p>
+</div>
+<p>选择数据库时，与其问“SQL 还是 NoSQL”，不如问：数据之间的关系是否复杂、需要哪些查询、需要什么样的一致性与事务、数据量和写入量有多大。对绝大多数应用，一个关系数据库仍然是最稳妥的起点；当某种访问模式成为瓶颈时，再为它引入专门的存储。</p>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>故障类型</b>事务故障、系统崩溃、介质故障、站点灾难、误操作；复制不是备份。</div>
+  <div><b>WAL</b>页面落盘前日志先落盘，提交前日志先落盘；steal + no-force。</div>
+  <div><b>ARIES</b>分析 → 重做（重复历史，pageLSN 保证幂等）→ 撤销（写 CLR）。</div>
+  <div><b>检查点</b>记录活跃事务和脏页，缩短恢复时要扫描的日志。</div>
+  <div><b>复制</b>同步更安全但更慢；异步快但切换时可能丢失已确认的写入。</div>
+  <div><b>分片</b>范围分片利于范围查询；哈希分片均匀；一致性哈希只迁移约 1/N。</div>
+  <div><b>CAP 与 Quorum</b>分区时在一致性和可用性间取舍；W + R &gt; N 保证读到最新。</div>
+  <div><b>NoSQL</b>键值、文档、宽列、图、向量；ANN 用召回率换速度。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>WAL 的两条规则分别保证了 ACID 中的哪一项？如果只遵守第二条（提交前日志落盘）而违反第一条，会发生什么？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>规则 ①（页面落盘前日志先落盘）保证<b>原子性</b>：未提交事务的脏页即使写回了磁盘，日志中也有旧值可以撤销。规则 ②（提交前日志落盘）保证<b>持久性</b>：已提交事务的修改即使还没写回数据页，也能从日志重做。违反规则 ①：一个未提交事务的脏页写回磁盘后崩溃，日志里却没有对应记录，恢复时无法知道该页被改过，也不知道旧值，未提交的修改永久残留，原子性被破坏。</div></details></li>
+  <li><p>一个系统有 N = 3 个副本。分别说明 (W, R) = (3, 1)、(2, 2)、(1, 1) 三种配置的特点，以及各自在一个副本宕机时还能否读写。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>(3, 1)：W + R = 4 &gt; 3，读总能读到最新值，读很快；但写入需要全部副本，一个副本宕机就无法写。(2, 2)：W + R = 4 &gt; 3，读写对称，一个副本宕机时读写都还能进行，是最常见的选择。(1, 1)：W + R = 2 ≤ 3，读写都最快、可用性最高，但可能读到旧值，只提供最终一致性。</div></details></li>
+  <li><p>用 <code>hash(key) mod N</code> 分片，节点数从 4 增加到 5，大约有多少比例的键需要迁移？用一致性哈希呢？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>取模：键留在原节点当且仅当 h mod 4 = h mod 5。h 对 20 取模的 20 种余数中只有 0、1、2、3 四种满足，所以只有约 4/20 = 20% 的键不动，<b>约 80% 要迁移</b>。一致性哈希：新节点只接管环上一段弧，平均约 1/5 = <b>20%</b> 的键迁移，而且都是迁往新节点，旧节点之间不需要互相搬数据。</div></details></li>
+  <li><p>一个应用使用异步复制的主从数据库，并把所有读请求发往从库。列举可能出现的两个问题，并给出缓解方法。<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>① <b>读不到自己刚写的数据</b>：写入发往主库，随后的读发往延迟中的从库。缓解：用户修改过的数据在一段时间内从主库读，或者带上写入时的日志位置，从库追上该位置后才响应。② <b>时间倒流</b>（单调读被破坏）：两次读分别落到延迟不同的从库，第二次看到的数据比第一次更旧。缓解：同一用户固定读同一个从库。此外，主库故障切换时，已确认但未复制的写入可能丢失，关键写入可以用半同步复制。</div></details></li>
+  <li><p>在 ARIES 的重做阶段，为什么要把<b>未提交</b>事务的修改也重做一遍，而不是只重做已提交事务？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>原因在于“重复历史”让状态精确、算法简单。① 崩溃时磁盘上的页面混杂着各种状态：有的未提交修改已经落盘（steal），有的已提交修改还没落盘（no-force）。先完整重放所有日志，数据库就回到崩溃那一刻的确定状态，此后撤销阶段只需按日志倒序逐条撤销败者事务，每一步都作用在已知的状态上。② 同一页面上可能交错着赢家和败者的修改（行级锁允许不同事务修改同一页的不同行），只重做赢家会让页面处于一个从未真实存在过的状态，之后的撤销就无从依据。③ 撤销操作本身也写日志（CLR），在重复历史的框架下，恢复过程中再崩溃也能用同一套算法正确处理。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/backup_restore.py">backup_restore.py</a> <span class="muted">— SQLite 在线备份，并对副本做完整性检查</span></li>
+  <li><a href="代码示例/dataset_manifest.py">dataset_manifest.py</a> <span class="muted">— 用内容摘要校验两份数据是否一致，与记录顺序无关</span></li>
+  <li><a href="代码示例/key_value_expiry.py">key_value_expiry.py</a> <span class="muted">— 带过期时间的键值存储</span></li>
+  <li><a href="代码示例/document_version.py">document_version.py</a> <span class="muted">— 文档模型的模式演进：按 schema_version 升级旧文档</span></li>
+  <li><a href="代码示例/vector_search.py">vector_search.py</a> <span class="muted">— 余弦相似度的精确向量搜索</span></li>
+  <li><a href="代码示例/retrieval_recall.py">retrieval_recall.py</a> <span class="muted">— 用 recall@k 比较近似检索与精确检索</span></li>
+  <li><b>延伸</b> <span class="muted">— Mohan 等, <i>ARIES</i>（1992）；Kleppmann, <i>Designing Data-Intensive Applications</i> 第 5、6、9 章；DeCandia 等, <i>Dynamo</i>（2007）；Karger 等, <i>Consistent Hashing and Random Trees</i>（1997）；CMU 15-445 第 19–23 讲。</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 206,
+    groups: [{ x: 8, y: 10, w: 204, h: 186, label: "起点" }, { x: 220, y: 10, w: 424, h: 88, label: "单机：崩溃恢复" }, { x: 652, y: 10, w: 200, h: 88, label: "数据模型" }, { x: 220, y: 108, w: 632, h: 88, label: "多机：复制、分片与一致性" }],
+    nodes: [
+      { s: 1, x: 110, y: 111, t: "故障的类型", w: 170 },
+      { s: 2, x: 320, y: 62, t: "预写日志 WAL", w: 170, cls: "accent" },
+      { s: 3, x: 535, y: 62, t: "检查点与恢复", w: 170 },
+      { s: 4, x: 320, y: 160, t: "复制", w: 170, cls: "accent" },
+      { s: 5, x: 535, y: 160, t: "分区与分片", w: 170 },
+      { s: 6, x: 752, y: 160, t: "CAP 与一致性", w: 170, cls: "accent" },
+      { s: 7, x: 752, y: 62, t: "NoSQL 家族", w: 170 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 1, b: 4 }, { a: 4, b: 5 }, { a: 5, b: 6 }, { a: 6, b: 7 }]
+  });
+
+  /* 6.1 故障类型 */
+  (function () {
+    const host = V.$("#viz-fail");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 200);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const TIER = [["内存", "缓冲池、日志缓冲"], ["本机磁盘", "数据文件、WAL"], ["其他机器", "同机房 / 异地副本"], ["历史备份", "全量备份 + 归档日志"]];
+    const F = {
+      tx: [["ok", "ok", "ok", "ok"], "单个事务出错（违反约束、死锁被选为牺牲者）或应用主动 ROLLBACK。什么都没丢，用日志中的<b>旧值</b>撤销这个事务已做的修改即可（原子性）。"],
+      crash: [["lost", "ok", "ok", "ok"], "进程崩溃或断电：内存中的缓冲池和日志缓冲全部丢失，磁盘完好。重启后用磁盘上的 <b>WAL</b> 重做已提交事务、撤销未提交事务（下两节）。"],
+      media: [["lost", "lost", "ok", "ok"], "磁盘损坏：本机的数据和日志都没了。切换到<b>副本</b>继续服务；或用最近的<b>备份</b> + 之后归档的日志恢复。RAID 能挡住单块盘损坏，但挡不住控制器故障或整机损毁。"],
+      site: [["lost", "lost", "part", "ok"], "机房断电、火灾、网络中断：同一机房的副本一起失效。需要<b>异地副本</b>（跨机房复制）或异地保存的备份。异地同步复制会显著增加写入延迟，这是又一个取舍。"],
+      human: [["bad", "bad", "bad", "ok"], "执行了 <code>DELETE FROM orders</code> 却忘了 WHERE，或者一次有 bug 的数据迁移。数据库忠实地执行、记日志、复制到所有副本——每一层都“正确地”保存了错误的数据。只有<b>带历史的备份</b>能恢复到误操作之前的时间点（时间点恢复，PITR）。"]
+    };
+    let k = "crash";
+    function draw() {
+      V.clear(svg);
+      const [st, txt] = F[k];
+      V.text(svg, 395, 16, "← 更快、更易失　　　　更安全、更昂贵 →", "xs mute");
+      TIER.forEach(([n, d], j) => {
+        const x = 20 + j * 192, s = st[j];
+        V.box(svg, x, 34, 172, 76, { label: n, sub: d, cls: s === "ok" ? "info" : s === "part" ? "yellow" : "bad", labelCls: "b", subCls: "xs" });
+        const tag = { ok: "✓ 完好", lost: "✗ 丢失", part: "△ 本地副本丢失，异地完好", bad: "⚠ 错误已写入" }[s];
+        V.text(svg, x + 86, 128, tag, "sm b " + (s === "ok" ? "ok" : s === "part" ? "" : "bad"));
+        if (j < 3) V.arrow(svg, x + 174, 72, x + 190, 72, { cls: "" });
+      });
+      V.text(svg, 395, 166, k === "human" ? "复制会把错误同步到所有副本，只有历史备份能回到过去" : k === "tx" ? "所有层级完好，只需撤销一个事务" : "从左往右找到第一个完好的层级，就从那里恢复", "sm b " + (k === "human" ? "bad" : ""));
+      out.innerHTML = txt;
+    }
+    V.seg(row, [["tx", "事务故障"], ["crash", "系统崩溃"], ["media", "介质故障"], ["site", "站点灾难"], ["human", "人为误操作"]], k, v => { k = v; draw(); });
+    draw();
+  })();
+
+  /* 6.2 WAL */
+  (function () {
+    const host = V.$("#viz-wal");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 300);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let wal = "yes", crashed = false;
+    const R = { b: "<T1 BEGIN>", a: "<T1, A, 100 → 70>", bb: "<T1, B, 20 → 50>", c: "<T1 COMMIT>" };
+    function steps() {
+      const Y = wal === "yes";
+      return [
+        { buf: {}, lbuf: [], disk: { A: 100, B: 20 }, log: [], text: "初始：磁盘上 A = 100，B = 20。T1 要从 A 转 30 元给 B。" },
+        { buf: { A: [100, 0], B: [20, 0] }, lbuf: ["b"], disk: { A: 100, B: 20 }, log: [], text: "T1 开始，页 A、B 被读入缓冲池。日志缓冲中追加 BEGIN 记录。" },
+        { buf: { A: [70, 1], B: [20, 0] }, lbuf: ["b", "a"], disk: { A: 100, B: 20 }, log: [], text: "T1 在缓冲池中把 A 改成 70（脏页），同时在日志缓冲中追加一条记录，写明旧值 100 和新值 70。" },
+        { buf: { A: [70, 1], B: [50, 1] }, lbuf: ["b", "a", "bb"], disk: { A: 100, B: 20 }, log: [], text: "T1 把 B 改成 50。到目前为止磁盘上什么都没变。" },
+        Y ? { buf: { A: [70, 0], B: [50, 1] }, lbuf: ["bb"], disk: { A: 70, B: 20 }, log: ["b", "a"], text: "缓冲池需要腾出空间，决定把脏页 A 写回磁盘（T1 还没提交，这叫 <b>steal</b>）。WAL 规则 ①：<b>先</b>把描述 A 的修改的日志刷到磁盘，<b>再</b>写页 A。" }
+          : { buf: { A: [70, 0], B: [50, 1] }, lbuf: ["b", "a", "bb"], disk: { A: 70, B: 20 }, log: [], bad: true, text: "违反 WAL：直接把未提交的脏页 A 写回了磁盘，而描述这次修改的日志还在内存里。" },
+        { buf: { A: [70, 0], B: [50, 1] }, lbuf: [], disk: { A: 70, B: 20 }, log: ["b", "a", "bb", "c"], text: "T1 提交。WAL 规则 ②：提交记录及之前的所有日志必须刷盘，然后才告诉客户端“成功”。注意页 B 仍然只在内存中（<b>no-force</b>）。" },
+        { buf: { A: [70, 0], B: [50, 0] }, lbuf: [], disk: { A: 70, B: 50 }, log: ["b", "a", "bb", "c"], text: "稍后，后台进程把脏页 B 写回磁盘。现在数据页和日志都是最新的。" }
+      ];
+    }
+    function recover(S) {
+      const has = r => S.log.includes(r), committed = has("c");
+      let A = S.disk.A, B = S.disk.B; const act = [];
+      if (committed) { if (has("a")) { if (A !== 70) act.push("重做 A = 70"); A = 70; } if (has("bb")) { if (B !== 50) act.push("重做 B = 50"); B = 50; } }
+      else { if (has("a") && A === 70) { act.push("撤销 A：恢复旧值 100"); A = 100; } if (has("bb") && B === 50) { act.push("撤销 B：恢复旧值 20"); B = 20; } }
+      return { A, B, committed, act };
+    }
+    const lane = (y, t, sub) => { V.text(svg, 16, y, t, "sm b", "start"); V.text(svg, 16, y + 18, sub, "xs mute", "start"); };
+    let lastI = -1, bCrash = null;
+    const setBtn = () => { if (!bCrash) return; bCrash.textContent = crashed ? "↺ 恢复供电" : "⚡ 此刻断电"; bCrash.classList.toggle("primary", crashed); };
+    const st = V.stepper(host, { steps: steps(), render(S, i) {
+      if (i !== lastI) { crashed = false; setBtn(); }
+      lastI = i;
+      V.clear(svg);
+      V.s("rect", { x: 8, y: 8, width: 774, height: 126, rx: 10, style: "fill:" + (crashed ? "var(--bad-soft)" : "var(--info-soft)") }, svg);
+      V.s("rect", { x: 8, y: 146, width: 774, height: 146, rx: 10, style: "fill:var(--ok-soft)" }, svg);
+      lane(32, "内存", crashed ? "断电，全部丢失" : "断电即丢失"); lane(170, "磁盘", "断电后仍在");
+      V.text(svg, 200, 24, "缓冲池中的页", "xs b mute"); V.text(svg, 560, 24, "日志缓冲", "xs b mute");
+      V.text(svg, 200, 162, "数据文件", "xs b mute"); V.text(svg, 560, 162, "日志文件（只追加）", "xs b mute");
+      if (!crashed) {
+        ["A", "B"].forEach((p, k) => { const b = S.buf[p]; if (b) V.box(svg, 130 + k * 150, 40, 130, 56, { label: p + " = " + b[0], sub: b[1] ? "脏页" : "干净", cls: b[1] ? "yellow" : "info", labelCls: "b mono", subCls: "xs" }); });
+        S.lbuf.forEach((r, k) => V.box(svg, 430, 36 + k * 30, 260, 26, { label: R[r], cls: "violet", labelCls: "sm mono" }));
+      } else V.text(svg, 440, 72, "✗ 内存内容已丢失", "lg b bad");
+      ["A", "B"].forEach((p, k) => V.box(svg, 130 + k * 150, 180, 130, 56, { label: p + " = " + S.disk[p], cls: S.bad && p === "A" ? "bad" : "info", labelCls: "b mono" }));
+      if (!S.log.length) V.text(svg, 560, 200, "（空）", "sm mute");
+      S.log.forEach((r, k) => V.box(svg, 430, 174 + k * 28, 260, 24, { label: R[r], cls: r === "c" ? "ok" : "violet", labelCls: "sm mono" }));
+      if (crashed) {
+        const r = recover(S), ok = r.A + r.B === 120;
+        out.innerHTML = `<b>断电后重启。</b>日志中${r.committed ? "有" : "没有"} T1 的提交记录，所以 T1 ${r.committed ? "已提交，要保证它的修改都在" : "未提交，它的修改一个都不能留"}。恢复动作：${r.act.length ? r.act.join("；") : "无需任何操作"}。结果：A = ${r.A}，B = ${r.B}，总额 ${r.A + r.B} ${ok ? "✓" : "✗ —— 日志里找不到 A 被修改过的记录，无法撤销，未提交的扣款永久留在了磁盘上"}。`;
+      } else out.innerHTML = "";
+      out.style.display = crashed ? "" : "none";
+    } });
+    bCrash = V.button(row, "⚡ 此刻断电", () => { crashed = !crashed; setBtn(); st.go(st.index); });
+    V.seg(row, [["yes", "遵守 WAL"], ["no", "违反 WAL"]], wal, v => { wal = v; lastI = -1; st.setSteps(steps(), 0); });
+  })();
+
+  /* 6.3 ARIES */
+  (function () {
+    const host = V.$("#viz-aries");
+    const svg = V.svg(host, 790, 340);
+    const LOG = [[10, "T1 BEGIN"], [20, "T1 写 A：1 → 2"], [30, "T2 BEGIN"], [40, "T2 写 B：5 → 6"], [50, "T1 COMMIT"], [60, "检查点 活跃={T2} 脏页={B@40}"], [70, "T3 BEGIN"], [80, "T3 写 C：7 → 8"], [90, "T2 写 A：2 → 3"], [100, "T3 COMMIT"]];
+    const P0 = { A: [3, 90], B: [5, "—"], C: [7, "—"] };
+    const S = [];
+    const add = (o) => S.push(Object.assign({ cur: null, phase: "", att: [], dpt: [], pages: P0, clr: [] }, S.length ? Object.assign({}, S[S.length - 1], { cur: null, text: "" }) : {}, o));
+    add({ phase: "崩溃", text: "崩溃时磁盘上的状态：A 已经被写回（含未提交的 T2 的修改，pageLSN = 90），B 和 C 的修改都还没写回。目标：T1、T3 的修改要保留，T2 的修改要撤销。正确答案是 A = 2，B = 5，C = 8。" });
+    add({ phase: "分析", cur: 60, att: ["T2"], dpt: [["B", 40]], text: "<b>分析</b>：从最近的检查点开始，而不是日志开头。检查点里记着：活跃事务 T2，脏页 B（最早由 LSN 40 弄脏）。" });
+    add({ phase: "分析", cur: 70, att: ["T2", "T3"], text: "T3 开始，加入活跃事务表。" });
+    add({ phase: "分析", cur: 80, dpt: [["B", 40], ["C", 80]], text: "C 被修改，加入脏页表，recLSN = 80。" });
+    add({ phase: "分析", cur: 90, dpt: [["B", 40], ["C", 80], ["A", 90]], text: "A 被修改，加入脏页表。（分析阶段不知道 A 后来已经写回了磁盘，宁可多记。）" });
+    add({ phase: "分析", cur: 100, att: ["T2"], text: "T3 提交，移出活跃事务表。分析结束：<b>败者</b>是 T2；重做从脏页表中最小的 recLSN = <b>40</b> 开始。" });
+    add({ phase: "重做", cur: 40, pages: { A: [3, 90], B: [6, 40], C: [7, "—"] }, text: "<b>重做</b>：LSN 40 修改了 B，磁盘上 B 的 pageLSN 小于 40，说明这次修改没落盘 → 重放，B = 6。注意 T2 是败者也照样重做（重复历史）。" });
+    add({ phase: "重做", cur: 80, pages: { A: [3, 90], B: [6, 40], C: [8, 80] }, text: "LSN 80：C 的修改没落盘 → 重放，C = 8。" });
+    add({ phase: "重做", cur: 90, text: "LSN 90：A 的 pageLSN = 90 ≥ 90，这次修改已经在磁盘上了 → <b>跳过</b>。这就是重做幂等的原因。现在数据库回到了崩溃那一刻的状态。" });
+    add({ phase: "撤销", cur: 90, att: ["T2"], pages: { A: [2, 110], B: [6, 40], C: [8, 80] }, clr: ["110 CLR：撤销 90，A = 2"], text: "<b>撤销</b>：从后往前处理败者 T2 的记录。LSN 90 把 A 从 2 改成 3 → 恢复旧值 A = 2，并写一条补偿记录 CLR。" });
+    add({ phase: "撤销", cur: 40, pages: { A: [2, 110], B: [5, 120], C: [8, 80] }, clr: ["110 CLR：撤销 90，A = 2", "120 CLR：撤销 40，B = 5"], text: "LSN 40 把 B 从 5 改成 6 → 恢复 B = 5，再写一条 CLR。" });
+    add({ phase: "完成", cur: 30, att: [], clr: ["110 CLR：撤销 90，A = 2", "120 CLR：撤销 40，B = 5", "130 T2 ABORT"], text: "回到 T2 的 BEGIN，写入 T2 ABORT。恢复完成：A = 2（T1 的结果），B = 5（T2 被撤销），C = 8（T3 的结果）。数据库可以开始接受新的请求了。" });
+    V.stepper(host, { steps: S, render(T, i) {
+      V.clear(svg);
+      V.text(svg, 170, 14, "日志（LSN 从小到大）", "xs b mute");
+      LOG.forEach(([lsn, t], k) => {
+        const y = 24 + k * 26, cur = T.cur === lsn;
+        const win = /T1|T3/.test(t) && !/检查点/.test(t), lose = /T2/.test(t) && !/检查点/.test(t);
+        V.box(svg, 20, y, 300, 22, { cls: cur ? "hl" : lsn === 60 ? "yellow" : "fill", rx: 5 });
+        V.text(svg, 34, y + 11, lsn, "xs mono b", "start");
+        V.text(svg, 72, y + 11, t, "xs" + (T.phase !== "崩溃" && lose ? " bad" : ""), "start");
+      });
+      V.text(svg, 170, 24 + LOG.length * 26 + 10, "⚡ 崩溃", "sm b bad");
+      if (T.clr.length) V.text(svg, 570, 250, "撤销时追加的日志", "xs b mute");
+      T.clr.forEach((c, k) => V.box(svg, 420, 260 + k * 26, 300, 22, { label: c, cls: "violet", labelCls: "xs", rx: 5 }));
+      const ph = ["分析", "重做", "撤销"];
+      ph.forEach((p, k) => V.box(svg, 360 + k * 140, 8, 124, 30, { label: p, cls: T.phase === p ? "hl" : ph.indexOf(T.phase) > k || T.phase === "完成" ? "ok" : "fill", labelCls: "sm b" }));
+      V.text(svg, 420, 60, "活跃事务表", "xs b mute");
+      if (!T.att.length) V.text(svg, 420, 84, "（空）", "sm mute");
+      T.att.forEach((t, k) => V.box(svg, 370 + k * 60, 72, 52, 26, { label: t, cls: t === "T2" && (T.phase === "撤销" || T.cur === 100) ? "bad" : "info", labelCls: "sm b" }));
+      V.text(svg, 640, 60, "脏页表（页 @ recLSN）", "xs b mute");
+      if (!T.dpt.length) V.text(svg, 640, 84, "（空）", "sm mute");
+      T.dpt.forEach(([p, l], k) => V.box(svg, 560 + k * 66, 72, 58, 26, { label: p + " @ " + l, cls: "yellow", labelCls: "xs b mono" }));
+      V.text(svg, 570, 130, "页面：值（pageLSN）", "xs b mute");
+      ["A", "B", "C"].forEach((p, k) => {
+        const [v, l] = T.pages[p], ch = i > 0 && S[i - 1].pages[p][0] !== v;
+        V.box(svg, 380 + k * 136, 142, 120, 52, { label: p + " = " + v, sub: "pageLSN " + l, cls: ch ? "hl" : "info", labelCls: "lg b mono", subCls: "xs mono" });
+      });
+      const fin = T.phase === "完成";
+      V.text(svg, 570, 224, fin ? "✓ 已提交的 T1、T3 保留，未提交的 T2 撤销" : "目标：A = 2，B = 5，C = 8", "sm b " + (fin ? "ok" : "mute"));
+    } });
+  })();
+
+  /* 6.4 复制 */
+  (function () {
+    const host = V.$("#viz-repl");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 330);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let mode = "async", crash = true;
+    const lanes = [{ x: 90, name: "客户端", w: 110, cls: "fill" }, { x: 330, name: "主库", w: 110 }, { x: 530, name: "从库 1", w: 110, cls: "info" }, { x: 710, name: "从库 2", w: 110, cls: "info" }];
+    function draw() {
+      V.clear(svg);
+      const M = [{ a: 0, b: 1, t0: 74, t1: 74, label: "写 x = 1" }];
+      let crashY, resp, f1 = true, f2 = true;
+      if (mode === "sync") {
+        M.push({ a: 1, b: 2, t0: 110, t1: 110, label: "复制" }, { a: 1, b: 3, t0: 140, t1: 140, label: "复制", lx: 90 });
+        M.push({ a: 2, b: 1, t0: 176, t1: 176, label: "确认", cls: "ok" }, { a: 3, b: 1, t0: 216, t1: 216, label: "确认（较慢）", cls: "ok", lx: 90 });
+        resp = 252; crashY = 280;
+      } else if (mode === "semi") {
+        M.push({ a: 1, b: 2, t0: 110, t1: 110, label: "复制" });
+        M.push({ a: 2, b: 1, t0: 150, t1: 150, label: "确认", cls: "ok" });
+        resp = 186; crashY = 214;
+        if (crash) { M.push({ a: 1, b: 3, t0: 244, t1: 244, label: "复制（未发出）", lost: true }); f2 = false; } else M.push({ a: 1, b: 3, t0: 244, t1: 244, label: "复制（稍后）", lx: 90 });
+      } else {
+        resp = 110; crashY = 140;
+        if (crash) { M.push({ a: 1, b: 2, t0: 176, t1: 176, label: "复制（未发出）", lost: true }, { a: 1, b: 3, t0: 216, t1: 216, label: "复制（未发出）", lost: true }); f1 = f2 = false; }
+        else M.push({ a: 1, b: 2, t0: 176, t1: 176, label: "复制（稍后）" }, { a: 1, b: 3, t0: 216, t1: 216, label: "复制（稍后）", lx: 90 });
+      }
+      M.push({ a: 1, b: 0, t0: resp, t1: resp, label: "成功", cls: "ok" });
+      V.seq(svg, { lanes, top: 10, bottom: 300, msgs: M });
+      V.text(svg, 90, resp + 18, "用户看到“已保存”", "xs b ok");
+      V.s("rect", { x: 20, y: 74, width: 6, height: resp - 74, rx: 3, style: "fill:var(--accent);opacity:.5" }, svg);
+      V.text(svg, 32, (74 + resp) / 2, "写入延迟", "xs mute", "start");
+      if (crash) {
+        V.text(svg, 330, crashY, "⚡ 主库崩溃", "sm b bad");
+        V.s("rect", { x: 280, y: crashY + 12, width: 100, height: 300 - crashY - 12, style: "fill:var(--bad-soft);opacity:.7" }, svg);
+        [[530, f1], [710, f2]].forEach(([x, ok]) => V.box(svg, x - 60, 300, 120, 26, { label: ok ? "有 x = 1" : "没有 x = 1", cls: ok ? "ok" : "bad", labelCls: "sm b" }));
+      }
+      const T = {
+        sync: "同步复制：主库等<b>所有</b>从库确认后才回复客户端。任何一个副本都可以接任主库而不丢数据。代价：写入延迟取决于最慢的从库；任何一个从库宕机或网络变慢，所有写入都会卡住。",
+        semi: "半同步复制：至少一个从库确认后就回复。" + (crash ? "主库崩溃时，从库 1 一定有这次写入，把<b>它</b>提升为新主库即可不丢数据；从库 2 之后从新主库补齐。" : "这是常见的折中：保证至少有两份拷贝，又不会被最慢的从库拖累。"),
+        async: "异步复制：主库写完本地日志就回复，复制在后台进行。写入延迟最低，从库宕机也不影响主库。" + (crash ? "但主库在复制发出前崩溃了：两个从库都没有 x = 1。故障切换后，用户已经看到“已保存”的数据<b>丢失了</b>。" : "代价是从库总有一点落后（复制延迟）。")
+      };
+      out.innerHTML = T[mode];
+    }
+    V.seg(row, [["sync", "同步"], ["semi", "半同步"], ["async", "异步"]], mode, v => { mode = v; draw(); });
+    V.seg(row, [["0", "正常"], ["1", "主库在回复后崩溃"]], "1", v => { crash = v === "1"; draw(); });
+    draw();
+  })();
+
+  /* 6.5 一致性哈希 */
+  (function () {
+    const host = V.$("#viz-ring");
+    const row = V.controls(host);
+    let meth = "ch", N = 4, VN = 8;
+    V.seg(row, [["mod", "hash mod N"], ["ch", "一致性哈希"]], meth, v => { meth = v; draw(); });
+    V.slider(row, "节点数 N", 3, 8, N, 1, v => { N = v; draw(); });
+    const vs = V.slider(row, "每个节点的虚拟节点", 1, 32, VN, 1, v => { VN = v; draw(); });
+    const svg = V.svg(host, 790, 310);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const fnv = str => { let h = 0x811c9dc5; for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; } h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d) >>> 0; h ^= h >>> 12; return h >>> 0; };
+    const KEYS = V.range(48).map(i => "user:" + (i + 1)), KH = KEYS.map(k => fnv(k));
+    function owners(n) {
+      if (meth === "mod") return KH.map(h => h % n);
+      const ring = [];
+      for (let i = 0; i < n; i++) for (let j = 0; j < VN; j++) ring.push([fnv("node" + i + "#" + j), i]);
+      ring.sort((a, b) => a[0] - b[0]);
+      return { own: KH.map(h => { const e = ring.find(r => r[0] >= h) || ring[0]; return e[1]; }), ring };
+    }
+    function draw() {
+      V.clear(svg);
+      const a = owners(N - 1), b = owners(N);
+      const before = meth === "mod" ? a : a.own, after = meth === "mod" ? b : b.own;
+      const moved = after.map((o, i) => o !== before[i]);
+      const cnt = moved.filter(Boolean).length;
+      // 左：环
+      const cx = 160, cy = 160, r = 118, ang = h => h / 4294967296 * 2 * Math.PI - Math.PI / 2;
+      V.circle(svg, cx, cy, r, "").setAttribute("style", "fill:none;stroke:var(--border-strong);stroke-width:2");
+      V.text(svg, cx, 14, meth === "ch" ? "哈希环：键归顺时针下一个节点" : "哈希环（取模时，位置与归属无关）", "xs b mute");
+      if (meth === "ch") b.ring.forEach(([h, i]) => { const t = ang(h); V.s("line", { x1: cx + Math.cos(t) * (r - 10), y1: cy + Math.sin(t) * (r - 10), x2: cx + Math.cos(t) * (r + 10), y2: cy + Math.sin(t) * (r + 10), style: `stroke:var(--${["blue", "orange", "aqua", "yellow", "magenta", "green", "violet", "red"][i]});stroke-width:${i === N - 1 ? 4 : 2.5}` }, svg); });
+      KH.forEach((h, k) => { const t = ang(h), x = cx + Math.cos(t) * (r - 24), y = cy + Math.sin(t) * (r - 24); const c = V.circle(svg, x, y, moved[k] ? 6 : 4.5, "v-fill-" + (after[k] + 1)); c.style.stroke = moved[k] ? "var(--text)" : "none"; c.style.strokeWidth = moved[k] ? 2 : 0; });
+      V.text(svg, cx, cy - 8, cnt + " / 48", "lg b " + (cnt > 24 ? "bad" : "ok"));
+      V.text(svg, cx, cy + 14, "个键要迁移", "xs mute");
+      // 右：网格
+      V.text(svg, 470, 14, `${N - 1} → ${N} 个节点后每个键的归属`, "xs b mute");
+      KEYS.forEach((k, i) => {
+        const x = 330 + (i % 8) * 36, y = 26 + Math.floor(i / 8) * 30;
+        V.s("rect", { x, y, width: 32, height: 24, rx: 4, cls: "v-fill-" + (after[i] + 1), style: `opacity:${moved[i] ? 1 : 0.4};stroke:${moved[i] ? "var(--text)" : "none"};stroke-width:2` }, svg);
+        V.text(svg, x + 16, y + 12, i + 1, "xs mono" + (moved[i] ? " b" : ""));
+      });
+      // 负载
+      V.text(svg, 700, 14, "每个节点的键数", "xs b mute");
+      const load = V.range(N).map(i => after.filter(o => o === i).length), mx = Math.max(...load, 12);
+      load.forEach((c, i) => {
+        const y = 26 + i * 26;
+        V.text(svg, 640, y + 10, "N" + (i + 1) + (i === N - 1 ? "（新）" : ""), "xs" + (i === N - 1 ? " b" : ""), "start");
+        V.s("rect", { x: 690, y, width: Math.max(2, c / mx * 80), height: 18, rx: 3, cls: "v-fill-" + (i + 1) }, svg);
+        V.text(svg, 690 + c / mx * 80 + 4, y + 9, c, "xs mono", "start");
+      });
+      V.text(svg, 470, 222, "实心加粗的键需要迁移；半透明的键原地不动", "xs mute");
+      const ideal = Math.round(48 / N);
+      out.innerHTML = meth === "mod"
+        ? `取模：节点数从 ${N - 1} 变成 ${N}，<b>${cnt}</b> 个键（${Math.round(cnt / 48 * 100)}%）换了节点，而且是在所有节点之间乱搬。理论比例约为 1 − 1/N = ${Math.round((1 - 1 / N) * 100)}%。`
+        : `一致性哈希：<b>${cnt}</b> 个键（${Math.round(cnt / 48 * 100)}%）迁移，全部迁往新节点 N${N}，理论比例约为 1/N = ${Math.round(100 / N)}%。理想情况下每个节点 ${ideal} 个键；虚拟节点越多，负载越均匀${VN <= 2 ? "——现在虚拟节点很少，看看负载有多不均" : ""}。`;
+    }
+    draw();
+  })();
+
+  /* 6.6 Quorum */
+  (function () {
+    const host = V.$("#viz-quorum");
+    const row = V.controls(host);
+    let N = 5, W = 3, R = 3, M = 5, seed = 7;
+    const sN = V.slider(row, "副本数 N", 3, 7, N, 1, v => { N = v; W = Math.min(W, N); R = Math.min(R, N); M = Math.min(M, N); sync(); draw(); });
+    const sW = V.slider(row, "W", 1, 5, W, 1, v => { W = Math.min(v, N); draw(); });
+    const sR = V.slider(row, "R", 1, 5, R, 1, v => { R = Math.min(v, N); draw(); });
+    const row2 = V.controls(host);
+    const sM = V.slider(row2, "客户端能连到的副本", 1, 5, M, 1, v => { M = Math.min(v, N); draw(); });
+    V.button(row2, "🎲 重新随机选副本", () => { seed++; draw(); });
+    function sync() { [sW, sR, sM].forEach(s => { s.max = N; }); }
+    const svg = V.svg(host, 790, 210);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const C = (n, k) => { if (k < 0 || k > n) return 0; let r = 1; for (let i = 0; i < k; i++) r = r * (n - i) / (i + 1); return r; };
+    function pick(arr, k, s) { const a = arr.slice(); let x = s * 9301 + 49297; for (let i = a.length - 1; i > 0; i--) { x = (x * 9301 + 49297) % 233280; const j = Math.floor(x / 233280 * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a.slice(0, k); }
+    function draw() {
+      [sW, sR, sM].forEach(s => { s.max = N; });
+      V.clear(svg);
+      const reach = V.range(M), wOK = M >= W, rOK = M >= R;
+      const wset = wOK ? pick(reach, W, seed) : [], rset = rOK ? pick(reach, R, seed * 3 + 1) : [];
+      const gap = 770 / N, bw = Math.min(96, gap - 14);
+      if (M < N) { const x = 10 + M * gap - 7; V.line(svg, x, 30, x, 150, "bad dash"); V.text(svg, x + 6, 24, "网络分区", "xs b bad", "start"); }
+      V.text(svg, 10 + M * gap / 2, 196, "客户端可达", "xs mute");
+      V.range(N).map(i => {
+        const x = 10 + i * gap + (gap - 14 - bw) / 2, ver = wset.includes(i) ? "v2" : "v1", rd = rset.includes(i), un = i >= M;
+        V.box(svg, x, 60, bw, 64, { label: "x = " + ver, sub: "副本 " + (i + 1), cls: un ? "ghost" : ver === "v2" ? "ok" : "info", labelCls: "b mono" + (un ? " mute" : ""), subCls: "xs" });
+        if (wset.includes(i)) V.text(svg, x + bw / 2, 46, "写 ✓", "xs b ok");
+        if (rd) { V.s("rect", { x: x - 4, y: 56, width: bw + 8, height: 72, rx: 10, style: "fill:none;stroke:var(--accent);stroke-width:2.5;stroke-dasharray:5 3" }, svg); V.text(svg, x + bw / 2, 142, "读", "xs b acc"); }
+      });
+      const got = rset.some(i => wset.includes(i));
+      let res, cls;
+      if (!wOK) { res = `写入失败：只能连到 ${M} 个副本，少于 W = ${W}。系统选择拒绝请求以保证一致性（CP）。`; cls = "bad"; }
+      else if (!rOK) { res = `读取失败：只能连到 ${M} 个副本，少于 R = ${R}。`; cls = "bad"; }
+      else if (got) { res = "读到 v2：读集合与写集合有交集。"; cls = "ok"; }
+      else { res = "读到旧值 v1：读集合与写集合没有交集！"; cls = "bad"; }
+      V.text(svg, 395, 170, res, "sm b " + cls);
+      const pStale = C(N - W, R) / C(N, R);
+      out.innerHTML = `N = ${N}，W = ${W}，R = ${R}：W + R = ${W + R} ${W + R > N ? "&gt;" : "≤"} N。` + (W + R > N ? "任意 W 个副本与任意 R 个副本至少有一个公共副本，<b>一定读到最新值</b>。" : `读集合可能完全落在没写入的副本上，在网络连通时随机选副本，读到旧值的概率是 <b>${Math.round(pStale * 100)}%</b>。`) + ` 最多容忍 ${N - W} 个副本不可达时仍能写、${N - R} 个不可达时仍能读。` + (M < N ? " 分区期间，如果改为“有几个副本就写几个”（宽松 Quorum），可以保持可用，但就不再保证读到最新值——这就是 CAP 的取舍。" : "");
+    }
+    draw();
+  })();
+
+  /* 6.7 NoSQL 家族 */
+  (function () {
+    const host = V.$("#viz-nosql");
+    const row = V.controls(host);
+    const svg = V.svg(host, 790, 210);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    let k = "kv";
+    const mono = (x, y, t, a) => V.text(svg, x, y, t, "sm mono", a || "start");
+    const D = {
+      kv: () => {
+        [["session:9f2c", "{ uid: 42, exp: … }", "TTL 30 min"], ["cart:42", "[sku-1, sku-7]", ""], ["rate:1.2.3.4", "17", "TTL 60 s"]].forEach(([k2, v, t], i) => {
+          const y = 30 + i * 52; V.box(svg, 40, y, 180, 38, { label: k2, cls: "violet", labelCls: "sm mono b" }); V.arrow(svg, 222, y + 19, 280, y + 19); V.box(svg, 282, y, 220, 38, { label: v, cls: "info", labelCls: "sm mono" }); if (t) V.text(svg, 520, y + 19, t, "xs mono mute", "start");
+        });
+        mono(620, 50, "GET key"); mono(620, 76, "SET key value"); mono(620, 102, "EXPIRE key 60"); V.text(svg, 690, 140, "只能按键访问", "xs mute");
+        return "<b>键值</b>：一张巨大的哈希表，只能按键读写，值对数据库来说是不透明的字节。极快、极易分片。用于缓存、会话、计数器、限流。代表：Redis、Memcached、DynamoDB。<code>key_value_expiry.py</code> 实现了带过期时间的键值存储。";
+      },
+      doc: () => {
+        V.box(svg, 40, 14, 400, 180, { cls: "info" });
+        ['{ "_id": 42,', '  "schema_version": 2,', '  "display_name": "Lin",', '  "tags": ["db", "ml"],', '  "orders": [', '    { "sku": "sku-1", "qty": 2 } ] }'].forEach((l, i) => mono(60, 40 + i * 26, l));
+        mono(480, 50, "find({ tags: \"db\" })"); mono(480, 80, "update({ _id: 42 }, …)"); V.text(svg, 480, 120, "一个文档 ≈ 一个对象，嵌套存放相关数据", "xs mute", "start"); V.text(svg, 480, 142, "同一集合中的文档结构可以不同", "xs mute", "start");
+        return "<b>文档</b>：每条记录是一个 JSON 式的嵌套文档，相关数据（如订单项）直接嵌在里面，一次读取就能拿到整个对象，不需要连接。模式灵活，但模式依然存在——只是由应用负责：<code>document_version.py</code> 用 schema_version 字段把旧文档升级到新结构。代表：MongoDB、CouchDB；PostgreSQL 的 JSONB。";
+      },
+      wide: () => {
+        V.text(svg, 110, 22, "行键", "xs b mute"); V.text(svg, 330, 22, "列族 profile", "xs b mute"); V.text(svg, 590, 22, "列族 events（按时间排序，可以有成千上万列）", "xs b mute");
+        [["user#42", ["name: Lin", "city: Hangzhou"], ["t=1001: login", "t=1007: buy", "t=1010: …"]], ["user#43", ["name: Mei"], ["t=0998: login"]]].forEach(([rk, p, e], i) => {
+          const y = 36 + i * 76; V.box(svg, 40, y, 140, 60, { label: rk, cls: "violet", labelCls: "sm mono b" });
+          p.forEach((c, j) => V.box(svg, 200 + j * 130, y + 14, 122, 32, { label: c, cls: "info", labelCls: "xs mono" }));
+          e.forEach((c, j) => V.box(svg, 470 + j * 106, y + 14, 100, 32, { label: c, cls: "yellow", labelCls: "xs mono" }));
+        });
+        V.text(svg, 395, 196, "稀疏：每行只存实际存在的列；按行键范围分片", "xs mute");
+        return "<b>宽列</b>（列族）：按行键组织，每行可以有任意多、各不相同的列，列按名字有序存放。基于 LSM 树（第 3 章），写入吞吐极高，适合时间序列、事件日志、消息记录等海量写入的场景。代表：Cassandra、HBase、Bigtable。";
+      },
+      graph: () => {
+        const P = { Lin: [120, 60], Mei: [320, 40], Bo: [300, 160], Ann: [520, 110], DB: [140, 170] };
+        [["Lin", "Mei", "关注"], ["Mei", "Ann", "关注"], ["Bo", "Ann", "关注"], ["Lin", "Bo", "关注"], ["Lin", "DB", "选修"], ["Bo", "DB", "选修"]].forEach(([a, b, l]) => { const [x1, y1] = P[a], [x2, y2] = P[b], d = Math.hypot(x2 - x1, y2 - y1); V.arrow(svg, x1 + (x2 - x1) / d * 34, y1 + (y2 - y1) / d * 22, x2 - (x2 - x1) / d * 34, y2 - (y2 - y1) / d * 22, { label: l, labelCls: "xs mute" }); });
+        Object.entries(P).forEach(([n, [x, y]]) => V.box(svg, x - 34, y - 18, 68, 36, { label: n === "DB" ? "数据库课" : n, cls: n === "DB" ? "yellow" : "info", labelCls: "sm b", rx: 18 }));
+        mono(600, 40, "MATCH (a:User {name:'Lin'})"); mono(600, 62, "  -[:FOLLOWS*2]->(b)"); mono(600, 84, "RETURN b.name");
+        V.text(svg, 600, 120, "朋友的朋友：沿着边走两步", "xs mute", "start");
+        return "<b>图</b>：数据是节点和边，边本身也有类型和属性。适合关系本身就是重点的场景：社交网络、推荐、知识图谱、风控中的关联分析。“朋友的朋友的朋友”在关系数据库里是多次自连接，在图数据库里是沿着指针走几步。代表：Neo4j（Cypher 查询语言）。";
+      },
+      vec: () => {
+        [["“数据库索引”", "[0.12, −0.80, 0.33, …]"], ["“B+ 树的原理”", "[0.10, −0.75, 0.41, …]"], ["“今天天气不错”", "[−0.62, 0.05, −0.20, …]"]].forEach(([t, v], i) => {
+          const y = 28 + i * 52; V.box(svg, 40, y, 170, 38, { label: t, cls: "fill", labelCls: "sm" }); V.arrow(svg, 212, y + 19, 262, y + 19, { label: "嵌入模型", labelCls: "xs mute" }); V.box(svg, 266, y, 260, 38, { label: v, cls: "info", labelCls: "sm mono" });
+        });
+        V.text(svg, 560, 40, "查询：与“索引怎么加速查询”最相似的 3 条", "xs b", "start");
+        V.text(svg, 560, 64, "1. 数据库索引　　0.93", "xs", "start"); V.text(svg, 560, 86, "2. B+ 树的原理　0.88", "xs", "start"); V.text(svg, 560, 108, "3. 今天天气不错　0.05", "xs mute", "start");
+        return "<b>向量</b>：存储嵌入向量并按相似度检索，是检索增强生成（RAG）、语义搜索、以图搜图的基础。查询不是精确匹配而是“最相似的 k 个”，所以需要专门的近似最近邻索引（IVF、HNSW）。代表：Milvus、Qdrant、FAISS（库）、PostgreSQL 的 pgvector 扩展。";
+      }
+    };
+    function draw() { V.clear(svg); out.innerHTML = D[k](); }
+    V.seg(row, [["kv", "键值"], ["doc", "文档"], ["wide", "宽列"], ["graph", "图"], ["vec", "向量"]], k, v => { k = v; draw(); });
+    draw();
+  })();
+
+  /* 6.7b 向量检索 */
+  (function () {
+    const host = V.$("#viz-vec");
+    const row = V.controls(host);
+    let np = 1, q = [0.5, 0.55];
+    V.slider(row, "nprobe（搜索的簇数）", 1, 4, np, 1, v => { np = v; draw(); });
+    const svg = V.svg(host, 790, 330);
+    const out = V.h("div", { class: "viz-out" }); host.appendChild(out);
+    const r = (s => () => { s = (s * 16807) % 2147483647; return s / 2147483647; })(11);
+    const gauss = () => { let u = 0; for (let i = 0; i < 6; i++) u += r(); return (u - 3) / 3; };
+    const CEN = [[0.25, 0.3], [0.72, 0.27], [0.3, 0.74], [0.74, 0.7]];
+    const PTS = []; CEN.forEach(c => { for (let i = 0; i < 12; i++) PTS.push([Math.min(0.97, Math.max(0.03, c[0] + gauss() * 0.42)), Math.min(0.97, Math.max(0.03, c[1] + gauss() * 0.42))]); });
+    let cent = CEN.map(c => c.slice());
+    const d2 = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2;
+    let asg = [];
+    for (let it = 0; it < 8; it++) { asg = PTS.map(p => cent.reduce((bi, c, i) => d2(p, c) < d2(p, cent[bi]) ? i : bi, 0)); cent = cent.map((c, i) => { const m = PTS.filter((_, j) => asg[j] === i); return m.length ? [m.reduce((s, p) => s + p[0], 0) / m.length, m.reduce((s, p) => s + p[1], 0) / m.length] : c; }); }
+    const X0 = 20, Y0 = 14, S = 300, fx = v => X0 + v * S, fy = v => Y0 + v * S;
+    svg.addEventListener("click", e => {
+      const pt = svg.createSVGPoint(); pt.x = e.clientX; pt.y = e.clientY;
+      const p = pt.matrixTransform(svg.getScreenCTM().inverse());
+      if (p.x < X0 || p.x > X0 + S || p.y < Y0 || p.y > Y0 + S) return;
+      q = [(p.x - X0) / S, (p.y - Y0) / S]; draw();
+    });
+    function draw() {
+      V.clear(svg);
+      V.s("rect", { x: X0, y: Y0, width: S, height: S, rx: 6, style: "fill:var(--surface-2, var(--code-bg));stroke:var(--border);cursor:crosshair" }, svg);
+      const order = cent.map((c, i) => [d2(q, c), i]).sort((a, b) => a[0] - b[0]).map(x => x[1]);
+      const probed = order.slice(0, np);
+      const exact = PTS.map((p, i) => [d2(q, p), i]).sort((a, b) => a[0] - b[0]).slice(0, 3).map(x => x[1]);
+      const cand = PTS.map((p, i) => i).filter(i => probed.includes(asg[i]));
+      const approx = cand.map(i => [d2(q, PTS[i]), i]).sort((a, b) => a[0] - b[0]).slice(0, 3).map(x => x[1]);
+      const hit = approx.filter(i => exact.includes(i)).length;
+      exact.forEach(i => V.line(svg, fx(q[0]), fy(q[1]), fx(PTS[i][0]), fy(PTS[i][1]), "thin dash"));
+      PTS.forEach((p, i) => {
+        const on = probed.includes(asg[i]);
+        const c = V.circle(svg, fx(p[0]), fy(p[1]), 5, "v-fill-" + [1, 3, 5, 7][asg[i]]);
+        c.style.opacity = on ? 1 : 0.22; c.style.stroke = "none";
+        if (exact.includes(i)) V.circle(svg, fx(p[0]), fy(p[1]), 10, "").setAttribute("style", "fill:none;stroke:var(--ok);stroke-width:2.5");
+        if (approx.includes(i)) V.circle(svg, fx(p[0]), fy(p[1]), 14, "").setAttribute("style", "fill:none;stroke:var(--accent);stroke-width:2;stroke-dasharray:3 2");
+      });
+      cent.forEach((c, i) => { V.text(svg, fx(c[0]), fy(c[1]), "✚", "lg b", "middle").style.opacity = probed.includes(i) ? 1 : 0.35; });
+      V.circle(svg, fx(q[0]), fy(q[1]), 7, "v-fill-8").style.stroke = "var(--surface)";
+      // 右侧说明
+      const L = 350;
+      V.text(svg, L, 26, "图例", "xs b mute", "start");
+      V.circle(svg, L + 8, 48, 7, "v-fill-8"); V.text(svg, L + 22, 48, "查询向量（点击平面移动）", "xs", "start");
+      V.circle(svg, L + 8, 72, 10, "").setAttribute("style", "fill:none;stroke:var(--ok);stroke-width:2.5"); V.text(svg, L + 22, 72, "精确的最近 3 个（暴力搜索全部 48 个）", "xs", "start");
+      V.circle(svg, L + 8, 96, 12, "").setAttribute("style", "fill:none;stroke:var(--accent);stroke-width:2;stroke-dasharray:3 2"); V.text(svg, L + 22, 96, `IVF 找到的 3 个（只搜索 ${np} 个簇）`, "xs", "start");
+      V.text(svg, L + 8, 120, "✚", "sm b"); V.text(svg, L + 22, 120, "簇中心；半透明的簇没有被搜索", "xs", "start");
+      V.box(svg, L, 150, 200, 70, { label: `recall@3 = ${hit}/3`, sub: hit === 3 ? "全部找到" : `漏掉了 ${3 - hit} 个`, cls: hit === 3 ? "ok" : "bad", labelCls: "lg b mono", subCls: "xs" });
+      V.box(svg, L + 220, 150, 200, 70, { label: `${4 + cand.length} 次距离计算`, sub: `精确搜索需要 48 次`, cls: "info", labelCls: "lg b", subCls: "xs" });
+      V.text(svg, L + 210, 252, "nprobe 越大越准，也越慢；nprobe = 簇数时等于暴力搜索", "xs mute");
+      out.innerHTML = `查询先和 4 个簇中心比较（4 次），再在最近的 ${np} 个簇里逐个比较（${cand.length} 次）。` + (hit < 3 ? "漏掉的近邻恰好落在相邻的簇里——查询点越靠近簇的边界，越容易漏。" : "这次全部找到了。试试把查询点放到两个簇的交界处，并把 nprobe 调成 1。") + " 真实系统中有上百万个向量、上千个簇，IVF 只需扫描其中很小一部分。";
+    }
+    draw();
+  })();
+});
+</script>
+</body>
+</html>

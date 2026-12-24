@@ -1,0 +1,23 @@
+# GitHub Actions 的持续集成配置示例：放在仓库的 .github/workflows/ci.yml。
+# 每次推送到 main、每次有合并请求时，在 GitHub 的服务器上执行下面的步骤。
+# （这个文件只是示例，本课程的脚本不会运行它。）
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:          # 合并请求：默认检出的是“合并以后”的代码
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]   # 两个 Python 版本各跑一遍
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: 语法检查
+        run: python -m py_compile $(git ls-files '*.py')
+      - name: 单元测试
+        run: python -m unittest -v

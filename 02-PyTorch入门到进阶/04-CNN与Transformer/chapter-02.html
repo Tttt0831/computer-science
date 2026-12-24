@@ -1,0 +1,710 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 2 章 注意力机制 · CNN 与 Transformer · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="chapter" data-course="04" data-chapter="2">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">CNN 与 Transformer · 第 2 章</p>
+  <h1>注意力机制</h1>
+  <p class="lead">卷积只看邻近的位置，可文字里有用的信息常常隔得很远：“小猫在窗台上晒了一下午太阳，它睡着了”，“它”指的是 10 个词元之前的“小猫”。<b>注意力</b>让每个位置直接和所有位置比较，再按相关程度取信息。这一章从一个查询、四个键值对的手算开始，依次加上缩放、掩码和多个头，最后在 GPU 上量一量它的代价：序列长 8192 时，手写实现光一个打分矩阵就要 1 GB。</p>
+  <p class="question"><b>核心问题</b>序列里的每个位置，怎样决定该关注其他哪些位置？</p>
+  <div class="chips"><span class="chip">约 90 分钟</span><span class="chip">7 节</span><span class="chip">交互：信息传递路径 · 拖动查询向量 · 软查字典 · 矩阵形式 · 缩放与 softmax · 掩码 · 多头的形状 · 代价与分块计算</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>序列建模的难处</h2>
+<div class="key">一段文字是一个<b>序列</b>：长度不固定，顺序有意义，相隔很远的词元也可能相关。处理序列的网络要解决两件事：<b>远处的信息怎样传过来</b>，以及<b>能不能并行计算</b>。RNN 逐个读入词元，把信息存进一个不断更新的状态；一维卷积只看相邻的窗口，靠层层叠加扩大视野；<b>自注意力</b>让每个位置直接看所有位置。</div>
+<div class="viz" id="viz-path">
+  <p class="viz-title">“它”怎样拿到“小猫”的信息</p>
+  <p class="viz-hint">切换三种结构，看信息从第 0 个词元“小猫”传到第 10 个词元“它”要经过几步，以及计算能不能并行。</p>
+</div>
+<p>RNN 的问题有两个。一是<b>路径长</b>：“小猫”的信息要经过 10 次状态更新才到“它”，途中不断被新内容覆盖；反向传播时梯度也要穿过这 10 步，和第 1 章里很深的普通网络一样难训练。二是<b>只能串行</b>：第 10 步必须等第 9 步算完，序列再长，GPU 也只能一步一步地算。</p>
+<p>卷积可以并行，但视野每层只扩大一点，距离越远需要的层数越多。自注意力把任意两个位置之间的距离缩短到 1 步，所有位置之间的打分用一次矩阵乘法同时算出。代价是打分的个数随序列长度的平方增长，第 7 节会实际测量。</p>
+<table>
+  <thead><tr><th>结构</th><th>两个位置之间最多隔几步</th><th>沿序列能否并行</th><th>每层计算量</th></tr></thead>
+  <tbody>
+    <tr><td>RNN</td><td>n</td><td>不能</td><td>n · d²</td></tr>
+    <tr><td>卷积（核宽 k）</td><td>约 n / k 层</td><td>能</td><td>k · n · d²</td></tr>
+    <tr><td>自注意力</td><td>1</td><td>能</td><td>n² · d</td></tr>
+  </tbody>
+</table>
+<p class="muted">n 是序列长度，d 是每个词元向量的维数。这张表来自 Transformer 论文的表 1。</p>
+<div class="note" data-label="词元">“词元”（token）是模型处理文字的基本单位，可能是一个字、一个词或词的一部分。第 3 章会讲怎样把文字切成词元、怎样变成向量。这一章只需要知道：每个词元已经是一个 d 维向量。</div>
+</section>
+
+<section class="sec">
+<h2>点积：衡量两个向量有多像</h2>
+<div class="key">注意力需要一个打分函数，判断两个向量有多相关。最常用的是<b>点积</b>：q · k = q₁k₁ + q₂k₂ + … + q<sub>d</sub>k<sub>d</sub> = |q| |k| cos θ。方向越接近，点积越大；垂直时为 0；方向相反时为负。它只是一串乘加，一批向量两两之间的所有点积可以用一次矩阵乘法 Q Kᵀ 算出来。</div>
+<div class="viz" id="viz-dot">
+  <p class="viz-title">拖动查询向量 q</p>
+  <p class="viz-hint">在左边的平面上拖动橙色箭头的端点（吸附到 0.25 的格点）。右边是 q 和 4 个固定的键的点积。初始位置 q = (2, 0.5) 和下一节的例子一致。</p>
+</div>
+<p>点积同时受方向和长度影响：把 q 拉长一倍，所有点积都翻倍，彼此的差距也跟着拉大。余弦相似度只看方向，但注意力用的是点积：长度本身也能携带信息，而且省掉了除法。</p>
+<p>在这个二维的例子里，“像不像”一眼就能看出来。真实模型里向量有几十到上百维，哪些词元之间的点积大，由训练出来的投影矩阵决定（下一节）。</p>
+</section>
+
+<section class="sec">
+<h2>查询、键与值</h2>
+<div class="key">可以把注意力看成一次<b>模糊的查字典</b>。普通字典里，查询必须和某个键完全相同，才能取出对应的值；注意力里，<b>查询</b>（query）和<b>每个键</b>（key）算一个点积打分，用 softmax 把打分变成和为 1 的权重，再把所有<b>值</b>（value）按权重加起来。输出是值的加权平均：越像的键，对应的值占比越大。</div>
+<div class="viz" id="viz-qkv">
+  <p class="viz-title">一个查询、四个键值对，一步一步算</p>
+  <p class="viz-hint">左边是计算表，右边是 4 个值在平面上的位置。最后一步的输出是这 4 个点的加权平均。数字和 attention_basics.py 第 1 部分一致。</p>
+</div>
+<pre data-lang="py" data-title="attention_basics.py（第 1 部分）">
+K = torch.tensor([[1., 0], [0, 1], [1, 1], [-1, 0]])     # 4 个键
+V = torch.tensor([[10., 0], [0, 10], [5, 5], [-10, 0]])  # 4 个值
+q = torch.tensor([2., 0.5])                              # 1 个查询
+scores = K @ q                                           # 查询与每个键的点积
+w = (scores / math.sqrt(2)).softmax(-1)                  # 除以 √d，d = 2
+out = w @ V                                              # 值的加权平均
+ref = F.scaled_dot_product_attention(q[None, None], K[None], V[None])[0, 0]
+</pre>
+<pre data-lang="out" data-title="输出">
+1) 打分 q·k： [2.0, 0.5, 2.5, -2.0]
+   除以 √2： [1.414, 0.354, 1.768, -1.414]
+   softmax 权重： [0.353, 0.122, 0.503, 0.021]  和 = 1.0
+   输出 = Σ 权重 × 值： [5.842, 3.74]
+   与 F.scaled_dot_product_attention 相同： True
+</pre>
+<h3>自注意力：Q、K、V 来自同一个序列</h3>
+<p>在 Transformer 里，查询、键、值不是另外给的，而是由同一个序列 X（T 个词元，每个 E 维）经过三个线性层得到：Q = X W<sub>q</sub>，K = X W<sub>k</sub>，V = X W<sub>v</sub>。每个词元既提出查询（“我需要什么信息”），也提供键（“我有什么信息”）和值（“我能给出什么内容”）。三个投影矩阵是要学的参数：训练会让该关注的词元在投影之后点积变大。</p>
+<div class="math">Attention(Q, K, V) = softmax( Q Kᵀ / √d ) · V</div>
+<div class="viz" id="viz-shapes">
+  <p class="viz-title">矩阵形式：所有词元同时算</p>
+  <p class="viz-hint">T = 5 个词元，E = 8，d = 4。拖动滑块选一个词元：橙色是它自己用到的那一行，蓝色是它要用到的全部键和值。</p>
+</div>
+<p>打分矩阵 Q Kᵀ 是 T × T 的，第 i 行是第 i 个词元对所有词元的打分。softmax 按行做，输出的第 i 行等于权重矩阵的第 i 行乘以整个 V。所有词元的查询一起算，核心只有两次矩阵乘法，这正是注意力适合 GPU 的原因。</p>
+<div class="note" data-label="没有顺序">注意力本身不知道词元的先后顺序：把输入的 5 个词元打乱，输出只是跟着打乱，每个词元得到的结果完全不变（attention_basics.py 第 3 部分验证了这一点）。对它来说，“小猫追狗”和“狗追小猫”是同一组词元。第 3 章会给每个位置加上位置信息。</div>
+</section>
+
+<section class="sec">
+<h2>缩放与 softmax</h2>
+<div class="key">softmax 把打分变成权重：w<sub>i</sub> = e<sup>s<sub>i</sub></sup> / Σ<sub>j</sub> e<sup>s<sub>j</sub></sup>。它对打分的<b>尺度</b>很敏感：打分彼此差得越多，权重越集中到最大的那个上。两个 d 维随机向量的点积，标准差约为 √d；维度一大，softmax 几乎变成只选一个，梯度也随之消失。所以要先除以 √d，把打分的标准差拉回 1 左右。</div>
+<div class="viz" id="viz-softmax">
+  <p class="viz-title">维度越大，不缩放的 softmax 越“尖”</p>
+  <p class="viz-hint">左边：一组固定的 16 个标准正态随机数 z，不缩放时打分是 z × √d（标准差 √d），缩放后就是 z。右边：2000 组随机向量的平均最大权重（attention_basics.py 第 2 部分）。</p>
+</div>
+<pre data-lang="out" data-title="attention_basics.py 的输出（第 2 部分）">
+2) 随机向量（每个分量 ~ N(0, 1)），16 个键：
+   d=    4：点积标准差   2.00（√d =  2.00）  最大权重平均 不缩放 0.426  缩放后 0.235
+   d=   16：点积标准差   3.99（√d =  4.00）  最大权重平均 不缩放 0.691  缩放后 0.247
+   d=   64：点积标准差   8.00（√d =  8.00）  最大权重平均 不缩放 0.840  缩放后 0.245
+   d=  256：点积标准差  15.93（√d = 16.00）  最大权重平均 不缩放 0.921  缩放后 0.244
+   d= 1024：点积标准差  32.11（√d = 32.00）  最大权重平均 不缩放 0.961  缩放后 0.247
+</pre>
+<p>点积是 d 个乘积的和，每个乘积的方差是 1，加起来方差是 d，标准差 √d，实测和理论几乎一样。不缩放时，d = 1024 的打分标准差是 32，最大权重平均 0.961，其余 15 个键几乎分不到权重。除以 √d 之后，无论 d 多大，最大权重都稳定在 0.24 左右（完全平均是 1/16 ≈ 0.063）。</p>
+<details class="deep"><summary>为什么权重集中会让梯度消失</summary><div>
+<p>softmax 的导数是 ∂w<sub>i</sub> / ∂s<sub>j</sub> = w<sub>i</sub>(δ<sub>ij</sub> − w<sub>j</sub>)，其中 δ<sub>ij</sub> 在 i = j 时为 1，否则为 0。如果权重几乎是 one-hot（某个 w<sub>k</sub> ≈ 1，其余 ≈ 0）：i = k 时 w<sub>k</sub>(1 − w<sub>k</sub>) ≈ 0；i ≠ k 时 w<sub>i</sub> ≈ 0。整个导数矩阵都接近 0，打分几乎收不到梯度，W<sub>q</sub> 和 W<sub>k</sub> 也就学不动了。</p>
+<p>这和阶段 02 里 sigmoid 饱和时梯度消失是同一个道理。缩放让打分落在 softmax 变化最敏感的区间里。</p>
+</div></details>
+<div class="tip">实现 softmax 时要先减去每行的最大值：e<sup>s<sub>i</sub> − m</sup> / Σ e<sup>s<sub>j</sub> − m</sup>。结果不变，但不会因为 e<sup>100</sup> 这样的数溢出。PyTorch 的 <code>softmax</code> 已经这样做；第 7 节的分块算法也靠这个技巧。</div>
+</section>
+
+<section class="sec">
+<h2>掩码：不看未来，不看填充</h2>
+<div class="key">有两种情况，某些位置不该被看到。<b>因果掩码</b>：语言模型根据前文预测下一个词元，训练时第 i 个位置不能看到 i 之后的词元，否则等于偷看答案。<b>填充掩码</b>：一个批次里的句子长短不一，短的要用填充补齐，填充位置不该分到权重。两种做法一样：在 softmax 之前把这些打分设成 −∞，e<sup>−∞</sup> = 0，权重就严格等于 0。</div>
+<div class="viz" id="viz-mask">
+  <p class="viz-title">5 个词元的自注意力：打分与权重</p>
+  <p class="viz-hint">切换掩码。左边是 softmax 之前的打分，灰色格子被设成 −∞；右边是 softmax 之后的权重，每行加起来都是 1。数字和 attention_basics.py 第 3 部分一致。</p>
+</div>
+<p>因果掩码是一个下三角矩阵：第 0 个词元只能看自己，权重全是 1；第 4 个词元能看全部 5 个，它这一行和不加掩码时完全一样。填充掩码遮住的是<b>列</b>（作为键的填充位置）：所有查询都不从填充位置取信息。填充位置自己作为查询的那两行仍然会算出结果，只是后面不会被使用（算损失时会把它们排除）。</p>
+<pre data-lang="py" data-title="attention_basics.py（第 3 部分，节选）">
+causal = torch.ones(T, T).tril().bool()                 # 下三角：只能看自己和之前
+pad = torch.tensor([True, True, True, False, False])    # 最后两个是填充
+S.masked_fill(~causal, float("-inf")).softmax(-1)
+S.masked_fill(~pad, float("-inf")).softmax(-1)          # 按列广播：遮住的是键
+F.scaled_dot_product_attention(Q, K, V, attn_mask=causal)   # True = 参与注意力
+F.scaled_dot_product_attention(Q, K, V, is_causal=True)
+m1(x1, x1, x1, key_padding_mask=~pad[None])             # True = 忽略这个位置
+</pre>
+<pre data-lang="out" data-title="输出（节选）">
+   SDPA attn_mask（True 表示保留）与手写相同： True
+   SDPA is_causal=True 与手写相同： True
+   nn.MultiheadAttention 的 key_padding_mask 用 True 表示“忽略”： True ；传反了： False
+</pre>
+<div class="warn">两个 API 的布尔掩码含义正好相反：<code>F.scaled_dot_product_attention</code> 的 <code>attn_mask</code> 里 True 表示<b>保留</b>；<code>nn.MultiheadAttention</code> 的 <code>key_padding_mask</code> 里 True 表示<b>忽略</b>。传反了不会报错，只会悄悄算错。拿不准时，像脚本那样和“只输入有效词元”的结果比一比。</div>
+<div class="note" data-label="整行被遮住">如果某一行的所有位置都被遮住，手写的 softmax 会算出 0 / 0，得到 NaN，并且会传染给后面的所有计算。例如左侧填充再加因果掩码时，第一个填充位置只能看见自己，而自己又是填充。常见的做法是保证每行至少留一个位置，或者只对因果掩码之外的键用填充掩码。</div>
+</section>
+
+<section class="sec">
+<h2>多头注意力</h2>
+<div class="key">一组 Q、K、V 只能给出一种加权方式。可一个词元往往同时需要几种信息：“它”既要找到它指代的名词，也要看紧跟着的动词。<b>多头注意力</b>把 E 维拆成 H 份，每份 E / H 维，各自独立做一次注意力（一个“头”），再把 H 个结果拼起来，经过输出投影 W<sub>o</sub> 混合。参数量和计算量与一个 E 维的单头差不多，但可以同时学 H 种关注方式。</div>
+<div class="viz" id="viz-heads">
+  <p class="viz-title">多头注意力里张量的形状怎样变化</p>
+  <p class="viz-hint">E = 8，H = 2，每个头 4 维（蓝色是头 1，紫色是头 2）。形状和 attention_basics.py 第 4 部分一致。</p>
+</div>
+<pre data-lang="py" data-title="attention_basics.py（第 4 部分）：手写多头注意力">
+mha = nn.MultiheadAttention(E, H, batch_first=True)
+qkv = x @ mha.in_proj_weight.T + mha.in_proj_bias        # (1, T, 3E)：一次算出 q、k、v
+q_, k_, v_ = qkv.chunk(3, dim=-1)                        # 各 (1, T, E)
+split = lambda t: t.view(1, T, H, E // H).transpose(1, 2)  # → (1, H, T, E/H)
+o = F.scaled_dot_product_attention(split(q_), split(k_), split(v_))   # (1, H, T, E/H)
+o = o.transpose(1, 2).reshape(1, T, E)                   # 拼回 (1, T, E)
+mine = mha.out_proj(o)                                   # 与 mha(x, x, x) 相同
+</pre>
+<pre data-lang="out" data-title="输出">
+4) 手写多头与 nn.MultiheadAttention 相同：True
+   E=8, H=2：参数 288 = 4 × 8² + 4 × 8；每个头的维度 4
+   形状： (1, 5, 8) → 拆成多头 (1, 2, 5, 4) → 拼回 (1, 5, 8)
+</pre>
+<p>参数：in_proj 把三个 E × E 的矩阵拼成一个 3E × E，加 3E 个偏置；out_proj 是 E × E 加 E 个偏置。一共 4E² + 4E，和头数无关：E = 8 时是 288。头数只决定 E 维怎样切分，每个头的打分只用自己那 E / H 维。</p>
+<div class="warn">形状变换里最容易错的是 view 和 transpose 的顺序。必须先 view 成 (B, T, H, E/H)，再交换 T 和 H 两个维度。如果直接 view 成 (B, H, T, E/H)，形状完全一样，但内存里连续的数被切错了：每个“头”里混进了不同词元的数据。结果是错的，而且不报错。</div>
+</section>
+
+<section class="sec">
+<h2>代价：序列越长越慢</h2>
+<div class="key">打分矩阵是 T × T 的：序列长度翻倍，打分个数变成 4 倍，计算量和（手写实现的）显存都按 T² 增长。PyTorch 的 <code>F.scaled_dot_product_attention</code>（简称 SDPA）会选用分块计算的内核：一次只处理一小块键和值，用<b>在线 softmax</b> 边算边合并，从不保存完整的打分矩阵。计算量仍然是 T²，但额外显存只和 T 成正比。</div>
+<div class="viz" id="viz-cost">
+  <p class="viz-title">手写注意力与 SDPA：时间和显存</p>
+  <p class="viz-hint">RTX 3050 笔记本显卡（4 GB），batch 1、8 个头、每头 64 维、FP16。两个坐标轴都是对数刻度。数据来自 attention_cost.py。</p>
+</div>
+<pre data-lang="out" data-title="attention_cost.py 的输出">
+NVIDIA GeForce RTX 3050 Laptop GPU   显存 4.0 GB
+B=1, H=8, D=64, FP16；时间是 10 次前向的平均，显存是除输入以外新增的峰值
+     T |      打分矩阵 |    手写 ms    手写 MB |  SDPA ms  SDPA MB
+   256 |       1MB |     0.13      2.2 |     0.04      0.2
+   512 |       4MB |     0.26      8.5 |     0.10      0.5
+  1024 |      16MB |     0.90     33.0 |     0.35      1.0
+  2048 |      64MB |     3.68    130.0 |     1.46      2.0
+  4096 |     256MB |    17.17    516.0 |     4.59      4.0
+  8192 |    1024MB |    67.34   2056.0 |    19.29      8.0
+ 16384 |    4096MB |           显存不足 |    81.43     16.0
+</pre>
+<p>手写实现在 T = 8192 时新增 2056 MB：1024 MB 的打分矩阵，加上 softmax 输出的另一个 1024 MB，再加 8 MB 的输出。T = 16384 时一个打分矩阵就要 4 GB，超过了这块显卡的全部显存。SDPA 新增的显存正好等于输出张量本身（T = 16384 时 16 MB）；它的时间同样是每翻倍约变成 4 倍（19.29 → 81.43 ms），但比手写快 2.5 到 3.7 倍，因为省掉了把打分矩阵写进显存、再读出来的过程。</p>
+<p class="muted">在这台 Windows 机器上，SDPA 选用的是 memory-efficient 内核：这个版本的 Windows 安装包没有编译 FlashAttention。在 Linux 上通常会用 FlashAttention，思路相同。</p>
+<h3>在线 softmax：不需要整行打分</h3>
+<p>分块的关键在于：softmax 的分母要用到整行打分，看起来必须先把整行算完。其实只要维护三个数就可以一块一块地算：到目前为止的最大值 m、指数和 l、加权和 acc。新的一块来了，如果最大值变大，就把旧的 l 和 acc 乘上修正系数 exp(m<sub>旧</sub> − m<sub>新</sub>)，换算到新的基准上。</p>
+<div class="viz" id="viz-online">
+  <p class="viz-title">8 个打分，每块 2 个，一块一块地算加权和</p>
+  <p class="viz-hint">一次只看一块。最后的 acc / l 和一次算完整行的结果完全相同。数字和 attention_basics.py 第 5 部分一致。</p>
+</div>
+<pre data-lang="out" data-title="attention_basics.py 的输出（第 5 部分）">
+5) 在线 softmax，每块 2 个打分：
+   块 1 打分 [1.0, 3.0]：m = 3.0  修正系数 0.0000  l = 1.1353  acc = 2.1353
+   块 2 打分 [0.5, 2.0]：m = 3.0  修正系数 1.0000  l = 1.5853  acc = 3.8531
+   块 3 打分 [4.0, 1.5]：m = 4.0  修正系数 0.3679  l = 1.6653  acc = 6.9100
+   块 4 打分 [0.0, 2.5]：m = 4.0  修正系数 1.0000  l = 1.9067  acc = 8.8232
+   分块结果 acc / l = 4.6274；一次算完整行 = 4.6274
+</pre>
+<p>FlashAttention 把这个办法用在二维上：查询分成小块，键和值也分成小块，每对小块在 GPU 片上的高速缓存里算完，只把每个查询的 m、l、acc 留下来。完整的 T × T 矩阵从来没有出现在显存里。</p>
+<div class="note" data-label="训练时">反向传播需要注意力权重。手写实现把它们存着，SDPA 的分块内核则不存，反向时重新算一遍：多花一些计算，换来显存的大幅节省。第 5 阶段讲显存时还会遇到这种“用计算换显存”的做法。</div>
+</section>
+
+<section class="end">
+<h2 id="summary">本章小结</h2>
+<div class="summary-grid">
+  <div><b>序列的难处</b>RNN 路径长、只能串行；卷积视野扩得慢。自注意力让任意两个位置只隔 1 步，并且能并行。</div>
+  <div><b>点积</b>q · k = |q| |k| cos θ：方向越接近越大；一批向量两两的点积就是一次矩阵乘法 Q Kᵀ。</div>
+  <div><b>查询、键、值</b>模糊查字典：打分 → softmax → 值的加权平均。自注意力里 Q、K、V 都是 X 的线性投影。</div>
+  <div><b>缩放</b>点积标准差约为 √d；除以 √d 防止 softmax 饱和、梯度消失。</div>
+  <div><b>掩码</b>softmax 前把打分设为 −∞。因果掩码不看未来，填充掩码不看填充；注意两个 API 的布尔含义相反。</div>
+  <div><b>多头</b>E 维拆成 H 个头，各算各的注意力再拼回去。参数 4E² + 4E，与头数无关。</div>
+  <div><b>代价</b>计算量 ∝ T²；手写实现显存也 ∝ T²。SDPA 用在线 softmax 分块计算，显存 ∝ T。</div>
+</div>
+</section>
+
+<section class="end">
+<h2 id="exercises">练习</h2>
+<ol class="exercises">
+  <li><p>查询 q = (1, 1)，三个键 (1, 0)、(0, 1)、(1, 1)，对应的值是 10、20、30，d = 2。算出缩放后的打分、权重和输出。<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>点积 1、1、2，除以 √2 得 0.707、0.707、1.414。e<sup>0.707</sup> ≈ 2.028，e<sup>1.414</sup> ≈ 4.113，和 ≈ 8.169，权重 ≈ 0.248、0.248、0.503。输出 = 0.248 × 10 + 0.248 × 20 + 0.503 × 30 ≈ 22.55（用 PyTorch 算是 22.552）。</div></details></li>
+  <li><p><code>nn.MultiheadAttention(512, 8)</code> 有多少个参数？改成 16 个头呢？每个头的维度分别是多少？<span class="lvl e">基础</span></p>
+  <details><summary>查看解答</summary><div>4 × 512² + 4 × 512 = 1,048,576 + 2,048 = 1,050,624。16 个头时参数完全一样。每个头的维度：8 个头时 64，16 个头时 32。</div></details></li>
+  <li><p>T = 1000 的因果掩码保留了多少个打分？本章的手写实现能因此少算一半吗？SDPA 的 <code>is_causal=True</code> 呢？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>下三角含对角线：1000 × 1001 / 2 = 500,500 个，约一半。手写实现先算出完整的 1,000,000 个打分再遮住，一个也没省。分块内核知道掩码是因果的，可以直接跳过完全在对角线上方的块，大约省掉一半的计算；这也是要传 <code>is_causal=True</code> 而不是自己构造掩码的原因之一。</div></details></li>
+  <li><p>把第 3 节例子里的查询放大 10 倍，变成 q = (20, 5)，键和值不变。权重和输出会怎样变化？这说明了 q 的长度起什么作用？<span class="lvl m">进阶</span></p>
+  <details><summary>查看解答</summary><div>缩放后的打分变成原来的 10 倍：14.142、3.536、17.678、−14.142。权重 ≈ 0.028、0.000、0.972、0.000，几乎全部给了 k₃；输出 ≈ (5.142, 4.858)，非常接近 v₃ = (5, 5)。q 的长度相当于 softmax 的“温度”的倒数：越长，注意力越集中；越短，越接近平均。模型可以通过投影矩阵学会调节它。</div></details></li>
+  <li><p>训练一个 12 层的模型，每层是手写注意力，B = 8、H = 12、T = 2048、FP16。光是为反向传播保存的注意力权重要占多少显存？FlashAttention 为什么选择在反向时重新计算？<span class="lvl h">挑战</span></p>
+  <details><summary>查看解答</summary><div>每层的权重是 B × H × T × T 个数：8 × 12 × 2048 × 2048 × 2 字节 = 768 MB；12 层约 9 GB，已经超出很多显卡的全部显存（还没算 softmax 之前的打分和其他激活）。重新计算只需要每个查询保存 m 和 l 两个数（一层 8 × 12 × 2048 个），多花大约一次前向的计算。在 GPU 上，计算通常比读写显存便宜，所以这笔交易非常划算。</div></details></li>
+</ol>
+</section>
+
+<section class="end">
+<h2 id="more">配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/attention_basics.py">attention_basics.py</a> <span class="muted">— 手算注意力、缩放的作用、两种掩码、手写多头注意力、在线 softmax</span></li>
+  <li><a href="代码示例/attention_cost.py">attention_cost.py</a> <span class="muted">— 手写注意力与 SDPA 的时间、显存随序列长度的变化（需要 GPU）</span></li>
+  <li><a href="https://arxiv.org/abs/1706.03762" target="_blank" rel="noopener">Vaswani 等：Attention Is All You Need</a> <span class="muted">— Transformer 论文，缩放点积注意力和多头注意力的出处</span></li>
+  <li><a href="https://arxiv.org/abs/1409.0473" target="_blank" rel="noopener">Bahdanau 等：Neural Machine Translation by Jointly Learning to Align and Translate</a> <span class="muted">— 最早在 RNN 翻译模型里引入注意力</span></li>
+  <li><a href="https://jalammar.github.io/illustrated-transformer/" target="_blank" rel="noopener">Jay Alammar：The Illustrated Transformer</a> <span class="muted">— 图解 Q、K、V 和多头注意力</span></li>
+  <li><a href="https://arxiv.org/abs/2205.14135" target="_blank" rel="noopener">Dao 等：FlashAttention</a> <span class="muted">— 分块计算与在线 softmax</span></li>
+  <li><a href="https://pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html" target="_blank" rel="noopener">PyTorch 文档：scaled_dot_product_attention</a> <span class="muted">— 参数、掩码语义和后端选择</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script src="../assets/pt.js"></script>
+<script>
+const SC = [[-0.1417, 0.2636, 0.1504, -0.0226, 0.2018], [0.5881, -0.8347, -1.8998, -0.8246, -2.3348], [0.4061, 0.0473, -1.8049, -1.2349, -2.3723], [-0.021, 0.3312, 0.4144, 0.0357, 0.3692], [0.3572, 0.1435, -1.6122, -1.1535, -2.152]];
+const SCALE = { d: [4, 16, 64, 256, 1024], std: [2.00, 3.99, 8.00, 15.93, 32.11], raw: [0.426, 0.691, 0.840, 0.921, 0.961], sc: [0.235, 0.247, 0.245, 0.244, 0.247] };
+const COST = { T: [256, 512, 1024, 2048, 4096, 8192, 16384], mat: [1, 4, 16, 64, 256, 1024, 4096],
+  man_ms: [0.13, 0.26, 0.90, 3.68, 17.17, 67.34, null], man_mb: [2.2, 8.5, 33.0, 130.0, 516.0, 2056.0, null],
+  sd_ms: [0.04, 0.10, 0.35, 1.46, 4.59, 19.29, 81.43], sd_mb: [0.2, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0] };
+const Z16 = [-1.526, -0.75, -0.654, -1.609, -0.1, -0.609, -0.98, -1.609, -0.712, 0.304, -0.777, -0.251, -0.222, 1.687, 0.228, 0.468];
+V.ready(function () {
+  const top0 = row => { row.style.borderTop = "0"; row.style.marginTop = "0"; row.style.paddingTop = "0"; return row; };
+  const HALO = { style: "paint-order:stroke;stroke:var(--surface);stroke-width:5px" };
+  const SUB = n => String(n).split("").map(c => "₀₁₂₃₄₅₆₇₈₉"[+c]).join("");
+  const softmax = r => { const f = r.filter(v => v !== null), m = Math.max(...f); const e = r.map(v => v === null ? 0 : Math.exp(v - m)); const s = e.reduce((a, b) => a + b, 0); return e.map(v => v / s); };
+  const KEYS = [[1, 0], [0, 1], [1, 1], [-1, 0]], VALS = [[10, 0], [0, 10], [5, 5], [-10, 0]], KSLOT = [1, 3, 5, 7];
+
+  V.chapterMap("#map", { w: 860, h: 230,
+    groups: [{ x: 8, y: 10, w: 185, h: 210, label: "为什么" }, { x: 205, y: 10, w: 350, h: 210, label: "单头注意力" }, { x: 567, y: 10, w: 285, h: 210, label: "扩展与代价" }],
+    nodes: [
+      { s: 1, x: 100, y: 118, t: "序列建模的难处", w: 160 },
+      { s: 2, x: 290, y: 72, t: "点积", w: 130 },
+      { s: 3, x: 465, y: 72, t: "查询、键与值", w: 150, cls: "accent" },
+      { s: 4, x: 290, y: 168, t: "缩放与 softmax", w: 150 },
+      { s: 5, x: 465, y: 168, t: "掩码", w: 130 },
+      { s: 6, x: 710, y: 72, t: "多头注意力", w: 150, cls: "accent" },
+      { s: 7, x: 710, y: 168, t: "代价与分块", w: 150 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 2, b: 3 }, { a: 3, b: 4 }, { a: 3, b: 5 }, { a: 3, b: 6 }, { a: 6, b: 7 }]
+  });
+
+  /* ---------- 1. 信息传递路径 ---------- */
+  (function () {
+    const host = V.$("#viz-path");
+    const row = top0(V.controls(host));
+    let mode = "rnn";
+    V.seg(row, [["rnn", "RNN：逐个读入"], ["cnn", "卷积：k = 3"], ["att", "自注意力"]], mode, v => { mode = v; draw(); });
+    const svg = V.svg(host, 900, 340), g = V.g(svg), out = V.stepText(host);
+    const TOK = ["小猫", "在", "窗台", "上", "晒", "了", "一", "下午", "太阳", "，", "它", "睡着", "了"];
+    const n = TOK.length, dx = 62, X = i => 84 + i * dx, ty = 300, SRC = 0, DST = 10;
+    function tokens() {
+      TOK.forEach((t, i) => V.box(g, X(i) - 26, ty - 16, 52, 32, { label: t, cls: i === SRC || i === DST ? "accent" : "", labelCls: i === SRC || i === DST ? "b" : "" }));
+      V.text(g, X(SRC), ty + 28, "位置 0", "xs mute"); V.text(g, X(DST), ty + 28, "位置 10", "xs mute");
+    }
+    function draw() {
+      V.clear(g);
+      tokens();
+      if (mode === "rnn") {
+        const hy = 200;
+        V.range(n).forEach(i => {
+          V.arrow(g, X(i), ty - 18, X(i), hy + 18, { cls: "thin" });
+          const on = i <= DST;
+          V.s("circle", { cx: X(i), cy: hy, r: 17, cls: "v-node" + (on ? " hl" : "") }, g);
+          V.text(g, X(i), hy, "h" + SUB(i), "sm mono" + (on ? " b" : ""));
+          if (i > 0) V.arrow(g, X(i - 1) + 18, hy, X(i) - 19, hy, { cls: i <= DST ? "hl" : "" });
+        });
+        V.text(g, X(0) - 30, 30, "状态 hₜ = f(hₜ₋₁, xₜ)：每一步都要等上一步算完", "sm", "start");
+        V.arrow(g, X(0), 82, X(DST), 82, { cls: "acc", label: "前向：“小猫”的信息要经过 10 次状态更新才到“它”", ly: -14 });
+        V.s("line", { x1: X(0), x2: X(0), y1: 76, y2: 88, cls: "v-line acc" }, g);
+        V.arrow(g, X(DST), 136, X(0), 136, { cls: "bad", dash: true, label: "反向：梯度也要一步步穿回这 10 步", ly: -14 });
+        V.s("line", { x1: X(DST), x2: X(DST), y1: 130, y2: 142, cls: "v-line bad" }, g);
+        out.innerHTML = "RNN：从“小猫”到“它”要经过 <b>10 步</b>状态更新，途中信息不断被新内容覆盖；13 个位置只能<b>串行</b>计算。";
+      } else if (mode === "cnn") {
+        const L = DST - SRC, ly = l => ty - 30 - l * 23;
+        V.range(L).forEach(k => {
+          const l = k + 1, lo = DST - (L - l), hi = Math.min(n - 1, DST + (L - l));
+          V.text(g, 14, ly(l), "第 " + l + " 层", "xs mute", "start");
+          V.range(n).forEach(i => {
+            const inCone = i >= lo && i <= hi;
+            V.s("circle", { cx: X(i), cy: ly(l), r: inCone ? 5.5 : 4, cls: inCone ? "v-fill-2" : "", style: inCone ? "" : "fill:var(--border-strong)" }, g);
+          });
+        });
+        // 第 0 层（词元）里在视野内的范围
+        const lo0 = DST - L, hi0 = Math.min(n - 1, DST + L);
+        V.s("path", { d: `M${X(lo0) - 30},${ty - 22} L${X(DST) - 8},${ly(L) - 10} L${X(DST) + 8},${ly(L) - 10} L${X(hi0) + 30},${ty - 22} Z`, style: "fill:var(--orange);fill-opacity:.07;stroke:var(--orange);stroke-opacity:.5;stroke-dasharray:5 4" }, g);
+        V.text(g, X(DST), ly(L) - 20, "第 10 层的“它”", "sm b", "middle", HALO);
+        out.innerHTML = "卷积（k = 3）：每层只把视野向两边各扩大 1 个位置（橙色）。要让“它”的输出包含“小猫”，需要叠 <b>10 层</b>。每层内部可以<b>并行</b>，但距离越远需要的层数越多。";
+      } else {
+        V.range(n).forEach(j => {
+          if (j === DST) return;
+          const x1 = X(DST), x2 = X(j), h = 24 + Math.abs(j - DST) * 17;
+          const on = j === SRC;
+          V.s("path", { d: `M${x1},${ty - 18} C${x1},${ty - 18 - h} ${x2},${ty - 18 - h} ${x2},${ty - 18}`, cls: "v-line" + (on ? " acc" : " thin"), style: on ? "stroke-width:3" : "" }, g);
+        });
+        V.s("path", { d: `M${X(DST) - 12},${ty - 18} C${X(DST) - 22},${ty - 60} ${X(DST) + 22},${ty - 60} ${X(DST) + 12},${ty - 18}`, cls: "v-line thin" }, g);
+        V.text(g, X(SRC) + 30, 90, "“它”和每个位置（包括自己）直接算打分", "sm", "start");
+        out.innerHTML = "自注意力：“它”直接和 13 个位置各算一个打分，再按打分取信息，任意两个位置只隔 <b>1 步</b>。所有打分用一次矩阵乘法<b>并行</b>算出；代价是要算 13 × 13 = 169 个打分。";
+      }
+    }
+    draw();
+  })();
+
+  /* ---------- 2. 点积：拖动查询 ---------- */
+  (function () {
+    const host = V.$("#viz-dot");
+    const row = top0(V.controls(host));
+    let q = [2, 0.5];
+    V.button(row, "复原 q = (2, 0.5)", () => { q = [2, 0.5]; draw(); });
+    const svg = V.svg(host, 900, 340), g = V.g(svg), out = V.stepText(host);
+    svg.style.touchAction = "none";
+    const cx = 185, cy = 170, u = 45, P = (x, y) => [cx + x * u, cy - y * u];
+    const bx0 = 690, bu = 24;
+    function draw() {
+      V.clear(g);
+      for (let k = -3; k <= 3; k++) {
+        V.s("line", { x1: P(k, -3.4)[0], x2: P(k, 3.4)[0], y1: P(0, -3.4)[1], y2: P(0, 3.4)[1], cls: k ? "v-grid" : "v-axis" }, g);
+        V.s("line", { x1: P(-3.4, k)[0], x2: P(3.4, k)[0], y1: P(0, k)[1], y2: P(0, k)[1], cls: k ? "v-grid" : "v-axis" }, g);
+        if (Math.abs(k) > 1) { V.text(g, P(k, 0)[0], cy + 12, k, "xs mute mono"); V.text(g, cx - 10, P(0, k)[1], k, "xs mute mono", "end"); }
+      }
+      KEYS.forEach((k, i) => {
+        const [x, y] = P(k[0], k[1]);
+        V.s("line", { x1: cx, y1: cy, x2: x, y2: y, cls: "v-line v-stroke-" + KSLOT[i], "stroke-width": 2.6 }, g);
+        V.s("circle", { cx: x, cy: y, r: 5, cls: "v-fill-" + KSLOT[i], stroke: "var(--surface)", "stroke-width": 1.5 }, g);
+        const off = [[10, 14], [8, -12], [10, -10], [-6, -12]][i];
+        V.text(g, x + off[0], y + off[1], "k" + SUB(i + 1), "sm b", off[0] < 0 ? "end" : "start", HALO);
+      });
+      const [qx, qy] = P(q[0], q[1]);
+      if (Math.hypot(q[0], q[1]) > 0.01) V.arrow(g, cx, cy, qx, qy, { cls: "hl" });
+      V.s("circle", { cx: qx, cy: qy, r: 9, style: "fill:var(--orange);fill-opacity:.18;stroke:var(--orange);stroke-width:1.5;cursor:grab" }, g);
+      V.text(g, qx + 12, qy - 12, `q = (${q[0]}, ${q[1]})`, "sm b mono", "start", HALO);
+      // 右侧：点积条
+      V.text(g, 430, 24, "点积 q · kᵢ", "sm b", "start");
+      V.s("line", { x1: bx0, x2: bx0, y1: 40, y2: 300, cls: "v-axis" }, g);
+      [-6, -3, 3, 6].forEach(v => { V.s("line", { x1: bx0 + v * bu, x2: bx0 + v * bu, y1: 40, y2: 300, cls: "v-grid" }, g); V.text(g, bx0 + v * bu, 312, v, "xs mute mono"); });
+      V.text(g, bx0, 312, 0, "xs mute mono");
+      const qn = Math.hypot(q[0], q[1]);
+      const dots = KEYS.map(k => k[0] * q[0] + k[1] * q[1]);
+      const best = dots.indexOf(Math.max(...dots));
+      KEYS.forEach((k, i) => {
+        const y = 62 + i * 62, d = dots[i], w = Math.max(-7.5, Math.min(7.5, d)) * bu;
+        V.text(g, 430, y, `k${SUB(i + 1)} = (${k[0]}, ${k[1]})`, "sm mono", "start");
+        const cos = qn > 0.01 ? d / (qn * Math.hypot(k[0], k[1])) : 0;
+        V.text(g, 430, y + 18, qn > 0.01 ? `夹角 ${Math.round(Math.acos(Math.max(-1, Math.min(1, cos))) * 180 / Math.PI)}°` : "q 长度为 0", "xs mute", "start");
+        V.s("rect", { x: Math.min(bx0, bx0 + w), y: y - 11, width: Math.max(1, Math.abs(w)), height: 22, rx: 4, cls: "v-fill-" + KSLOT[i] }, g);
+        V.text(g, w >= 0 ? bx0 + w + 6 : bx0 + w - 6, y, d.toFixed(2), "sm mono" + (i === best ? " b" : ""), w >= 0 ? "start" : "end", HALO);
+      });
+      const neg = KEYS.map((k, i) => i).filter(i => dots[i] < -1e-9).map(i => "k" + SUB(i + 1));
+      out.innerHTML = qn < 0.01 ? "q 是零向量，和谁的点积都是 0。" :
+        `q = (${q[0]}, ${q[1]})，长度 ${qn.toFixed(2)}。点积最大的是 <b>k${SUB(best + 1)}</b>（${dots[best].toFixed(2)}），它和 q 的方向最接近。` +
+        (neg.length ? `和 ${neg.join("、")} 的夹角超过 90°，点积为负。` : "没有哪个键和 q 的夹角超过 90°。");
+    }
+    let drag = false;
+    function at(e) {
+      const pt = svg.createSVGPoint(); pt.x = e.clientX; pt.y = e.clientY;
+      const p = pt.matrixTransform(svg.getScreenCTM().inverse());
+      return [(p.x - cx) / u, (cy - p.y) / u, p.x];
+    }
+    function move(e) {
+      const [x, y] = at(e);
+      const sn = v => Math.max(-3, Math.min(3, Math.round(v * 4) / 4));
+      q = [sn(x), sn(y)]; draw();
+    }
+    svg.addEventListener("pointerdown", e => { if (at(e)[2] > 370) return; drag = true; svg.setPointerCapture(e.pointerId); move(e); });
+    svg.addEventListener("pointermove", e => { if (drag) move(e); });
+    svg.addEventListener("pointerup", () => { drag = false; });
+    draw();
+  })();
+
+  /* ---------- 3. 查询、键与值：分步 ---------- */
+  (function () {
+    const host = V.$("#viz-qkv");
+    const svg = V.svg(host, 900, 320), g = V.g(svg);
+    const q = [2, 0.5], d = 2;
+    const sc = KEYS.map(k => k[0] * q[0] + k[1] * q[1]), ss = sc.map(v => v / Math.sqrt(d)), w = softmax(ss);
+    const o = [0, 1].map(j => VALS.reduce((s, v, i) => s + w[i] * v[j], 0));
+    const f3 = v => (Math.abs(v) < 5e-4 ? 0 : v).toFixed(3);
+    const steps = [
+      { text: "查询 q = (2, 0.5) 和 4 个键值对。普通字典要求查询和某个键完全相同；注意力改为和<b>每个</b>键比较有多像。" },
+      { text: `打分：q 和每个键做点积，得到 ${sc.join("、").replace(/-/g, "−")}。k₃ = (1, 1) 和 q 最像，k₄ = (−1, 0) 方向相反。` },
+      { text: `缩放：除以 √d = √2，得到 ${ss.map(f3).join("、").replace(/-/g, "−")}。（为什么要缩放见第 4 节。）` },
+      { text: `softmax：变成和为 1 的权重 ${w.map(f3).join("、")}。k₃ 拿到一半，k₄ 几乎为 0。` },
+      { text: `加权求和：输出 = ${w.map((x, i) => f3(x) + " × v" + SUB(i + 1)).join(" + ")} = <b>(${o.map(f3).join(", ")})</b>。输出是 4 个值的加权平均，靠近权重最大的 v₃。` }
+    ];
+    const cols = [{ x: 40, t: "键 k" }, { x: 130, t: "值 v" }, { x: 235, t: "q · k" }, { x: 320, t: "÷ √2" }, { x: 405, t: "权重" }];
+    const px0 = 700, py0 = 205, pu = 9.5, PP = (x, y) => [px0 + x * pu, py0 - y * pu];
+    V.stepper(host, { steps, auto: 2200, render(st, i) {
+      V.clear(g);
+      V.text(g, 40, 20, "查询 q = (2, 0.5)", "sm b", "start");
+      cols.forEach((c, k) => { if (k < 2 || k <= i + 1) V.text(g, c.x, 58, c.t, "xs b" + (k === i + 1 && k >= 2 && i < 4 ? " hl" : " mute"), "start"); });
+      KEYS.forEach((k, r) => {
+        const y = 92 + r * 52;
+        V.s("circle", { cx: 30, cy: y, r: 5, cls: "v-fill-" + KSLOT[r] }, g);
+        V.text(g, 40, y, `(${k[0]}, ${k[1]})`, "sm mono", "start");
+        V.text(g, 130, y, `(${VALS[r][0]}, ${VALS[r][1]})`, "sm mono", "start");
+        if (i >= 1) V.text(g, 235, y, sc[r].toFixed(1).replace("-", "−"), "sm mono" + (i === 1 ? " b" : ""), "start");
+        if (i >= 2) V.text(g, 320, y, f3(ss[r]).replace("-", "−"), "sm mono" + (i === 2 ? " b" : ""), "start");
+        if (i >= 3) {
+          V.s("rect", { x: 405, y: y - 10, width: Math.max(1.5, w[r] * 220), height: 20, rx: 4, cls: "v-fill-" + KSLOT[r] }, g);
+          V.text(g, 405 + Math.max(1.5, w[r] * 220) + 6, y, f3(w[r]), "sm mono" + (i === 3 ? " b" : ""), "start");
+        }
+      });
+      // 右侧：值的平面
+      V.text(g, px0, 66, "4 个值所在的平面", "sm b");
+      [-10, -5, 0, 5, 10].forEach(v => { V.s("line", { x1: PP(v, -1.5)[0], x2: PP(v, 11.5)[0], y1: PP(0, -1.5)[1], y2: PP(0, 11.5)[1], cls: v ? "v-grid" : "v-axis" }, g); V.text(g, PP(v, 0)[0], py0 + 26, v, "xs mute mono"); });
+      [0, 5, 10].forEach(v => { V.s("line", { x1: PP(-11.5, v)[0], x2: PP(11.5, v)[0], y1: PP(0, v)[1], y2: PP(0, v)[1], cls: v ? "v-grid" : "v-axis" }, g); if (v) V.text(g, PP(-11.5, v)[0] - 6, PP(0, v)[1], v, "xs mute mono", "end"); });
+      if (i >= 4) VALS.forEach((v, r) => { const a = PP(v[0], v[1]), b = PP(o[0], o[1]); V.s("line", { x1: a[0], y1: a[1], x2: b[0], y2: b[1], cls: "v-line v-stroke-" + KSLOT[r], style: `stroke-width:${1 + w[r] * 6};opacity:${0.25 + w[r] * 0.75}` }, g); });
+      VALS.forEach((v, r) => {
+        const [x, y] = PP(v[0], v[1]);
+        V.s("circle", { cx: x, cy: y, r: i >= 3 ? 4 + w[r] * 10 : 6, cls: "v-fill-" + KSLOT[r], stroke: "var(--surface)", "stroke-width": 2 }, g);
+        V.text(g, x + (r === 3 ? 0 : 0), y - 18, "v" + SUB(r + 1), "sm b", "middle", HALO);
+      });
+      if (i >= 4) {
+        const [x, y] = PP(o[0], o[1]);
+        V.s("rect", { x: x - 7, y: y - 7, width: 14, height: 14, transform: `rotate(45 ${x} ${y})`, style: "fill:var(--orange);stroke:var(--surface);stroke-width:2" }, g);
+        V.text(g, x + 14, y - 14, `输出 (${o[0].toFixed(2)}, ${o[1].toFixed(2)})`, "sm b", "start", HALO);
+      }
+    } });
+  })();
+
+  /* ---------- 3b. 矩阵形式 ---------- */
+  (function () {
+    const host = V.$("#viz-shapes");
+    const row = top0(V.controls(host));
+    let ti = 2;
+    V.slider(row, "第 i 个词元", 0, 4, ti, 1, v => { ti = v; draw(); }, v => "i = " + v);
+    const svg = V.svg(host, 900, 350), g = V.g(svg), out = V.stepText(host);
+    const c = 14;
+    function mat(x, y, r, cc, cls, name, shape) {
+      V.range(r).forEach(i => V.range(cc).forEach(j => V.s("rect", { x: x + j * c, y: y + i * c, width: c - 2, height: c - 2, rx: 2, cls: "v-box " + (cls(i, j) || "") }, g)));
+      V.text(g, x + cc * c / 2, y - 12, name, "sm b");
+      V.text(g, x + cc * c / 2, y + r * c + 12, shape, "xs mute mono");
+      return { x, y, w: cc * c, h: r * c };
+    }
+    function draw() {
+      V.clear(g);
+      const row_ = (i) => i === ti ? "hl" : "";
+      const X_ = mat(20, 140, 5, 8, row_, "X", "5 × 8");
+      const Q = mat(220, 28, 5, 4, row_, "Q = X Wq", "5 × 4");
+      const K = mat(220, 140, 5, 4, () => "info", "K = X Wk", "5 × 4");
+      const Vv = mat(220, 252, 5, 4, () => "info", "V = X Wv", "5 × 4");
+      const S = mat(370, 120, 5, 5, row_, "Q Kᵀ / √d", "5 × 5");
+      const A = mat(550, 120, 5, 5, row_, "权重 A", "5 × 5");
+      const O = mat(715, 120, 5, 4, row_, "输出 = A V", "");
+      V.text(g, O.x + O.w + 8, O.y + O.h / 2, "5 × 4", "xs mute mono", "start");
+      [Q, K, Vv].forEach(m => V.arrow(g, X_.x + X_.w + 4, X_.y + X_.h / 2, m.x - 6, m.y + m.h / 2, { cls: "thin" }));
+      V.arrow(g, Q.x + Q.w + 4, Q.y + Q.h / 2, S.x - 6, S.y + 12, { cls: "thin" });
+      V.arrow(g, K.x + K.w + 4, K.y + K.h / 2, S.x - 6, S.y + S.h - 12, { cls: "thin", label: "转置", ly: 12 });
+      V.arrow(g, S.x + S.w + 4, S.y + S.h / 2, A.x - 6, A.y + A.h / 2, { label: "按行 softmax", ly: -12 });
+      V.arrow(g, A.x + A.w + 4, A.y + A.h / 2, O.x - 6, O.y + O.h / 2, { cls: "thin" });
+      V.arrow(g, Vv.x + Vv.w + 4, Vv.y + Vv.h / 2, O.x + O.w / 2, O.y + O.h + 6, { cls: "thin", curve: -40 });
+      V.text(g, 820, 280, "两次矩阵乘法：\nQ Kᵀ 和 A V", "xs mute", "middle");
+      out.innerHTML = `第 ${ti} 个词元的输出 = 权重矩阵 A 的第 ${ti} 行（它对 5 个词元的权重）× 整个 V。它只用到自己的查询 q${SUB(ti)}，却要用到<b>所有</b>词元的键和值。5 行同时算，就是两次矩阵乘法。`;
+    }
+    draw();
+  })();
+
+  /* ---------- 4. 缩放与 softmax ---------- */
+  (function () {
+    const host = V.$("#viz-softmax");
+    const row = top0(V.controls(host));
+    let di = 3, scaled = false;
+    V.slider(row, "维度", 0, 4, di, 1, v => { di = v; draw(); }, v => "d = " + SCALE.d[v]);
+    V.seg(row, [["raw", "不缩放"], ["sc", "除以 √d"]], "raw", v => { scaled = v === "sc"; draw(); });
+    const svg = V.svg(host, 900, 300), g = V.g(svg), out = V.stepText(host);
+    function draw() {
+      V.clear(g);
+      const d = SCALE.d[di], s = Z16.map(z => scaled ? z : z * Math.sqrt(d)), w = softmax(s), mx = Math.max(...w);
+      const b0 = 40, by = 250, bh = 190, bw = 22, gap = 5;
+      V.text(g, b0, 22, `16 个键的权重：最大 ${mx.toFixed(3)}`, "sm b", "start");
+      [0, 0.5, 1].forEach(v => { V.s("line", { x1: b0, x2: b0 + 16 * (bw + gap), y1: by - v * bh, y2: by - v * bh, cls: "v-grid" }, g); V.text(g, b0 - 6, by - v * bh, v, "xs mute mono", "end"); });
+      w.forEach((v, i) => {
+        const h = Math.max(1.5, v * bh), x = b0 + i * (bw + gap);
+        V.s("rect", { x, y: by - h, width: bw, height: h, rx: 3, cls: v === mx ? "v-fill-2" : "v-fill-1" }, g);
+      });
+      V.s("line", { x1: b0, x2: b0 + 16 * (bw + gap), y1: by - bh / 16, y2: by - bh / 16, cls: "v-line dash" }, g);
+      V.text(g, b0 + 16 * (bw + gap) + 4, by - bh / 16, "1/16", "xs mute", "start");
+      V.text(g, b0 + 8 * (bw + gap), by + 18, `打分 = z × ${scaled ? "1" : "√" + d + " = z × " + Math.sqrt(d)}，标准差约 ${scaled ? 1 : Math.sqrt(d)}`, "xs mute");
+      // 右侧：实测曲线
+      const cx0 = 560, cw = 270, cy0 = 60, ch = 190, fx = k => cx0 + k / 4 * cw, fy = v => cy0 + ch - v * ch;
+      V.text(g, cx0 + cw / 2, 22, "平均最大权重（2000 组随机向量）", "sm b");
+      [0, 0.25, 0.5, 0.75, 1].forEach(v => { V.s("line", { x1: cx0, x2: cx0 + cw, y1: fy(v), y2: fy(v), cls: "v-grid" }, g); V.text(g, cx0 - 6, fy(v), v, "xs mute mono", "end"); });
+      SCALE.d.forEach((dd, k) => V.text(g, fx(k), cy0 + ch + 14, dd, "xs mute mono"));
+      V.text(g, cx0 + cw / 2, cy0 + ch + 32, "维度 d", "xs mute");
+      V.s("line", { x1: fx(di), x2: fx(di), y1: cy0, y2: cy0 + ch, cls: "v-line dash thin" }, g);
+      [["raw", 2, "不缩放"], ["sc", 1, "除以 √d"]].forEach(([k, slot, name]) => {
+        const ys = SCALE[k];
+        V.s("path", { d: ys.map((v, i) => (i ? "L" : "M") + fx(i) + "," + fy(v)).join(" "), cls: "v-line v-stroke-" + slot, "stroke-width": 2.2 }, g);
+        ys.forEach((v, i) => V.s("circle", { cx: fx(i), cy: fy(v), r: i === di ? 5.5 : 3.5, cls: "v-fill-" + slot, stroke: "var(--surface)", "stroke-width": 1.5 }, g));
+        V.text(g, fx(4) + 8, fy(ys[4]), name, "xs b", "start");
+      });
+      out.innerHTML = `d = ${d}，${scaled ? "除以 √d" : "不缩放"}：这组打分里最大的权重是 <b>${mx.toFixed(3)}</b>。实测 2000 组的平均：不缩放 ${SCALE.raw[di].toFixed(3)}，缩放后 ${SCALE.sc[di].toFixed(3)}；点积标准差实测 ${SCALE.std[di].toFixed(2)}，√d = ${Math.sqrt(d)}。`;
+    }
+    draw();
+  })();
+
+  /* ---------- 5. 掩码 ---------- */
+  (function () {
+    const host = V.$("#viz-mask");
+    const row = top0(V.controls(host));
+    let mode = "causal";
+    V.seg(row, [["none", "不加掩码"], ["causal", "因果掩码"], ["pad", "填充掩码"]], mode, v => { mode = v; draw(); });
+    const svg = V.svg(host, 900, 300), g = V.g(svg), out = V.stepText(host);
+    const c = 46;
+    function grid(x0, y0, title, cell) {
+      V.text(g, x0 + 2.5 * c, 18, title, "sm b");
+      V.range(5).forEach(j => V.text(g, x0 + j * c + c / 2, y0 - 12, "x" + SUB(j) + (mode === "pad" && j >= 3 ? " 填充" : ""), "xs" + (mode === "pad" && j >= 3 ? " mute" : ""), "middle"));
+      V.range(5).forEach(i => V.text(g, x0 - 8, y0 + i * c + c / 2, "x" + SUB(i), "xs", "end"));
+      V.range(5).forEach(i => V.range(5).forEach(j => cell(i, j, x0 + j * c, y0 + i * c)));
+      V.text(g, x0 - 34, y0 + 2.5 * c, "查询", "xs mute", "middle", { transform: `rotate(-90 ${x0 - 34} ${y0 + 2.5 * c})` });
+    }
+    function draw() {
+      V.clear(g);
+      const keep = (i, j) => mode === "none" ? true : mode === "causal" ? j <= i : j < 3;
+      const W = SC.map((r, i) => softmax(r.map((v, j) => keep(i, j) ? v : null)));
+      const y0 = 60, mn = -2.4, mxv = 0.6;
+      grid(90, y0, "打分（softmax 之前）", (i, j, x, y) => {
+        if (!keep(i, j)) {
+          V.s("rect", { x: x + 1, y: y + 1, width: c - 2, height: c - 2, rx: 3, style: "fill:var(--border);opacity:.8" }, g);
+          V.text(g, x + c / 2, y + c / 2, "−∞", "xs mute mono");
+        } else {
+          const t = (SC[i][j] - mn) / (mxv - mn);
+          PT.heatCell(g, x + 1, y + 1, c - 2, c - 2, t * 0.75, "--blue").setAttribute("rx", 3);
+          V.text(g, x + c / 2, y + c / 2, SC[i][j].toFixed(2).replace("-", "−"), "xs mono");
+        }
+      });
+      V.text(g, 380, y0 + 2.5 * c - 2, "softmax", "xs b");
+      V.arrow(g, 335, y0 + 2.5 * c + 12, 425, y0 + 2.5 * c + 12, {});
+      grid(470, y0, "权重（softmax 之后）", (i, j, x, y) => {
+        const v = W[i][j];
+        PT.heatCell(g, x + 1, y + 1, c - 2, c - 2, v, "--orange").setAttribute("rx", 3);
+        V.text(g, x + c / 2, y + c / 2, v.toFixed(3), "xs mono" + (v > 0.6 ? " b" : ""), "middle", v > 0.6 ? { style: "fill:#fff" } : {});
+      });
+      V.range(5).forEach(i => V.text(g, 470 + 5 * c + 10, y0 + i * c + c / 2, "和 = 1", "xs mute", "start"));
+      const T = { none: "不加掩码：每个词元都能看到全部 5 个位置，包括它后面的词元。训练语言模型时这样做等于偷看答案。",
+        causal: "因果掩码：第 i 行只保留前 i + 1 个位置。第 0 个词元只能看自己，权重是 <b>1.000</b>；第 4 行能看全部位置，和不加掩码时完全相同（0.445、0.359、0.062、0.098、0.036）。",
+        pad: "填充掩码：x₃、x₄ 是填充，所有查询在这两列的权重都是 0，原来分给它们的权重按比例分给了前 3 列。x₃、x₄ 这两行照样算出了结果，但后面不会被使用。" };
+      out.innerHTML = T[mode];
+    }
+    draw();
+  })();
+
+  /* ---------- 6. 多头的形状 ---------- */
+  (function () {
+    const host = V.$("#viz-heads");
+    const svg = V.svg(host, 900, 300), g = V.g(svg);
+    const c = 12, H1 = "info", H2 = "violet";
+    function mat(x, y, r, cc, cls, name, shape) {
+      V.range(r).forEach(i => V.range(cc).forEach(j => V.s("rect", { x: x + j * c, y: y + i * c, width: c - 2, height: c - 2, rx: 2, cls: "v-box " + (typeof cls === "function" ? cls(i, j) : cls) }, g)));
+      if (name) V.text(g, x + cc * c / 2, y - 10, name, "xs b");
+      if (shape) V.text(g, x + cc * c / 2, y + r * c + 10, shape, "xs mute mono");
+      return { x, y, w: cc * c, h: r * c };
+    }
+    const steps = [
+      { text: "输入 x：1 个序列、5 个词元、每个词元 8 维，形状 <b>(1, 5, 8)</b>。" },
+      { text: "一个线性层 in_proj（权重 24 × 8）一次算出 q、k、v 拼在一起的 (1, 5, 24)，再用 chunk 切成三份，各 <b>(1, 5, 8)</b>。" },
+      { text: "把 8 维拆成 2 个头、每头 4 维：先 view 成 (1, 5, 2, 4)，再 transpose 成 <b>(1, 2, 5, 4)</b>。头被挪到了词元前面，接下来每个头就像批次里一个独立的样本。" },
+      { text: "每个头各自做一次缩放点积注意力：权重 (1, 2, 5, 5)，输出 <b>(1, 2, 5, 4)</b>。两个头用的是不同的 4 维，权重互不相关，可以关注不同的位置。" },
+      { text: "transpose 回 (1, 5, 2, 4)，再 reshape 成 <b>(1, 5, 8)</b>：两个头的结果并排拼在一起。最后的 out_proj（8 × 8 权重 + 8 个偏置）把两个头的信息混合起来。输出形状和输入相同，所以这样的层可以一层层叠起来。" }
+    ];
+    V.stepper(host, { steps, auto: 2400, render(st, i) {
+      V.clear(g);
+      const head = (i, j) => j < 4 ? H1 : H2;
+      const xm = mat(20, 118, 5, 8, "", "x", "(1, 5, 8)");
+      if (i >= 1) {
+        const ys = [30, 118, 206], nm = ["q", "k", "v"];
+        ys.forEach((y, k) => { mat(150, y, 5, 8, i >= 2 ? head : "", nm[k], k === 2 ? "各 (1, 5, 8)" : ""); V.arrow(g, xm.x + xm.w + 4, xm.y + xm.h / 2, 146, y + 30, { cls: "thin" }); });
+        if (i >= 2) ys.forEach((y, k) => {
+          mat(285, y, 5, 4, H1, k === 0 ? "头 1" : "", "");
+          mat(340, y, 5, 4, H2, k === 0 ? "头 2" : "", "");
+          V.text(g, 400, y + 30, nm[k], "xs b", "start");
+          V.arrow(g, 150 + 96 + 2, y + 30, 281, y + 30, { cls: "thin" });
+        });
+        if (i >= 2) V.text(g, 340, 290, "(1, 2, 5, 4)", "xs mute mono");
+      }
+      if (i >= 3) {
+        [[60, H1, "头 1"], [170, H2, "头 2"]].forEach(([y, cl, nm]) => {
+          mat(450, y, 5, 5, "ghost", nm + " 权重", "");
+          mat(560, y, 5, 4, cl, nm + " 输出", "");
+          V.arrow(g, 450 + 60 + 2, y + 30, 556, y + 30, { cls: "thin" });
+        });
+        V.arrow(g, 418, 60, 446, 80, { cls: "thin" }); V.arrow(g, 418, 236, 446, 210, { cls: "thin" });
+        V.text(g, 505, 290, "权重 (1, 2, 5, 5) · 输出 (1, 2, 5, 4)", "xs mute mono");
+      }
+      if (i >= 4) {
+        const cm = mat(660, 118, 5, 8, head, "拼回", "(1, 5, 8)");
+        V.arrow(g, 610, 90, 656, 140, { cls: "thin" }); V.arrow(g, 610, 200, 656, 165, { cls: "thin" });
+        mat(790, 118, 5, 8, "accent", "out_proj 之后", "(1, 5, 8)");
+        V.arrow(g, cm.x + cm.w + 4, cm.y + cm.h / 2, 786, cm.y + cm.h / 2, { cls: "thin" });
+      }
+    } });
+  })();
+
+  /* ---------- 7. 代价 ---------- */
+  (function () {
+    const host = V.$("#viz-cost");
+    const row = top0(V.controls(host));
+    let mode = "ms";
+    V.seg(row, [["ms", "前向时间"], ["mb", "新增显存"]], mode, v => { mode = v; draw(); });
+    const box = V.h("div", {}); host.appendChild(box);
+    const out = V.stepText(host);
+    function draw() {
+      box.innerHTML = "";
+      const isT = mode === "ms";
+      const pts = a => COST.T.map((t, i) => [t, a[i]]).filter(p => p[1] != null);
+      const series = isT
+        ? [{ name: "SDPA", slot: 1, pts: pts(COST.sd_ms), marks: pts(COST.sd_ms) }, { name: "手写", slot: 2, pts: pts(COST.man_ms), marks: pts(COST.man_ms) }]
+        : [{ name: "SDPA", slot: 1, pts: pts(COST.sd_mb), marks: pts(COST.sd_mb) }, { name: "手写", slot: 2, pts: pts(COST.man_mb), marks: pts(COST.man_mb) }, { name: "一个打分矩阵", slot: 7, dash: true, width: 1.8, pts: pts(COST.mat) }];
+      const C = V.chart(box, { w: 860, h: 320, margin: { r: 120 },
+        x: { min: 200, max: 21000, log: true, ticks: COST.T, label: "序列长度 T（对数刻度）", name: "T", fmt: v => v },
+        y: isT ? { min: 0.02, max: 300, log: true, ticks: [0.1, 1, 10, 100], label: "时间 ms（对数）", tipFmt: v => v + " ms" }
+               : { min: 0.1, max: 12000, log: true, ticks: [0.1, 1, 10, 100, 1000, 10000], label: "显存 MB（对数）", tipFmt: v => v + " MB" },
+        series });
+      const x = C.fx(16384);
+      if (isT) {
+        V.text(C.gData, x, C.fy(81.43) - 30, "手写：显存不足", "xs b bad", "middle", HALO);
+        V.text(C.gData, x, C.fy(81.43) - 16, "×", "sm b bad");
+      } else {
+        const y = C.fy(4096);
+        V.s("line", { x1: C.fx(200), x2: C.fx(21000), y1: y, y2: y, cls: "v-line dash bad", style: "stroke-width:1.2" }, C.gData);
+        V.text(C.gData, C.fx(256), y - 10, "显卡总显存 4 GB", "xs bad", "start", HALO);
+      }
+      out.innerHTML = isT
+        ? "两条线的斜率都约为 2：T 每翻一倍，时间约变成 4 倍，计算量都是 T²。SDPA 比手写快 2.5 到 3.7 倍。T = 16384 时手写实现因显存不足直接失败。"
+        : "手写实现的显存始终约是一个打分矩阵（虚线）的 2 倍，和它平行增长（斜率 2）；T = 16384 时一个打分矩阵就有 4 GB，碰到了显卡上限。SDPA 的新增显存只是输出张量本身，斜率 1：T 翻倍，显存翻倍。";
+    }
+    draw();
+  })();
+
+  /* ---------- 7b. 在线 softmax ---------- */
+  (function () {
+    const host = V.$("#viz-online");
+    const svg = V.svg(host, 900, 290), g = V.g(svg);
+    const S5 = [1.0, 3.0, 0.5, 2.0, 4.0, 1.5, 0.0, 2.5], V5 = [1, 2, 3, 4, 5, 6, 7, 8];
+    const ROWS = [["3.0", "0.0000", "1.1353", "2.1353"], ["3.0", "1.0000", "1.5853", "3.8531"], ["4.0", "0.3679", "1.6653", "6.9100"], ["4.0", "1.0000", "1.9067", "8.8232"]];
+    const steps = [
+      { text: "开始时 m = −∞，l = 0，acc = 0。8 个打分分成 4 块，每次只读入一块（2 个打分和对应的 2 个值）。" },
+      { text: "块 1：最大值从 −∞ 变成 3.0。旧的 l、acc 都是 0，乘以修正系数也还是 0。l = e<sup>1−3</sup> + e<sup>3−3</sup> = 1.1353，acc = e<sup>−2</sup> × 1 + 1 × 2 = 2.1353。" },
+      { text: "块 2：本块最大 2.0，没超过 3.0，修正系数 1。直接累加：l = 1.5853，acc = 3.8531。" },
+      { text: "块 3：出现了更大的 4.0。之前的 l 和 acc 都是以 e<sup>3</sup> 为基准算的，要乘以 e<sup>3−4</sup> = 0.3679 换算到新基准，再加上本块。l = 1.6653，acc = 6.9100。" },
+      { text: "块 4：本块最大 2.5，修正系数 1。l = 1.9067，acc = 8.8232。" },
+      { text: "结束：输出 = acc / l = 8.8232 / 1.9067 = <b>4.6274</b>，和一次算完整行的 softmax 加权和完全相同。整个过程只需要存 m、l、acc 三个数。" }
+    ];
+    V.stepper(host, { steps, auto: 2200, render(st, i) {
+      V.clear(g);
+      const x0 = 110, cw = 64, gp = 8, cur = i >= 1 && i <= 4 ? i - 1 : -1;
+      V.text(g, x0 - 12, 44, "打分 s", "xs b", "end"); V.text(g, x0 - 12, 92, "值 v", "xs b", "end");
+      S5.forEach((s, k) => {
+        const b = Math.floor(k / 2), x = x0 + k * (cw + gp) + b * 14;
+        const cls = b === cur ? "hl" : (i >= 1 && b < (i >= 5 ? 4 : cur)) || i >= 5 ? "ok" : "ghost";
+        V.rect(g, x, 24, cw, 38, cls, 5); V.text(g, x + cw / 2, 43, s.toFixed(1), "sm mono b");
+        V.rect(g, x, 74, cw, 36, b === cur ? "hl" : "", 5); V.text(g, x + cw / 2, 92, V5[k], "sm mono");
+        if (k % 2 === 0) V.text(g, x + cw + gp / 2, 126, "块 " + (b + 1), "xs mute");
+      });
+      // 表格
+      const tx = [110, 200, 290, 400, 510], hy = 160;
+      ["", "m", "修正系数", "l", "acc"].forEach((h, k) => V.text(g, tx[k], hy, h, "xs b mute", "start"));
+      V.text(g, tx[0], hy + 24, "开始", "xs", "start");
+      ["−∞", "", "0", "0"].forEach((v, k) => V.text(g, tx[k + 1], hy + 24, v, "sm mono", "start"));
+      ROWS.forEach((r, k) => {
+        if (i < k + 1) return;
+        const y = hy + 24 + (k + 1) * 20, on = k === cur;
+        V.text(g, tx[0], y, "块 " + (k + 1), "xs" + (on ? " b" : ""), "start");
+        r.forEach((v, kk) => V.text(g, tx[kk + 1], y, v, "sm mono" + (on ? " b" : "") + (kk === 1 && v !== "1.0000" && on ? " hl" : ""), "start"));
+      });
+      // 右侧：结果
+      V.rect(g, 650, 150, 220, 110, i >= 5 ? "ok" : "ghost", 8);
+      V.text(g, 760, 172, "acc / l", "sm b");
+      V.text(g, 760, 200, i >= 5 ? "8.8232 / 1.9067 = 4.6274" : "（算完 4 块才知道）", i >= 5 ? "sm mono b" : "xs mute");
+      V.text(g, 760, 232, i >= 5 ? "一次算完整行：4.6274" : "", "xs mute");
+    } });
+  })();
+});
+</script>
+</body>
+</html>

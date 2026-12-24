@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>部署与运维 · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="06">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">课程 06 · 上线</p>
+  <h1>部署与运维</h1>
+  <p class="lead">模型在自己的电脑上跑通，只是走完了一半。另一半是让它在别人的机器上、在真实的流量下一直正常工作：换一台机器就报错，多半是环境没有交代清楚；新版本一上线就出问题，要能马上退回去；服务在半夜变慢了，要有办法比用户先发现，还要知道慢在哪里。这门课把这三件事都在本机真的做一遍：从零写依赖解析器和分层镜像，在本机启动多个服务进程、一边发请求一边用四种办法换版本，最后给一个真实的小服务加上日志、指标和追踪，压测它，让它过载，看它怎样崩溃、怎样保护它、怎样设计告警。页面上的每个数字都来自脚本的真实运行。</p>
+</header>
+
+<h2 id="map">课程地图</h2>
+<p>三章是一个版本上线的顺序：先把它打包成一份在哪里都能运行、内容可以校验的制品；再把这份制品安全地换上线，出了问题能马上退回；上线以后靠观测发现问题，靠容量规划和过载保护让它扛住压力。第 2 章的部署流水线接着 <a href="../02-Git与协作/index.html">Git 与协作</a>里的自动测试；第 3 章的错误预算和复盘，会在<a href="../07-项目实践/index.html">项目实践</a>里用到。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">从一份代码到一个扛得住的服务</p>
+  <p class="viz-hint">点击方框进入对应章节；虚线框是相关的其他课程。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="build">从零写的小工具</h2>
+<p>pip 的依赖解析、Docker 的镜像构建、Kubernetes 的滚动发布、Prometheus 和 OpenTelemetry 的观测都是庞大的系统。这里每一个都只写几十到两百行，只用 Python 标准库和 NumPy：功能少得多，但原理一样，而且每一个都有办法确认它做对了。</p>
+<table>
+  <thead><tr><th>程序</th><th>章</th><th>做什么</th><th>怎样确认它是对的</th></tr></thead>
+  <tbody>
+    <tr><td><a href="代码示例/resolver.py">resolver.py</a></td><td>1</td><td>依赖解析：贪心地选版本，和回溯搜索；生成带哈希的锁文件</td><td>贪心的做法留下两处冲突；回溯搜索试了 6 个版本，找到满足全部约束的组合。需求本身矛盾时，它指出是哪两条约束不能同时满足</td></tr>
+    <tr><td><a href="代码示例/mini_image.py">mini_image.py</a></td><td>1</td><td>分层镜像：每条指令一层，按内容算编号，相同的层只存一份，按缓存键跳过没变的步骤</td><td>换一个全新的仓库，用同样的输入构建，得到同一个镜像编号 bcb7e91cab24；指令顺序对了，改一行代码重新构建只要 0.03 秒</td></tr>
+    <tr><td><a href="代码示例/canary_stats.py">canary_stats.py</a></td><td>2</td><td>金丝雀要看多少请求；边看边检验的误报；序贯检验（SPRT）</td><td>新旧版本其实一样时，只在最后检验一次，误报 5.1%，和设定的 5% 一致；每分钟都检验，误报升到 31.6%</td></tr>
+    <tr><td><a href="代码示例/app.py">app.py</a>、<a href="代码示例/deploy_demo.py">deploy_demo.py</a></td><td>2</td><td>真的启动多个服务进程，一个按权重分流的负载均衡器，四种发布方式</td><td>每个请求都记下由哪个版本回答、成功还是失败；先摘流量再停的滚动发布、蓝绿发布都是 0 失败，直接停掉的滚动发布失败 63 个</td></tr>
+    <tr><td><a href="代码示例/obs.py">obs.py</a></td><td>3</td><td>结构化日志、计数器、直方图、追踪器：三种观测信号用同一个追踪编号串起来</td><td>用它排查一个真实的慢请求问题，追踪直接指向正则校验那一步；按倍数分桶的直方图估出的分位数，和逐个请求算的真实值相差不到 1%</td></tr>
+    <tr><td><a href="代码示例/queue_lab.py">queue_lab.py</a></td><td>3</td><td>一个真的线程池服务：开环发请求，可选限制队列长度、丢掉超时的请求、后进先出</td><td>实测的延迟和 M/M/c 排队公式比较：负载 50% 时，中位数 8.3 对 8.0 毫秒，p99 50.0 对 48.3 毫秒，到 85% 仍然大致吻合</td></tr>
+  </tbody>
+</table>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>会写 Python，用过命令行和 Git：<a href="../01-命令行与Linux/index.html">命令行与 Linux</a>讲了进程、端口和文件系统，<a href="../02-Git与协作/index.html">Git 与协作</a>讲了自动测试和持续集成。第 3 章的排队论和统计从头讲起，不需要学过。不需要会 Docker 或 Kubernetes，这里从原理讲起。</p></div>
+  <div><h4>学习环境</h4><p>Python 3.12、NumPy 2.2，第 1 章读的是本机的 PyTorch 2.7 环境。所有服务都在本机启动，用 127.0.0.1 上的几个端口（8101 起），不用联网，也不用装 Docker。演示脚本产生的文件都放在临时目录里，运行完会删掉。</p></div>
+  <div><h4>学习方法</h4><p>按顺序学。计时类的脚本（发布、延迟、负载、过载）要在空闲的机器上运行；换一台机器，具体的毫秒数会不同，但形状和结论不变。读完一节，试着改一个参数再运行：滚动发布不摘流量、金丝雀把门槛调低、服务换成 8 个线程、重试去掉预算，看结果怎样变。</p></div>
+</div>
+
+<h2 id="code">配套代码</h2>
+<p>都在本课程的 <a href="代码示例/">代码示例/</a> 目录下，用 <code>python 文件名.py</code> 运行。演示脚本可以多给一个文件名，把结果存成 JSON 给网页画图用，不给也能正常运行。没有写时间的脚本，各要几秒到半分钟。</p>
+<table>
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="代码示例/deps_demo.py">deps_demo.py</a></td><td>1</td><td>本机环境的依赖树、有条件的依赖、每个包占多大</td></tr>
+    <tr><td><a href="代码示例/resolver.py">resolver.py</a>、<a href="代码示例/resolve_demo.py">resolve_demo.py</a></td><td>1</td><td>依赖解析器；贪心与回溯、不同日子安装、锁文件、无解的情况</td></tr>
+    <tr><td><a href="代码示例/mini_image.py">mini_image.py</a>、<a href="代码示例/image_demo.py">image_demo.py</a></td><td>1</td><td>分层镜像；构建、运行、指令顺序与缓存、删掉的文件还在层里、换一台机器重建</td></tr>
+    <tr><td><a href="代码示例/config_demo.py">config_demo.py</a></td><td>1</td><td>配置的几层来源、启动时校验、密钥不进代码和日志</td></tr>
+    <tr><td><a href="代码示例/artifact_demo.py">artifact_demo.py</a></td><td>1</td><td>可复现的打包、清单与校验、在干净的进程里加载</td></tr>
+    <tr><td><a href="代码示例/app.py">app.py</a></td><td>2</td><td>一个很小的推理服务：启动时“加载模型”，就绪检查，可以注入错误</td></tr>
+    <tr><td><a href="代码示例/deploy_demo.py">deploy_demo.py</a></td><td>2</td><td>停机、滚动（两种）、蓝绿、金丝雀（两种），每种都真的跑一遍（约 1 分钟）</td></tr>
+    <tr><td><a href="代码示例/canary_stats.py">canary_stats.py</a></td><td>2</td><td>样本量、偷看的代价、序贯检验</td></tr>
+    <tr><td><a href="代码示例/flags_demo.py">flags_demo.py</a></td><td>2</td><td>特性开关：按哈希分桶放量、同一个用户看到的要一致、两个实验互不干扰</td></tr>
+    <tr><td><a href="代码示例/compat_demo.py">compat_demo.py</a></td><td>2</td><td>新旧版本同时在线：数据库的扩展-收缩、接口的兼容</td></tr>
+    <tr><td><a href="代码示例/rollback_demo.py">rollback_demo.py</a></td><td>2</td><td>版本目录和原子切换、读的时候切换会怎样、回滚要多快、留几个版本</td></tr>
+    <tr><td><a href="代码示例/obs.py">obs.py</a>、<a href="代码示例/service_demo.py">service_demo.py</a></td><td>3</td><td>三种观测信号；用它们排查慢请求、观测的代价、标签的基数</td></tr>
+    <tr><td><a href="代码示例/latency_demo.py">latency_demo.py</a></td><td>3</td><td>长尾、分位数不能平均、扇出、直方图的误差、对冲请求（约 2 分钟）</td></tr>
+    <tr><td><a href="代码示例/slo_demo.py">slo_demo.py</a></td><td>3</td><td>几个 9、错误预算、燃烧率、五条告警规则的比较</td></tr>
+    <tr><td><a href="代码示例/queue_lab.py">queue_lab.py</a>、<a href="代码示例/load_demo.py">load_demo.py</a></td><td>3</td><td>线程池服务；负载与延迟、耗时的波动、超过容量、协调遗漏（约 3 分钟）</td></tr>
+    <tr><td><a href="代码示例/overload_demo.py">overload_demo.py</a></td><td>3</td><td>五种过载保护、重试风暴（约 3 分钟）</td></tr>
+  </tbody>
+</table>
+
+<h2 id="extras">学完之后</h2>
+<p>学完这门课，你应该能：说清一个项目依赖了什么，用锁文件和带哈希的制品让环境可复现；理解镜像分层和构建缓存，写出构建快、体积小的镜像；按风险选择发布方式，知道金丝雀要看多少请求、为什么不能边看边检验；用特性开关和扩展-收缩让新旧版本安全地同时在线，几秒钟内回滚；给服务加上日志、指标和追踪，用分位数看延迟，用 SLO 和错误预算定义“够好”；估算容量，知道负载接近容量时延迟为什么急剧上升，用限流、丢弃和带退避的重试保护服务；按燃烧率设计告警，写一份对事不对人的复盘。</p>
+<p>接下来是<a href="../07-项目实践/index.html">项目实践</a>：把前六门课用在同一个项目上，从一个 30 行的脚本开始，一步一步加上数据版本、测试、实验记录、服务和监控。</p>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ch = n => "chapter-0" + n + ".html";
+  V.diagram("#course-map", { w: 880, h: 300,
+    nodes: [
+      { id: "git", x: 90, y: 70, w: 150, h: 60, label: "02 Git 与协作", sub: "自动测试 · 持续集成", cls: "ghost", href: "../02-Git与协作/index.html" },
+      { id: "sc", x: 90, y: 238, w: 150, h: 60, label: "05 训练规模化", sub: "检查点 · 指纹", cls: "ghost", href: "../05-训练规模化/index.html" },
+      { id: "c1", x: 330, y: 238, w: 230, h: 66, label: "1 打包与环境", sub: "依赖 · 锁文件 · 镜像 · 制品", href: ch(1), cls: "accent" },
+      { id: "c2", x: 330, y: 70, w: 230, h: 66, label: "2 发布与回滚", sub: "滚动 · 蓝绿 · 金丝雀 · 开关", href: ch(2), cls: "accent" },
+      { id: "c3", x: 600, y: 154, w: 230, h: 66, label: "3 可观测性与可靠性", sub: "分位数 · SLO · 排队 · 过载 · 告警", href: ch(3), cls: "accent" },
+      { id: "pj", x: 810, y: 246, w: 120, h: 54, label: "07 项目实践", sub: "完整的系统", cls: "ghost", href: "../07-项目实践/index.html" }
+    ],
+    edges: [
+      { a: "git", b: "c2", dash: true }, { a: "sc", b: "c1", dash: true },
+      { a: "c1", b: "c2", label: "一份制品" },
+      { a: "c2", b: "c3", label: "上线以后", lx: 20, ly: -6 },
+      { a: "c1", b: "c3", label: "同一个服务", lx: 30, ly: 16 },
+      { a: "c3", b: "pj", dash: true }
+    ]
+  });
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>训练规模化 · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+</head>
+<body data-page="course" data-course="05">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">课程 05 · 规模</p>
+  <h1>训练规模化</h1>
+  <p class="lead">在自己的电脑上训练一个模型，想跑就跑，跑坏了重来。到了几十人共用几百张 GPU、一次训练要几千张卡跑几个星期的规模，三个新问题变得躲不开：作业要排队，怎样排才不浪费卡；机器一定会坏，坏了怎样从断点接着跑，而且结果和没坏过一模一样；算力很贵，没法先试几种大小再挑，模型该做多大、数据该用多少。这门课在一台 CPU 机器上把这三件事都真的做一遍：从零写一个集群调度模拟器，把一个真实的训练作业杀掉再续训，最后训练 120 个小语言模型，自己拟合出规模定律，再用它预测没训练过的规模。页面上的每个数字都来自脚本的真实运行。</p>
+</header>
+
+<h2 id="map">课程地图</h2>
+<p>第 1、2 章用的是 <a href="../../02-PyTorch入门到进阶/index.html">PyTorch 入门到进阶</a>里 FashionMNIST 上的小网络，把它包装成一个可以排队、被杀掉、再续训的“作业”；第 3 章用那门课第 4 阶段的 GPT，缩小成字节级的版本，在本站自己的课件和代码上训练。三章的顺序是规模带来的三个问题：先能跑上（调度），再能跑完（容错），最后跑得值（预算）。</p>
+<div class="viz" id="course-map">
+  <p class="viz-title">从一个作业到一笔预算</p>
+  <p class="viz-hint">点击方框进入对应章节；虚线框是相关的其他课程。</p>
+</div>
+
+<h2 id="chapters">章节</h2>
+<div class="chapter-cards" id="chapter-cards"></div>
+
+<h2 id="build">从零写的小工具</h2>
+<p>真实的集群调度器（Slurm、Kubernetes 的调度器）、分布式检查点（PyTorch DCP）、规模定律的拟合工具都很庞大。这里每一个都只写几十到两百行，只用 Python 标准库、NumPy 和 PyTorch：功能少得多，但原理一样，而且每一个都有办法确认它做对了。</p>
+<table>
+  <thead><tr><th>程序</th><th>章</th><th>做什么</th><th>怎样确认它是对的</th></tr></thead>
+  <tbody>
+    <tr><td><a href="代码示例/cluster.py">cluster.py</a></td><td>1</td><td>GPU 集群调度的离散事件模拟：节点和卡、放置规则、先来先服务、贪心、回填三种策略</td><td>只有单卡作业时，排队论有精确公式（Erlang C）。8 张卡、负载 80% 时，公式给出平均等待 0.286 个作业时长，模拟 20 万个作业得到 0.291</td></tr>
+    <tr><td><a href="代码示例/train_job.py">train_job.py</a>、<a href="代码示例/job_life.py">job_life.py</a></td><td>1、2</td><td>一个真实的训练作业，每到一个阶段报告时刻；可以定期存检查点、从检查点接着跑</td><td>跑到第 1050 步把进程杀掉，再从第 900 步的检查点续训，最后的权重指纹 0ed62ddd5d4f 和不中断的完全相同</td></tr>
+    <tr><td><a href="代码示例/resume_demo.py">resume_demo.py</a></td><td>2</td><td>检查点里从“只存权重”开始一样一样往里加，看续训和不中断差多少</td><td>前四种都和对照不同；加上随机数状态以后，最大差是 0，逐位相同</td></tr>
+    <tr><td><a href="代码示例/elastic_demo.py">elastic_demo.py</a></td><td>2</td><td>在一个进程里模拟数据并行的几个工人；有人掉线时怎样重新分配剩下的数据</td><td>2 到 8 个工人算出的梯度和一个人算全部的相比，最大差约 10<sup>−8</sup>，只是浮点舍入；按全局进度重新分配，没有样本用两次，也没有漏掉的</td></tr>
+    <tr><td><a href="代码示例/tinylm.py">tinylm.py</a>、<a href="代码示例/runs.py">runs.py</a>、<a href="代码示例/fit.py">fit.py</a></td><td>3</td><td>字节级小 GPT；多进程跑一批训练并缓存结果；从零写的幂律和抛物线拟合</td><td>只用前 4 个算力预算拟合，预测第 5 个（10<sup>13</sup> 次运算）的最优模型有 171,768 个参数、损失 1.290；真的训练出来是 170,180 个参数、损失 1.321</td></tr>
+  </tbody>
+</table>
+
+<h2 id="before">开始之前</h2>
+<div class="compare">
+  <div><h4>需要的基础</h4><p>会写 PyTorch 的训练循环，知道优化器和学习率调度是什么：<a href="../../02-PyTorch入门到进阶/index.html">PyTorch 入门到进阶</a>的前三个阶段就够；第 3 章用到的 Transformer 在那门课的第 4 阶段。学过<a href="../04-实验管理与评测/index.html">实验管理与评测</a>更好：那里量过训练的随机性，这里会看到“多跑几次”在大规模上有多贵。排队论从头讲起，不需要学过。</p></div>
+  <div><h4>学习环境</h4><p>Python 3.12、NumPy 2.2、PyTorch 2.7（只用 CPU）。FashionMNIST 用的是 PyTorch 入门到进阶已经下载好的原始文件；第 3 章的语料第一次运行时生成快照 data/corpus.txt.gz（2.7 MB），之后都读快照，不用联网。第 3 章的训练结果缓存在 runs/ 目录里，再运行时直接读出，不会重新训练。</p></div>
+  <div><h4>学习方法</h4><p>按顺序学。计时类的脚本（job_life、mfu_demo、save_speed）要在空闲的机器上运行；换一台机器，时间会不同，但比例和结论不变。读完一节，试着改一个参数再运行：集群换成 64 张卡、检查点少存一样、规模定律少用一个预算来拟合，看结论怎样变。</p></div>
+</div>
+
+<h2 id="code">配套代码</h2>
+<p>都在本课程的 <a href="代码示例/">代码示例/</a> 目录下，用 <code>python 文件名.py</code> 运行。演示脚本可以多给一个文件名，把结果存成 JSON 给网页画图用，不给也能正常运行。没有写时间的脚本，各要几秒到几分钟。</p>
+<table>
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="代码示例/train_job.py">train_job.py</a></td><td>1、2</td><td>训练作业本身：FashionMNIST 上的小网络，可选存哪些东西进检查点</td></tr>
+    <tr><td><a href="代码示例/job_life.py">job_life.py</a></td><td>1</td><td>启动作业、记下每个阶段的时刻；杀掉再续训；有效训练时间占比（约 30 秒）</td></tr>
+    <tr><td><a href="代码示例/cluster.py">cluster.py</a></td><td>1</td><td>从零写的集群调度模拟器</td></tr>
+    <tr><td><a href="代码示例/sched_demo.py">sched_demo.py</a></td><td>1</td><td>三种调度策略、模拟和 Erlang C 公式比较、时长的波动、1 到 32 卡的作业组合</td></tr>
+    <tr><td><a href="代码示例/mfu_demo.py">mfu_demo.py</a></td><td>1</td><td>这台机器的峰值算力，小 GPT 训练时的算力利用率，宽度和批量的影响</td></tr>
+    <tr><td><a href="代码示例/budget_demo.py">budget_demo.py</a></td><td>1</td><td>C ≈ 6ND：用 Llama 2 公布的 GPU 小时检验，再估算几个例子</td></tr>
+    <tr><td><a href="代码示例/failures_demo.py">failures_demo.py</a></td><td>2</td><td>按 Llama 3 公布的故障率算：卡越多，多久中断一次；检查点多久存一次最省</td></tr>
+    <tr><td><a href="代码示例/resume_demo.py">resume_demo.py</a></td><td>2</td><td>检查点里少存一样东西，续训会怎样；换了线程数会怎样</td></tr>
+    <tr><td><a href="代码示例/save_speed.py">save_speed.py</a></td><td>2</td><td>643 MB 的检查点：同步存、异步存、分片存，训练各要停多久</td></tr>
+    <tr><td><a href="代码示例/elastic_demo.py">elastic_demo.py</a></td><td>2</td><td>弹性训练：工人数不影响梯度、掉线后重新分配数据、三种继续训练的做法</td></tr>
+    <tr><td><a href="代码示例/corpus.py">corpus.py</a></td><td>3</td><td>语料：本站课件、代码和 Python 标准库，按字节切成词元</td></tr>
+    <tr><td><a href="代码示例/tinylm.py">tinylm.py</a></td><td>3</td><td>字节级小 GPT，“给定参数量和词元数训练一次”</td></tr>
+    <tr><td><a href="代码示例/runs.py">runs.py</a>、<a href="代码示例/fit.py">fit.py</a></td><td>3</td><td>多进程跑一批训练、结果缓存；幂律和抛物线拟合</td></tr>
+    <tr><td><a href="代码示例/lr_width.py">lr_width.py</a></td><td>3</td><td>五种宽度 × 九个学习率：最好的学习率怎样随宽度变（约 15 分钟）</td></tr>
+    <tr><td><a href="代码示例/scaling_demo.py">scaling_demo.py</a></td><td>3</td><td>固定一个量改另一个、IsoFLOP 曲线、拟合最优的 N 和 D、预测更大的预算（约一个半小时）</td></tr>
+  </tbody>
+</table>
+
+<h2 id="extras">学完之后</h2>
+<p>学完这门课，你应该能：说清一个训练作业的时间花在了哪里，估算固定开销和重启的代价；理解调度策略、放置规则和负载怎样决定排队时间，知道回填为什么能同时提高利用率和缩短等待；算出算力利用率，用 C ≈ 6ND 估算一次训练要多少 GPU 小时；按故障率决定检查点多久存一次，知道检查点要存哪些东西才能续训得分毫不差；用一组小实验拟合规模定律，判断外推能信几分，在训练之前先做预算。</p>
+<p>接下来是<a href="../06-部署与运维/index.html">部署与运维</a>：模型训练好了，怎样把它打包、发布成一个服务，上线以后怎样看住它。这门课的检查点、指纹和预算的思路，在<a href="../07-项目实践/index.html">项目实践</a>里还会用到。</p>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const ch = n => "chapter-0" + n + ".html";
+  V.diagram("#course-map", { w: 880, h: 300,
+    nodes: [
+      { id: "pt", x: 90, y: 70, w: 150, h: 60, label: "PyTorch 入门", sub: "训练循环 · GPT", cls: "ghost", href: "../../02-PyTorch入门到进阶/index.html" },
+      { id: "ex", x: 90, y: 238, w: 150, h: 60, label: "04 实验管理", sub: "随机性 · 多次运行", cls: "ghost", href: "../04-实验管理与评测/index.html" },
+      { id: "c1", x: 330, y: 70, w: 230, h: 66, label: "1 作业、集群与调度", sub: "作业的一生 · 排队 · 回填 · MFU", href: ch(1), cls: "accent" },
+      { id: "c2", x: 330, y: 238, w: 230, h: 66, label: "2 容错与断点续训", sub: "故障率 · 检查点 · 分毫不差", href: ch(2), cls: "accent" },
+      { id: "c3", x: 600, y: 154, w: 230, h: 66, label: "3 规模定律与预算", sub: "幂律 · IsoFLOP · 外推 · 预算", href: ch(3), cls: "accent" },
+      { id: "dp", x: 810, y: 62, w: 120, h: 54, label: "06 部署与运维", sub: "打包 · 发布", cls: "ghost", href: "../06-部署与运维/index.html" },
+      { id: "pj", x: 810, y: 246, w: 120, h: 54, label: "07 项目实践", sub: "完整的系统", cls: "ghost", href: "../07-项目实践/index.html" }
+    ],
+    edges: [
+      { a: "pt", b: "c1", dash: true }, { a: "ex", b: "c2", dash: true },
+      { a: "c1", b: "c2", label: "作业会被打断" },
+      { a: "c1", b: "c3", label: "GPU 小时", lx: 20, ly: -6 },
+      { a: "c2", b: "c3", label: "跑得完", lx: 30, ly: 16 },
+      { a: "c3", b: "dp", dash: true }, { a: "c3", b: "pj", dash: true }
+    ]
+  });
+});
+</script>
+</body>
+</html>

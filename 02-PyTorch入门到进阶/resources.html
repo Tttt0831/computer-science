@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>环境与资源 · PyTorch 入门到进阶</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="assets/cs.css">
+<style>.main table:not(.books) td:first-child { white-space: nowrap; } .main table.books { table-layout: fixed; } .main table.books th { white-space: normal; } .books td { font-size: 14px; } .books td:first-child { width: 17%; } .main h3 a { color: inherit; }</style>
+</head>
+<body data-page="ref">
+<main class="main" id="main">
+
+<header class="page-hero">
+  <p class="eyebrow">PyTorch 入门到进阶 · 环境与资源</p>
+  <h1>环境、代码与参考资料</h1>
+  <p class="lead">这一页集中放三类东西：怎样把每章的代码跑起来（环境、数据、阶段之间传递的文件），全部 69 个配套脚本的一览，以及和每个阶段对应的官方文档、教材、公开课和论文。</p>
+</header>
+
+<section class="sec">
+<h2 id="env">课程环境</h2>
+<div class="key">站点根目录下的 <code>.venv-pytorch</code> 是装好的课程环境。全部脚本只依赖 PyTorch、torchvision 和 NumPy，其余都是 Python 标准库。需要联网的只有两处：第一次下载 FashionMNIST（约 80 MB），阶段 03 迁移学习第一次下载 ResNet-18 的预训练权重（约 45 MB）。</div>
+<table>
+  <thead><tr><th>组件</th><th>版本</th><th>说明</th></tr></thead>
+  <tbody>
+    <tr><td>Python</td><td>3.12.10</td><td>—</td></tr>
+    <tr><td>PyTorch</td><td>2.7.1+cu118</td><td>带 CUDA 11.8 的版本；没有 NVIDIA 显卡时会自动用 CPU</td></tr>
+    <tr><td>torchvision</td><td>0.22.1+cu118</td><td>FashionMNIST 数据集、图像变换、预训练的 ResNet-18</td></tr>
+    <tr><td>NumPy</td><td>2.2.6</td><td>张量和数组互相转换；阶段 03 设随机种子时也要设它的</td></tr>
+    <tr><td>显卡</td><td>RTX 3050 笔记本 4 GB</td><td>阶段 05、06 里的用时和显存数字都来自这块卡</td></tr>
+  </tbody>
+</table>
+<p>在 PowerShell 里激活环境、运行一个脚本：</p>
+<pre data-lang="sh" data-title="PowerShell">&amp; ".\.venv-pytorch\Scripts\Activate.ps1"
+cd "02-PyTorch入门到进阶\01-张量与自动微分\代码示例"
+python fit_line_by_hand.py</pre>
+<p>在别的机器上自己装：有 NVIDIA 显卡时装 CUDA 11.8 的版本，没有时装 CPU 版本。想和书里的环境完全一致，在 torch、torchvision 后面分别加上 <code>==2.7.1</code>、<code>==0.22.1</code>。</p>
+<pre data-lang="sh" data-title="自己安装"># 有 NVIDIA 显卡
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu118
+# 没有显卡
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+pip install numpy</pre>
+<div class="note" data-label="哪些地方需要 GPU">阶段 01 到 04 的全部脚本都能在 CPU 上运行，有 GPU 时快一些。阶段 05 第 1、2 章，阶段 06 第 3 章，以及阶段 06 前两章里测 GPU 用时和显存的部分，需要一块 NVIDIA 显卡。阶段 05 第 3 章的多卡实验用几个 CPU 进程模拟，一张卡也没有也能跑。</div>
+</section>
+
+<section class="sec">
+<h2 id="data">数据与阶段之间传递的文件</h2>
+<p>大部分脚本自己生成数据，或者只用 FashionMNIST。有两个文件是在前面的阶段生成、后面的阶段接着用的：阶段 04 的语料快照和训练好的小 GPT。所以<b>先运行阶段 04 的 train_gpt.py</b>，再运行阶段 06 第 2、3 章的脚本。</p>
+<div class="viz" id="viz-files">
+  <p class="viz-title">谁生成、谁使用</p>
+  <p class="viz-hint">方框是文件，箭头从生成它的地方指向使用它的阶段。点击阶段进入对应的阶段页。</p>
+</div>
+<table>
+  <thead><tr><th>文件</th><th>怎样得到</th><th>谁在用</th></tr></thead>
+  <tbody>
+    <tr><td>data/FashionMNIST/</td><td>torchvision 第一次运行时自动下载，约 80 MB</td><td>阶段 03 的大部分脚本，阶段 04 第 1 章，阶段 05 dataloader_bench.py，阶段 06 第 1、2 章</td></tr>
+    <tr><td>data/course_text.txt</td><td>阶段 04 的 corpus.py 从本站计算机科学基础和本课程阶段 01–03 的章节页里取出正文，第一次运行时存成快照，约 40 万字节</td><td>阶段 04 第 3 章、阶段 05 的小 GPT 都用它训练</td></tr>
+    <tr><td>04-…/代码示例/tiny_gpt.pt</td><td>阶段 04 的 train_gpt.py，保存验证损失最低的那一步</td><td>阶段 04 的 generate.py、inspect_gpt.py；阶段 06 第 2、3 章</td></tr>
+    <tr><td>06-…/代码示例/fmnist_cnn.pt</td><td>阶段 06 的 common.py 第一次用到时训练 3 个 epoch</td><td>阶段 06 第 1、2 章</td></tr>
+  </tbody>
+</table>
+<p>语料存成快照以后，即使本站的页面再修改，用它训练出的模型和书里的数字也不会变。想用新的正文重新训练，删掉 course_text.txt 再运行一次 train_gpt.py。</p>
+</section>
+
+<section class="sec">
+<h2 id="code">全部配套代码</h2>
+<p>每个阶段页的“配套代码”一节也有同样的表。脚本都在命令行里运行；大部分加上 <code style="white-space:nowrap">--json data.json</code> 会把网页可视化用的数据另存一份，网页里的数字就是这样来的。</p>
+
+<h3 id="code-01"><a href="01-张量与自动微分/index.html">阶段 01 · 张量与自动微分</a> <span class="muted" style="font-weight:400">7 个文件</span></h3>
+<table class="code-table">
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="01-张量与自动微分/代码示例/fit_line_by_hand.py">fit_line_by_hand.py</a></td><td>1</td><td>纯 Python 梯度下降拟合运费直线，附数值梯度检查</td></tr>
+    <tr><td><a href="01-张量与自动微分/代码示例/fit_line_torch.py">fit_line_torch.py</a></td><td>1、3</td><td>同一任务的 PyTorch 版：张量 + autograd，输出与上面逐位相同</td></tr>
+    <tr><td><a href="01-张量与自动微分/代码示例/tensor_basics.py">tensor_basics.py</a></td><td>2</td><td>创建、dtype、索引、广播、矩阵乘法与归约</td></tr>
+    <tr><td><a href="01-张量与自动微分/代码示例/tensor_memory.py">tensor_memory.py</a></td><td>2</td><td>步长、转置不复制、view 与 reshape 的区别、视图共享存储</td></tr>
+    <tr><td><a href="01-张量与自动微分/代码示例/device_speed.py">device_speed.py</a></td><td>2</td><td>CPU 与 GPU 矩阵乘法计时、拷贝耗时</td></tr>
+    <tr><td><a href="01-张量与自动微分/代码示例/autograd_graph.py">autograd_graph.py</a></td><td>3</td><td>打印计算图与反向路线，手推核对梯度</td></tr>
+    <tr><td><a href="01-张量与自动微分/代码示例/grad_pitfalls.py">grad_pitfalls.py</a></td><td>3</td><td>梯度累加、忘了清零的训练、no_grad 与 detach</td></tr>
+  </tbody>
+</table>
+
+<h3 id="code-02"><a href="02-模块损失与数据/index.html">阶段 02 · 模块、损失与数据</a> <span class="muted" style="font-weight:400">11 个文件</span></h3>
+<table class="code-table">
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="02-模块损失与数据/代码示例/linear_module.py">linear_module.py</a></td><td>1</td><td>nn.Linear 与手写公式、自定义 Module、参数登记规则、Sequential</td></tr>
+    <tr><td><a href="02-模块损失与数据/代码示例/activation_fit.py">activation_fit.py</a></td><td>1</td><td>有无激活函数的拟合对比</td></tr>
+    <tr><td><a href="02-模块损失与数据/代码示例/init_scale.py">init_scale.py</a></td><td>1</td><td>四种初始化下 10 层网络的信号尺度</td></tr>
+    <tr><td><a href="02-模块损失与数据/代码示例/save_load.py">save_load.py</a></td><td>1</td><td>state_dict 保存加载、train/eval 与 Dropout</td></tr>
+    <tr><td><a href="02-模块损失与数据/代码示例/loss_regression.py">loss_regression.py</a></td><td>2</td><td>离群点下 MSE、L1、Huber 的拟合结果</td></tr>
+    <tr><td><a href="02-模块损失与数据/代码示例/softmax_ce.py">softmax_ce.py</a></td><td>2</td><td>softmax、交叉熵、初始损失 ln C、常见错误</td></tr>
+    <tr><td><a href="02-模块损失与数据/代码示例/optim_compare.py">optim_compare.py</a></td><td>2</td><td>SGD、动量、Adam 在狭长山谷上的收敛速度</td></tr>
+    <tr><td><a href="02-模块损失与数据/代码示例/lr_schedules.py">lr_schedules.py</a></td><td>2</td><td>三种学习率调度曲线</td></tr>
+    <tr><td><a href="02-模块损失与数据/代码示例/dataset_loader.py">dataset_loader.py</a></td><td>3</td><td>Dataset、DataLoader 打乱分批、补齐与掩码、数据集划分</td></tr>
+    <tr><td><a href="02-模块损失与数据/代码示例/transforms_demo.py">transforms_demo.py</a></td><td>3</td><td>transforms.v2 的训练与测试变换、归一化</td></tr>
+    <tr><td><a href="02-模块损失与数据/代码示例/workers_timing.py">workers_timing.py</a></td><td>3</td><td>num_workers 对加载速度的影响</td></tr>
+  </tbody>
+</table>
+
+<h3 id="code-03"><a href="03-训练验证与复现/index.html">阶段 03 · 训练、验证与复现</a> <span class="muted" style="font-weight:400">11 个文件</span></h3>
+<table class="code-table">
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="03-训练验证与复现/代码示例/train_loop.py">train_loop.py</a></td><td>1</td><td>完整训练循环：验证、测试、混淆矩阵、召回率与精确率</td></tr>
+    <tr><td><a href="03-训练验证与复现/代码示例/curve_zoo.py">curve_zoo.py</a></td><td>1</td><td>基准、数据太少、学习率太大、学习率太小四种训练曲线</td></tr>
+    <tr><td><a href="03-训练验证与复现/代码示例/debug_checks.py">debug_checks.py</a></td><td>1</td><td>初始损失、过拟合一个批次、标签错位</td></tr>
+    <tr><td><a href="03-训练验证与复现/代码示例/poly_fit.py">poly_fit.py</a></td><td>2</td><td>多项式阶数与误差、L2 正则（岭回归）</td></tr>
+    <tr><td><a href="03-训练验证与复现/代码示例/capacity_data.py">capacity_data.py</a></td><td>2</td><td>隐藏层宽度 × 训练数据量的准确率网格</td></tr>
+    <tr><td><a href="03-训练验证与复现/代码示例/regularize.py">regularize.py</a></td><td>2</td><td>2000 条数据上的权重衰减、Dropout、数据增强对比与强度扫描</td></tr>
+    <tr><td><a href="03-训练验证与复现/代码示例/batchnorm_demo.py">batchnorm_demo.py</a></td><td>2</td><td>手算 BN、10 层网络有无 BN、忘了 eval() 的后果</td></tr>
+    <tr><td><a href="03-训练验证与复现/代码示例/randomness.py">randomness.py</a></td><td>3</td><td>随机来源、GPU 不确定算子、10 个种子之间的差异</td></tr>
+    <tr><td><a href="03-训练验证与复现/代码示例/checkpoint_resume.py">checkpoint_resume.py</a></td><td>3</td><td>完整检查点与只存权重的续训对比，检查点各部分大小</td></tr>
+    <tr><td><a href="03-训练验证与复现/代码示例/transfer_learning.py">transfer_learning.py</a></td><td>3</td><td>ImageNet 预训练 ResNet-18：从头训练、冻结特征、全部微调</td></tr>
+    <tr><td><a href="03-训练验证与复现/代码示例/experiment_log.py">experiment_log.py</a></td><td>3</td><td>一个 30 行左右的实验记录器</td></tr>
+  </tbody>
+</table>
+
+<h3 id="code-04"><a href="04-CNN与Transformer/index.html">阶段 04 · CNN 与 Transformer</a> <span class="muted" style="font-weight:400">11 个文件</span></h3>
+<table class="code-table">
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="04-CNN与Transformer/代码示例/conv_basics.py">conv_basics.py</a></td><td>1</td><td>手写卷积与 F.conv2d 对比、输出尺寸公式、参数量</td></tr>
+    <tr><td><a href="04-CNN与Transformer/代码示例/mlp_vs_cnn.py">mlp_vs_cnn.py</a></td><td>1</td><td>逐层形状、MLP 与 CNN 的准确率和平移测试</td></tr>
+    <tr><td><a href="04-CNN与Transformer/代码示例/residual_demo.py">residual_demo.py</a></td><td>1</td><td>浅层、普通深层、残差深层网络的训练对比</td></tr>
+    <tr><td><a href="04-CNN与Transformer/代码示例/attention_basics.py">attention_basics.py</a></td><td>2</td><td>手算注意力、缩放、两种掩码、手写多头注意力、在线 softmax</td></tr>
+    <tr><td><a href="04-CNN与Transformer/代码示例/attention_cost.py">attention_cost.py</a></td><td>2</td><td>手写注意力与 SDPA 的时间和显存随序列长度的变化</td></tr>
+    <tr><td><a href="04-CNN与Transformer/代码示例/corpus.py">corpus.py</a></td><td>3</td><td>从课程页面提取中文正文，存成语料快照</td></tr>
+    <tr><td><a href="04-CNN与Transformer/代码示例/tokenize_demo.py">tokenize_demo.py</a></td><td>3</td><td>字符级词表、字节对合并、嵌入层就是查表</td></tr>
+    <tr><td><a href="04-CNN与Transformer/代码示例/gpt.py">gpt.py</a></td><td>3</td><td>小 GPT 的模型定义</td></tr>
+    <tr><td><a href="04-CNN与Transformer/代码示例/train_gpt.py">train_gpt.py</a></td><td>3</td><td>训练小 GPT；<code>--no-pos</code> 去掉位置嵌入作对照</td></tr>
+    <tr><td><a href="04-CNN与Transformer/代码示例/inspect_gpt.py">inspect_gpt.py</a></td><td>3</td><td>参数分布、位置嵌入、逐位置预测、注意力头</td></tr>
+    <tr><td><a href="04-CNN与Transformer/代码示例/generate.py">generate.py</a></td><td>3</td><td>温度、top-k 与贪心解码</td></tr>
+  </tbody>
+</table>
+
+<h3 id="code-05"><a href="05-性能与分布式/index.html">阶段 05 · 性能与分布式</a> <span class="muted" style="font-weight:400">15 个文件</span></h3>
+<table class="code-table">
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="05-性能与分布式/代码示例/common.py">common.py</a></td><td>—</td><td>本阶段的公用部分：复用阶段 04 的 GPT 和语料，GPU 计时函数</td></tr>
+    <tr><td><a href="05-性能与分布式/代码示例/gpu_basics.py">gpu_basics.py</a></td><td>1</td><td>CPU 与 GPU 的矩阵乘法、数据搬运、异步与计时、核函数启动开销</td></tr>
+    <tr><td><a href="05-性能与分布式/代码示例/memory_ledger.py">memory_ledger.py</a></td><td>1</td><td>训练一步的显存账本、激活值按模块分类、批次大小的影响</td></tr>
+    <tr><td><a href="05-性能与分布式/代码示例/float_formats.py">float_formats.py</a></td><td>1</td><td>三种浮点格式的范围和精度、累加误差、真实梯度在 FP16 里的下溢</td></tr>
+    <tr><td><a href="05-性能与分布式/代码示例/amp_train.py">amp_train.py</a></td><td>1</td><td>不同精度的矩阵乘法速度；四种精度各训练 400 步</td></tr>
+    <tr><td><a href="05-性能与分布式/代码示例/accum_ckpt.py">accum_ckpt.py</a></td><td>1</td><td>梯度累积的等价性；激活检查点的显存与用时</td></tr>
+    <tr><td><a href="05-性能与分布式/代码示例/measure_first.py">measure_first.py</a></td><td>2</td><td>用 CUDA 事件分段计时；优化阶梯，每级只改一处</td></tr>
+    <tr><td><a href="05-性能与分布式/代码示例/profile_step.py">profile_step.py</a></td><td>2</td><td>torch.profiler：按算子汇总、导出时间线、按类别和阶段统计核函数</td></tr>
+    <tr><td><a href="05-性能与分布式/代码示例/dataloader_bench.py">dataloader_bench.py</a></td><td>2</td><td>只加载、只训练、一起跑；0、1、2、4 个工作进程</td></tr>
+    <tr><td><a href="05-性能与分布式/代码示例/roofline.py">roofline.py</a></td><td>2</td><td>测峰值带宽和峰值算力；一组运算在屋顶线上的位置</td></tr>
+    <tr><td><a href="05-性能与分布式/代码示例/fusion.py">fusion.py</a></td><td>2</td><td>手写 GELU 与融合核函数的显存读写；TorchDynamo 的计算图与图断开</td></tr>
+    <tr><td><a href="05-性能与分布式/代码示例/allreduce_sim.py">allreduce_sim.py</a></td><td>3</td><td>用普通张量模拟 4 个工作者的环形 All-Reduce；两种做法的通信量</td></tr>
+    <tr><td><a href="05-性能与分布式/代码示例/ddp_demo.py">ddp_demo.py</a></td><td>3</td><td>2 个进程跑 DDP：和单进程等价、DistributedSampler、no_sync、ZeroRedundancyOptimizer</td></tr>
+    <tr><td><a href="05-性能与分布式/代码示例/tensor_parallel.py">tensor_parallel.py</a></td><td>3</td><td>2 个进程切开一个 MLP；流水线气泡的比例</td></tr>
+    <tr><td><a href="05-性能与分布式/代码示例/parallel_math.py">parallel_math.py</a></td><td>3</td><td>DDP 和 ZeRO-1/2/3 的显存与通信量；同步一次梯度要多久</td></tr>
+  </tbody>
+</table>
+
+<h3 id="code-06"><a href="06-部署与推理/index.html">阶段 06 · 部署与推理</a> <span class="muted" style="font-weight:400">16 个文件</span></h3>
+<table class="code-table">
+  <thead><tr><th>文件</th><th>章</th><th>内容</th></tr></thead>
+  <tbody>
+    <tr><td><a href="06-部署与推理/代码示例/common.py">common.py</a></td><td>—</td><td>本阶段的公用部分：FashionMNIST 小 CNN（第一次用到时训练 3 个 epoch），读取阶段 04 的小 GPT</td></tr>
+    <tr><td><a href="06-部署与推理/代码示例/infer_modes.py">infer_modes.py</a></td><td>1</td><td>train() 与 eval()；no_grad 和 inference_mode 省下的显存；批次大小与延迟、吞吐</td></tr>
+    <tr><td><a href="06-部署与推理/代码示例/export_demo.py">export_demo.py</a></td><td>1</td><td>检查点里有什么、缺什么；预处理不一致的后果；torch.export 导出并在另一个进程里加载</td></tr>
+    <tr><td><a href="06-部署与推理/代码示例/serve_demo.py">serve_demo.py</a></td><td>1</td><td>只用标准库的推理服务：请求线程 + 批处理线程；不拼批与动态批处理的吞吐和延迟</td></tr>
+    <tr><td><a href="06-部署与推理/代码示例/monitor_demo.py">monitor_demo.py</a></td><td>1</td><td>输入悄悄变了：五种变换下，准确率和几个不需要标签的监控指标</td></tr>
+    <tr><td><a href="06-部署与推理/代码示例/quant_basics.py">quant_basics.py</a></td><td>2</td><td>手算 4 位量化；位数、粒度、离群值、非对称量化，都在小 GPT 的真实权重上做</td></tr>
+    <tr><td><a href="06-部署与推理/代码示例/ptq_gpt.py">ptq_gpt.py</a></td><td>2</td><td>训练后量化小 GPT：验证损失和生成的文字；CPU 上真正的 INT8 动态量化</td></tr>
+    <tr><td><a href="06-部署与推理/代码示例/qat_demo.py">qat_demo.py</a></td><td>2</td><td>同一个 MLP 量化到 8、4、3、2 位：训练后量化、多训练的对照、量化感知训练</td></tr>
+    <tr><td><a href="06-部署与推理/代码示例/prune_demo.py">prune_demo.py</a></td><td>2</td><td>非结构化剪枝与再训练；结构化剪枝；90% 是零的矩阵为什么不变快</td></tr>
+    <tr><td><a href="06-部署与推理/代码示例/distill_demo.py">distill_demo.py</a></td><td>2</td><td>软标签与温度；只有 1000 张有标签时的蒸馏；标签充足时蒸馏还有没有用</td></tr>
+    <tr><td><a href="06-部署与推理/代码示例/llm_infer.py">llm_infer.py</a></td><td>3</td><td>第 3 章的小推理引擎：KV 缓存、带缓存的前向、静态形状的解码一步、CUDA Graph</td></tr>
+    <tr><td><a href="06-部署与推理/代码示例/kv_cache.py">kv_cache.py</a></td><td>3</td><td>一步一步生成；不用缓存和用缓存各算多少个位置；结果是否一样；GPT-2 small 大小的用时</td></tr>
+    <tr><td><a href="06-部署与推理/代码示例/prefill_decode.py">prefill_decode.py</a></td><td>3</td><td>预填充的算力利用率；解码一步的时间花在哪里；拼批和上下文长度的影响</td></tr>
+    <tr><td><a href="06-部署与推理/代码示例/llm_memory.py">llm_memory.py</a></td><td>3</td><td>每个词元的 KV 缓存；公式与实际分配；24 GB、80 GB 的卡能放多少请求；解码一步的下限</td></tr>
+    <tr><td><a href="06-部署与推理/代码示例/batching_llm.py">batching_llm.py</a></td><td>3</td><td>64 个请求在 GPU 上真的跑：一个一个来、静态批处理、连续批处理</td></tr>
+    <tr><td><a href="06-部署与推理/代码示例/paged_kv.py">paged_kv.py</a></td><td>3</td><td>连续预留与分页分配的浪费；用块表实现分页缓存；共享前缀</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2 id="docs">官方文档</h2>
+<p>PyTorch 的文档分两种：API 参考（每个函数的参数）和 Notes（机制的说明）。下表优先给出 Notes 和教程，遇到具体函数再查 API 参考。</p>
+<table>
+  <thead><tr><th>阶段</th><th>主题</th><th>文档</th></tr></thead>
+  <tbody>
+    <tr><td>01</td><td>张量</td><td><a href="https://docs.pytorch.org/docs/stable/tensors.html" target="_blank" rel="noopener">torch.Tensor</a>；<a href="https://docs.pytorch.org/docs/stable/notes/broadcasting.html" target="_blank" rel="noopener">Broadcasting semantics</a></td></tr>
+    <tr><td>01</td><td>自动微分</td><td><a href="https://docs.pytorch.org/docs/stable/notes/autograd.html" target="_blank" rel="noopener">Autograd mechanics</a></td></tr>
+    <tr><td>02</td><td>模块、损失、优化器</td><td><a href="https://docs.pytorch.org/docs/stable/nn.html" target="_blank" rel="noopener">torch.nn</a>；<a href="https://docs.pytorch.org/docs/stable/optim.html" target="_blank" rel="noopener">torch.optim</a></td></tr>
+    <tr><td>02</td><td>数据管道</td><td><a href="https://docs.pytorch.org/docs/stable/data.html" target="_blank" rel="noopener">torch.utils.data</a></td></tr>
+    <tr><td>03</td><td>保存与加载、复现</td><td><a href="https://docs.pytorch.org/tutorials/beginner/saving_loading_models.html" target="_blank" rel="noopener">Saving and loading models</a>；<a href="https://docs.pytorch.org/docs/stable/notes/randomness.html" target="_blank" rel="noopener">Reproducibility</a></td></tr>
+    <tr><td>05</td><td>GPU、异步、CUDA Graph</td><td><a href="https://docs.pytorch.org/docs/stable/notes/cuda.html" target="_blank" rel="noopener">CUDA semantics</a></td></tr>
+    <tr><td>05</td><td>混合精度</td><td><a href="https://docs.pytorch.org/docs/stable/amp.html" target="_blank" rel="noopener">Automatic mixed precision</a></td></tr>
+    <tr><td>05</td><td>性能分析、编译</td><td><a href="https://docs.pytorch.org/docs/stable/profiler.html" target="_blank" rel="noopener">torch.profiler</a>；<a href="https://docs.pytorch.org/docs/stable/torch.compiler.html" target="_blank" rel="noopener">torch.compiler</a></td></tr>
+    <tr><td>05</td><td>分布式</td><td><a href="https://docs.pytorch.org/docs/stable/notes/ddp.html" target="_blank" rel="noopener">Distributed data parallel</a>；<a href="https://docs.pytorch.org/docs/stable/fsdp.html" target="_blank" rel="noopener">FSDP</a></td></tr>
+    <tr><td>06</td><td>导出</td><td><a href="https://docs.pytorch.org/docs/stable/export.html" target="_blank" rel="noopener">torch.export</a>；<a href="https://onnx.ai/" target="_blank" rel="noopener">ONNX</a></td></tr>
+    <tr><td>06</td><td>量化</td><td><a href="https://docs.pytorch.org/ao/stable/" target="_blank" rel="noopener">torchao</a></td></tr>
+    <tr><td>06</td><td>大模型推理引擎</td><td><a href="https://docs.vllm.ai/" target="_blank" rel="noopener">vLLM</a>；<a href="https://docs.sglang.ai/" target="_blank" rel="noopener">SGLang</a></td></tr>
+  </tbody>
+</table>
+</section>
+
+<section class="sec">
+<h2 id="books">推荐教材</h2>
+<div class="compare">
+  <div><h4><a href="https://d2l.ai/" target="_blank" rel="noopener">Dive into Deep Learning</a>（《动手学深度学习》）</h4><p class="muted">Zhang, Lipton, Li, Smola · 在线免费，有 PyTorch 代码</p><p>每个模型都从零实现一遍，再给出简洁的框架写法，和本课程“先手写、再用框架”的顺序一致。</p></div>
+  <div><h4><a href="https://udlbook.github.io/udlbook/" target="_blank" rel="noopener">Understanding Deep Learning</a></h4><p class="muted">Simon J. D. Prince · 2023 · 免费 PDF</p><p>图多、推导清楚，讲“为什么”比讲“怎么写”多，适合补本课程略过的数学。</p></div>
+  <div><h4><a href="https://www.manning.com/books/deep-learning-with-pytorch" target="_blank" rel="noopener">Deep Learning with PyTorch</a></h4><p class="muted">Stevens, Antiga, Viehmann · 2020</p><p>PyTorch 核心开发者写的，张量和训练循环讲得细，最后一章讲部署。</p></div>
+</div>
+<table class="books">
+  <thead><tr><th>本课程</th><th>Dive into Deep Learning</th><th>Understanding Deep Learning</th><th>Deep Learning with PyTorch</th></tr></thead>
+  <tbody>
+    <tr><td><a href="01-张量与自动微分/index.html">01 张量与自动微分</a></td><td>第 2 章 Preliminaries；第 3 章 Linear Neural Networks for Regression</td><td>第 2 章 Supervised learning；第 7 章 Gradients and initialization</td><td>第 3 章 It starts with a tensor；第 5 章 The mechanics of learning</td></tr>
+    <tr><td><a href="02-模块损失与数据/index.html">02 模块、损失与数据</a></td><td>第 4 章 Classification；第 5 章 Multilayer Perceptrons；第 6 章 Builders' Guide；第 12 章 Optimization Algorithms</td><td>第 5 章 Loss functions；第 6 章 Fitting models</td><td>第 6 章 Using a neural network to fit the data</td></tr>
+    <tr><td><a href="03-训练验证与复现/index.html">03 训练、验证与复现</a></td><td>第 3 章的 Generalization、Weight Decay；第 5 章的 Dropout</td><td>第 8 章 Measuring performance；第 9 章 Regularization</td><td>第 7 章 Telling birds from airplanes</td></tr>
+    <tr><td><a href="04-CNN与Transformer/index.html">04 CNN 与 Transformer</a></td><td>第 7、8 章 CNN；第 11 章 Attention Mechanisms and Transformers</td><td>第 10 章 Convolutional networks；第 11 章 Residual networks；第 12 章 Transformers</td><td>第 8 章 Using convolutions to generalize</td></tr>
+    <tr><td><a href="05-性能与分布式/index.html">05 性能与分布式</a></td><td>第 13 章 Computational Performance</td><td>—</td><td>—</td></tr>
+    <tr><td><a href="06-部署与推理/index.html">06 部署与推理</a></td><td>—</td><td>—</td><td>第 15 章 Deploying to production</td></tr>
+  </tbody>
+</table>
+<p>阶段 05、06 的内容变化很快，三本书都只讲了一部分。下面两份免费的长文是更好的补充：</p>
+<ul class="resources">
+  <li><a href="https://huggingface.co/spaces/nanotron/ultrascale-playbook" target="_blank" rel="noopener">The Ultra-Scale Playbook</a> <span class="muted">— Hugging Face · 在最多 512 张 GPU 上实测的分布式训练指南，对应阶段 05 第 3 章</span></li>
+  <li><a href="https://jax-ml.github.io/scaling-book/" target="_blank" rel="noopener">How to Scale Your Model</a> <span class="muted">— Google DeepMind · 用屋顶线模型分析训练和推理，对应阶段 05 第 2 章和阶段 06 第 3 章</span></li>
+</ul>
+</section>
+
+<section class="sec">
+<h2 id="courses">公开课</h2>
+<ul class="resources">
+  <li><a href="https://karpathy.ai/zero-to-hero.html" target="_blank" rel="noopener">Neural Networks: Zero to Hero</a> <span class="muted">— Andrej Karpathy · 从手写自动微分到从零训练 GPT，对应阶段 01 和阶段 04 第 3 章</span></li>
+  <li><a href="https://course.fast.ai/" target="_blank" rel="noopener">fast.ai Practical Deep Learning</a> <span class="muted">— 先跑通再深入，迁移学习和训练技巧讲得实用，对应阶段 03</span></li>
+  <li><a href="https://cs231n.stanford.edu/" target="_blank" rel="noopener">Stanford CS231n</a> <span class="muted">— 卷积网络与视觉，对应阶段 04 第 1 章</span></li>
+  <li><a href="https://stanford-cs336.github.io/" target="_blank" rel="noopener">Stanford CS336 Language Modeling from Scratch</a> <span class="muted">— 从分词器到分布式训练和推理，作业要自己实现，对应阶段 04 到 06</span></li>
+  <li><a href="https://efficientml.ai/" target="_blank" rel="noopener">MIT 6.5940 TinyML and Efficient Deep Learning</a> <span class="muted">— 量化、剪枝、蒸馏和大模型推理，对应阶段 06 第 2、3 章</span></li>
+</ul>
+</section>
+
+<section class="sec">
+<h2 id="papers">论文</h2>
+<p>按阶段列出正文里提到的原始论文。读论文时先看摘要和图，再对照书里的实验，最后才看细节。</p>
+<h3>阶段 04：模型</h3>
+<ul class="resources">
+  <li><a href="https://arxiv.org/abs/1512.03385" target="_blank" rel="noopener">Deep Residual Learning for Image Recognition</a> <span class="muted">— He 等，2015 · 残差连接</span></li>
+  <li><a href="https://arxiv.org/abs/1706.03762" target="_blank" rel="noopener">Attention Is All You Need</a> <span class="muted">— Vaswani 等，2017 · Transformer</span></li>
+</ul>
+<h3>阶段 05：规模</h3>
+<ul class="resources">
+  <li><a href="https://arxiv.org/abs/1710.03740" target="_blank" rel="noopener">Mixed Precision Training</a> <span class="muted">— Micikevicius 等，2017 · FP16 训练与损失缩放</span></li>
+  <li><a href="https://doi.org/10.1145/1498765.1498785" target="_blank" rel="noopener">Roofline: An Insightful Visual Performance Model</a> <span class="muted">— Williams、Waterman、Patterson，2009 · 屋顶线模型</span></li>
+  <li><a href="https://arxiv.org/abs/2205.14135" target="_blank" rel="noopener">FlashAttention</a> <span class="muted">— Dao 等，2022 · 按显存读写来设计注意力的计算顺序</span></li>
+  <li><a href="https://arxiv.org/abs/1910.02054" target="_blank" rel="noopener">ZeRO: Memory Optimizations Toward Training Trillion Parameter Models</a> <span class="muted">— Rajbhandari 等，2019</span></li>
+  <li><a href="https://arxiv.org/abs/1909.08053" target="_blank" rel="noopener">Megatron-LM</a> <span class="muted">— Shoeybi 等，2019 · 张量并行</span></li>
+</ul>
+<h3>阶段 06：落地</h3>
+<ul class="resources">
+  <li><a href="https://arxiv.org/abs/2106.08295" target="_blank" rel="noopener">A White Paper on Neural Network Quantization</a> <span class="muted">— Nagel 等，2021 · 量化的系统介绍</span></li>
+  <li><a href="https://arxiv.org/abs/2208.07339" target="_blank" rel="noopener">LLM.int8()</a> <span class="muted">— Dettmers 等，2022 · 大模型里的离群值</span></li>
+  <li><a href="https://arxiv.org/abs/2210.17323" target="_blank" rel="noopener">GPTQ</a> <span class="muted">— Frantar 等，2022 · 大模型的 4 位训练后量化</span></li>
+  <li><a href="https://arxiv.org/abs/1510.00149" target="_blank" rel="noopener">Deep Compression</a> <span class="muted">— Han 等，2015 · 剪枝 + 量化 + 编码</span></li>
+  <li><a href="https://arxiv.org/abs/1503.02531" target="_blank" rel="noopener">Distilling the Knowledge in a Neural Network</a> <span class="muted">— Hinton 等，2015 · 软标签与温度</span></li>
+  <li><a href="https://arxiv.org/abs/2305.13245" target="_blank" rel="noopener">GQA</a> <span class="muted">— Ainslie 等，2023 · 分组查询注意力，缩小 KV 缓存</span></li>
+  <li><a href="https://www.usenix.org/conference/osdi22/presentation/yu" target="_blank" rel="noopener">Orca</a> <span class="muted">— Yu 等，OSDI 2022 · 按迭代调度，连续批处理的来源</span></li>
+  <li><a href="https://arxiv.org/abs/2309.06180" target="_blank" rel="noopener">Efficient Memory Management for LLM Serving with PagedAttention</a> <span class="muted">— Kwon 等，SOSP 2023 · vLLM</span></li>
+</ul>
+</section>
+
+</main>
+<script src="assets/courses.js"></script>
+<script src="assets/cs.js"></script>
+<script src="assets/viz.js"></script>
+<script>
+V.ready(function () {
+  const st = n => CS_COURSES[n - 1].dir + "/index.html";
+  V.diagram("#viz-files", { w: 930, h: 320,
+    nodes: [
+      { id: "fm", x: 115, y: 55, w: 200, h: 56, label: "data/FashionMNIST", sub: "阶段 03–06 都用 · 自动下载", cls: "info" },
+      { id: "site", x: 95, y: 160, w: 165, h: 56, label: "本站的章节页", sub: "01 全部 · 02 的阶段 01–03", cls: "ghost" },
+      { id: "txt", x: 370, y: 160, w: 200, h: 56, label: "data/course_text.txt", sub: "阶段 04 · corpus.py", cls: "info" },
+      { id: "gpt", x: 615, y: 160, w: 180, h: 56, label: "tiny_gpt.pt", sub: "阶段 04 · train_gpt.py", cls: "hl" },
+      { id: "s4", x: 615, y: 55, w: 150, h: 52, label: "阶段 04", sub: "生成 · 看注意力", href: st(4) },
+      { id: "s5", x: 370, y: 270, w: 170, h: 52, label: "阶段 05", sub: "更大的 GPT 作负载", href: st(5) },
+      { id: "s6", x: 845, y: 160, w: 130, h: 52, label: "阶段 06", sub: "量化 · 推理", href: st(6) },
+      { id: "cnn", x: 845, y: 270, w: 140, h: 52, label: "fmnist_cnn.pt", sub: "阶段 06 · common.py", cls: "info" }
+    ],
+    edges: [
+      { a: "site", b: "txt", label: "抽取正文" }, { a: "txt", b: "gpt", label: "训练" }, { a: "txt", b: "s5", label: "训练" },
+      { a: "gpt", b: "s4" }, { a: "gpt", b: "s6" }, { a: "cnn", b: "s6" }
+    ]
+  });
+});
+</script>
+</body>
+</html>

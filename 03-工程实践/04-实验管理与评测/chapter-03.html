@@ -1,0 +1,601 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 3 章 实验记录与误差分析 · 实验管理与评测 · 工程实践</title>
+<script>try{var t=localStorage.getItem("cs-theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
+<link rel="stylesheet" href="../assets/cs.css">
+<style>
+.rd { display: grid; grid-template-columns: 230px 1fr; gap: 14px; }
+.rd-files button { display: block; width: 100%; text-align: left; font-family: var(--mono); font-size: 12.5px; padding: 6px 10px; margin-bottom: 4px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--text); cursor: pointer; }
+.rd-files button.on { border-color: var(--blue); background: var(--info-soft); }
+.rd-files small { color: var(--text-3); float: right; }
+.rd pre { margin: 0; max-height: 330px; overflow: auto; font-size: 12px; font-family: var(--mono); background: var(--surface-2); border-radius: 8px; padding: 10px 12px; white-space: pre; line-height: 1.5; }
+.mlist { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 13px; color: var(--text-2); margin: 4px 0 2px; }
+.mlist b { font-family: var(--mono); color: var(--text); }
+.stage4 { font-family: var(--mono); font-size: 12px; background: var(--surface-2); border-radius: 8px; padding: 10px 12px; white-space: pre; overflow-x: auto; line-height: 1.55; min-height: 190px; }
+.cfg-out { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 6px; }
+.cfg-out td { padding: 4px 8px; border-bottom: 1px solid var(--line); font-family: var(--mono); }
+.cfg-out td.src { font-family: inherit; font-size: 12px; }
+.src-默认 { color: var(--text-3); } .src-文件 { color: var(--orange); } .src-命令行 { color: var(--blue); font-weight: 600; }
+.cfg-err { color: var(--red); font-size: 13px; margin-top: 6px; }
+.runs-t { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.runs-t th { cursor: pointer; text-align: left; padding: 5px 6px; border-bottom: 2px solid var(--line); white-space: nowrap; }
+.runs-t td { padding: 4px 6px; border-bottom: 1px solid var(--line); font-family: var(--mono); }
+.runs-t tr.sa td { background: var(--info-soft); } .runs-t tr.sb td { background: var(--hl-soft); }
+.runs-t tr { cursor: pointer; }
+.rev { max-height: 420px; overflow: auto; }
+.rev div { border-bottom: 1px solid var(--line); padding: 7px 4px; font-size: 13px; }
+.rev b.t { display: inline-block; min-width: 18px; text-align: center; border-radius: 4px; color: #fff; margin-right: 6px; font-size: 12px; }
+.rev .m { color: var(--text-3); font-size: 12px; }
+</style>
+</head>
+<body data-page="chapter" data-course="04" data-chapter="3">
+<main class="main" id="main">
+
+<header class="hero">
+  <p class="eyebrow">实验管理与评测 · 第 3 章</p>
+  <h1>实验记录与误差分析</h1>
+  <p class="lead">上一章说，一次改进要多跑几个种子、要配对比较、要做消融。这样一个项目很快就有几十上百次运行。三个月后回头看，那个最好的结果用的是哪份数据、哪版代码、哪组超参数？这一章从零写一个很小的实验追踪工具和配置系统，用它管理一组真实的实验，再回到第 1 章的段落分类器，按切片看它错在哪里、人工看一批错误、估计改进的上限，最后讲怎样把结果交付给别人复现。</p>
+  <p class="question"><b>核心问题</b>三个月后，怎样知道那个最好的结果是怎么跑出来的？</p>
+  <div class="chips"><span class="chip">约 75 分钟</span><span class="chip">6 节</span><span class="chip">交互：一次运行的目录 · 从 print 到追踪 · 三层配置 · 比较运行 · 切片 · 人工看错误 · 改进落在哪</span></div>
+</header>
+
+<div class="chapter-map" id="map"><p class="map-title">本章地图</p></div>
+
+<section class="sec">
+<h2>一次实验要记下什么</h2>
+<div class="key">标准只有一条：<b>凭记下的东西，别人能重跑出同样的结果</b>，也能看懂这次和别的运行差在哪。这需要五样输入：代码的版本、数据的版本、完整的配置（包括没改的默认值）、随机种子、运行环境；和三样输出：最终指标、过程中的曲线、每个样本的预测。</div>
+<table>
+  <thead><tr><th>记什么</th><th>为什么</th><th>不记会怎样</th></tr></thead>
+  <tbody>
+    <tr><td>代码版本（提交号，或文件哈希）</td><td>同样的配置，代码改了结果就变</td><td>“上周那版”到底是哪版，没人说得清</td></tr>
+    <tr><td>数据版本（内容哈希）</td><td>数据清洗、划分改过，成绩不能直接比</td><td>新旧数据上的成绩混在一张表里</td></tr>
+    <tr><td>完整的配置</td><td>只记改了的那几项，默认值一变就对不上</td><td>重跑时用了新的默认值，结果对不上，找不到原因</td></tr>
+    <tr><td>随机种子、环境</td><td>上一章：种子不同，成绩能差 0.5 个百分点以上</td><td>差异来自种子还是改动，分不清</td></tr>
+    <tr><td>指标、曲线、预测</td><td>曲线看训练过程是否正常，预测留给误差分析</td><td>想看“哪些样本变了”，只能重跑</td></tr>
+    <tr><td>为什么跑这次</td><td>假设和结论，下一步该做什么</td><td>一百次运行，只剩一堆数字</td></tr>
+  </tbody>
+</table>
+<p>tracker.py 是一个从零写的追踪工具，五十来行。每次运行建一个目录，编号由配置、代码哈希、数据哈希一起算出来：</p>
+<pre data-lang="py" data-title="tracker.py：一次运行">class Run:
+    def __init__(self, root, config, code=(), data=()):
+        self.config = config
+        self.meta = {
+            "code": {os.path.basename(p): file_hash(p) for p in code},
+            "data": {os.path.basename(p): file_hash(p) for p in data},
+            "python": platform.python_version(), "numpy": np.__version__,
+            # 命令里的路径只留文件名：完整路径里常有用户名，也换台机器就不对了
+            "command": " ".join(os.path.basename(a) if "/" in a or "\\" in a
+                                else a for a in sys.argv),
+            "start": time.strftime("%Y-%m-%d %H:%M:%S")}
+        key = json.dumps([config, self.meta["code"], self.meta["data"]],
+                         sort_keys=True)
+        self.id = hashlib.sha256(key.encode("utf-8")).hexdigest()[:8]
+        self.dir = os.path.join(root, self.id)
+
+    def done(self):
+        """同样的输入以前跑完过吗？"""
+        return os.path.exists(os.path.join(self.dir, "summary.json"))
+
+    def start(self):
+        os.makedirs(self.dir, exist_ok=True)
+        self._write("config.json", self.config)
+        self._write("meta.json", self.meta)
+        open(os.path.join(self.dir, "metrics.jsonl"), "w").close()
+        self.t0 = time.time()
+        return self
+
+    def log(self, step, **metrics):
+        with open(os.path.join(self.dir, "metrics.jsonl"), "a",
+                  encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps({"step": step, **metrics}) + "\n")
+
+    def finish(self, preds=None, **summary):
+        if preds is not None:
+            self._write("preds.json", preds)
+        summary["seconds"] = round(time.time() - self.t0, 2)
+        self._write("summary.json", summary)
+
+    def _write(self, name, obj):
+        with open(os.path.join(self.dir, name), "w", encoding="utf-8",
+                  newline="\n") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1, sort_keys=True)</pre>
+<pre data-lang="out" data-title="exp_demo.py 的输出（第 1 部分）">1) 一次运行留下了什么（默认配置）
+   runs/be31d39b/config.json       206 字节
+   runs/be31d39b/meta.json         307 字节
+   runs/be31d39b/metrics.jsonl     184 字节
+   runs/be31d39b/preds.json      10762 字节
+   runs/be31d39b/summary.json      457 字节
+   meta.json 记下的代码哈希：
+     common.py 54c83b3a，exp.py 851fc335，metrics.py 30a8a7c1，textclf.py 6e4204bf
+   数据哈希：c63daba5；Python 3.12.10，numpy 2.2.6
+   metrics.jsonl 的前两行：
+     {"step": 0, "acc": 0.4594, "n": 566}
+     {"step": 1, "acc": 0.5142, "n": 529}
+   summary.json：准确率 49.87%，宏平均 F1 45.13%</pre>
+<div class="viz" id="viz-rundir">
+  <p class="viz-title">一次运行的目录</p>
+  <p class="viz-hint">点左边的文件名看它的内容，都是这次运行真实写下的文件（preds.json 只显示开头）。</p>
+</div>
+<p>编号是内容的哈希，这和 03 门课里给数据定版本是同一个办法：输入完全相同，编号就相同。这带来两个好处：同一组配置不会因为重跑而多出一条重复记录；配置、代码、数据任何一样变了，编号就变，不会把新结果错当成旧结果。命令里的路径只留文件名，完整路径里常有用户名，换台机器也不对。</p>
+<div class="note" data-label="开始时间不进编号">meta.json 里的开始时间、summary.json 里的用时，每次运行都不同，所以不参与编号；它们是“这次运行”的属性，不是“这组输入”的属性。哪些东西进编号，决定了什么叫“同一个实验”。</div>
+</section>
+
+<section class="sec">
+<h2>从 print 到实验追踪</h2>
+<div class="key">记录实验的方式大致经历四步：把结果打印在终端上；把每次的结果追加到一张表里；每次运行一个目录，配置、环境、过程、预测都存下来；用专门的工具在网页上浏览、比较、共享。每一步解决上一步的一个问题，也带来新的维护成本。</div>
+<div class="viz" id="viz-evo">
+  <p class="viz-title">从 print 到追踪</p>
+  <p class="viz-hint">四种记录方式，内容都来自同一组 16 次真实运行。切换着看：每一种能回答什么问题，回答不了什么问题。</p>
+</div>
+<table>
+  <thead><tr><th>方式</th><th>能回答</th><th>回答不了</th></tr></thead>
+  <tbody>
+    <tr><td>print</td><td>这一次跑得怎样</td><td>终端一关就没了；上一次是多少</td></tr>
+    <tr><td>追加到 CSV</td><td>历次成绩的排序</td><td>表头是写死的几列，新加的超参数没地方放；代码、数据是哪版；每个样本怎样</td></tr>
+    <tr><td>每次一个目录</td><td>完整的输入和输出，能重跑、能做误差分析</td><td>几百个目录，翻起来累；多人共享不方便</td></tr>
+    <tr><td>追踪工具</td><td>网页上筛选、画图、比较；团队共享</td><td>工具本身要部署和维护；数据存在别人的服务上</td></tr>
+  </tbody>
+</table>
+<p>MLflow、Weights &amp; Biases、TensorBoard 这些工具做的事，本质上就是 tracker.py 的目录结构加一个网页界面：<code>log_params</code> 对应 config.json，<code>log_metric</code> 对应 metrics.jsonl，<code>log_artifact</code> 对应 preds.json。先用一个小目录结构把习惯养成，换工具只是换个存放的地方。</p>
+<div class="tip">追踪工具记不住的一样东西，是<b>你为什么跑这次</b>。在每次运行前写一句假设（“加三字片段应该能帮助区分 PyTorch 的几门课”），跑完写一句结论（“总体 +2.2，PyTorch 类 +3.0，但短段落没有变好”）。几十次运行之后，这份实验日志比任何图表都有用。</div>
+</section>
+
+<section class="sec">
+<h2>配置管理</h2>
+<div class="key">所有可调的东西都进配置，代码里不留魔法数字。配置分层合并：<b>默认值</b>写在代码里，<b>配置文件</b>描述一组实验，<b>命令行</b>临时改一两项，后面的覆盖前面的。每一项记下它来自哪一层；开跑之前检查键名、类型和范围；把合并后的完整配置存进运行目录。</div>
+<pre data-lang="py" data-title="config.py：分层合并与检查">def _set(cfg, src, key, value, where):
+    if key not in RULES:
+        near = difflib.get_close_matches(key, RULES, n=1)
+        hint = f"，是不是 {near[0]}？" if near else ""
+        raise ConfigError(f"{where}：没有 {key} 这一项{hint}")
+    typ, ok, rule = RULES[key]
+    if typ is float and isinstance(value, int) and not isinstance(value, bool):
+        value = float(value)
+    if not isinstance(value, typ) or (typ is int and isinstance(value, bool)):
+        raise ConfigError(f"{where}：{key} 应该是 {typ.__name__}，"
+                          f"得到的是 {value!r}")
+    if not ok(value):
+        raise ConfigError(f"{where}：{key} = {value!r} 不合法，要求 {rule}")
+    sec, name = key.split(".")
+    cfg[sec][name] = value
+    src[key] = where
+
+def load(file=None, overrides=()):
+    """返回 (配置, 每一项的来源)。overrides 形如 "model.alpha=0.03"。"""
+    cfg = copy.deepcopy(DEFAULTS)
+    src = {f"{s}.{k}": "默认" for s in cfg for k in cfg[s]}
+    if file:
+        with open(file, encoding="utf-8") as f:
+            for sec, items in json.load(f).items():
+                for k, v in items.items():
+                    _set(cfg, src, f"{sec}.{k}", v, "文件")
+    for o in overrides:
+        key, _, text = o.partition("=")
+        try:
+            value = json.loads(text)
+        except json.JSONDecodeError:
+            value = text                    # 不是 JSON，就当字符串
+        _set(cfg, src, key, value, "命令行")
+    return cfg, src</pre>
+<pre data-lang="out" data-title="exp_demo.py 的输出（第 2 部分）">2) 配置：默认值 → 配置文件 → 命令行
+   trigram.json：{"features": {"ngram": [1, 2, 3]}, "model": {"alpha": 0.03}}
+   命令行：model.alpha=0.01  features.words=true
+     data.min_len      = 0           （默认）
+     data.drop_kinds   = []          （默认）
+     features.ngram    = [1, 2, 3]   （文件）
+     features.words    = true        （命令行）
+     model.alpha       = 0.01        （命令行）
+     model.prior       = true        （默认）
+     eval.folds        = 5           （默认）
+     eval.seed         = 0           （默认）
+   mdoel.alpha=0.1
+     → 命令行：没有 mdoel.alpha 这一项，是不是 model.alpha？
+   model.alpha=abc
+     → 命令行：model.alpha 应该是 float，得到的是 'abc'
+   eval.folds=1
+     → 命令行：eval.folds = 1 不合法，要求 ≥ 2
+   features.ngram=[1,5]
+     → 命令行：features.ngram = [1, 5] 不合法，要求 1 到 4 之间的整数</pre>
+<div class="viz" id="viz-config">
+  <p class="viz-title">三层配置</p>
+  <p class="viz-hint">配置文件固定是上面的 trigram.json。在输入框里改命令行参数（用空格隔开），看合并结果和每一项的来源；故意拼错一个键名试试。这里的合并和检查规则和 config.py 一样。</p>
+</div>
+<p>拼错的键名是配置系统最常见的坑：如果只是把它当成一个新键存起来，<code>mdoel.alpha=0.1</code> 不会报错，程序照样用默认的 alpha 跑完，你以为改了，其实没改。所以合并时只接受已知的键，不认识的立刻报错，并给出最接近的正确写法。类型和范围的检查也是同样的道理：一个跑了三小时的实验，最后发现 alpha 被当成了字符串，代价远大于开跑前多写几行检查。</p>
+<div class="warn">运行目录里要存<b>合并之后的完整配置</b>，不能只存命令行上改的那几项。默认值是代码的一部分，代码一改，“没写的那些项”就悄悄变了，只凭当初的命令行重跑，得到的是另一个实验。</div>
+</section>
+
+<section class="sec">
+<h2>比较实验</h2>
+<div class="key">比较之前先确认可比：同一份数据、同一种评测方式、同一组种子。比较时看三层：总体指标的排序；两次运行在配置上差在哪；每一类、每个样本上差在哪。排名第一的配置是在这份评测数据上挑出来的，它的成绩偏乐观，要在没用过的数据上确认。</div>
+<p>用 tracker 跑一组实验：平滑系数 alpha 4 个值、n-gram 两种、是否把英文单词整个当作特征两种，一共 16 组。第二遍运行时，所有编号都已经存在，一次也不用重跑：</p>
+<pre data-lang="out" data-title="exp_demo.py 的输出（第 3 部分）">3) 一组实验：alpha 4 个值 × n-gram 2 种 × 是否加英文单词 2 种
+   第一遍：16 组配置，实际运行 15 次（默认配置第 1 部分已经跑过）
+   再跑一遍：实际运行 0 次，其余按编号认出是跑过的，直接跳过
+   排名  编号      配置                                   准确率  宏平均F1
+     1   91a4bd0f  alpha=0.01  ngram=[1, 2, 3] words=false 52.10%  47.65%
+     2   715316e1  alpha=0.03  ngram=[1, 2, 3] words=false 52.02%  47.61%
+     3   19b7dfc1  alpha=0.01  ngram=[1, 2, 3] words=true  51.95%  47.51%
+     4   af9640b0  alpha=0.03  ngram=[1, 2, 3] words=true  51.83%  47.42%
+     5   3bd840c5  alpha=0.1   ngram=[1, 2, 3] words=true  51.48%  46.59%
+    12   be31d39b  alpha=0.1   ngram=[1, 2]    words=false 49.87%  45.13%
+    16   2dd3f49e  alpha=0.3   ngram=[1, 2]    words=false 48.44%  42.85%</pre>
+<div class="viz" id="viz-runs">
+  <p class="viz-title">比较运行</p>
+  <p class="viz-hint">16 次运行，点表头排序。点一行选为 A（蓝），再点另一行选为 B（黄），下面列出两者在配置上的差别和每门课 F1 的变化。</p>
+</div>
+<pre data-lang="out" data-title="exp_demo.py 的输出（第 4 部分）">4) 比较两次运行：默认配置 和 排第一的
+   config  features.ngram    [1, 2] → [1, 2, 3]
+   config  model.alpha          0.1 → 0.01
+   summary acc               0.4987 → 0.521
+   summary macro_f1          0.4513 → 0.4765
+   各门课 F1 提升最多的：CNN与Transformer +6.9%，操作系统 +6.5%
+   各门课 F1 提升最少的：性能与分布式 +0.2%，数据结构与算法 -0.1%</pre>
+<p>排第一和排第二只差 0.08 个百分点，按上一章的标准，这点差距说明不了什么；能下结论的是更大的结构：前 6 名全是加了三字片段、alpha 不超过 0.1 的配置，alpha 取 0.3 的 4 组全部垫底。单看排名，容易把噪声当成规律；按某一个超参数分组看，规律才稳定。总体提升 2.2 个百分点，背后是 CNN 与 Transformer、操作系统各涨了六七个点，而数据结构与算法几乎没变：改进集中在哪里，决定了下一步往哪走。</p>
+<div class="tip">比较两次运行时，先看<b>配置差在哪</b>，确认只差你想比较的那一项。很多“改进”其实同时改了两样东西（换了特征，顺手也改了学习率），这样的比较什么也说明不了。tracker.diff 把配置、代码、数据、结果的差别一次列全，就是为了防这种事。</div>
+</section>
+
+<section class="sec">
+<h2>误差分析：按切片看错误</h2>
+<div class="key">总体指标只说错了多少，不说错在哪里。<b>切片</b>是按某个属性把数据分组，分别算指标：段落的类型、长度、所属的类别、是否夹着代码和英文。再从错误里随机抽一批，人工逐条看，归成几类，估计每一类有多少。先估计上限，再决定把力气花在哪。</div>
+<pre data-lang="out" data-title="slices_demo.py 的输出（第 1、2 部分）">1) 默认配置：准确率 49.87%，2593 段里错了 1300 段
+
+2) 按切片看（区间是 95% Wilson 区间）
+   维度      切片              段数  准确率   95% 区间         占全部错误
+   类型      key                381   57.5%   [52.5%, 62.3%]    12.5%
+   类型      lead                53   73.6%   [60.4%, 83.6%]     1.1%
+   类型      li                 674   43.0%   [39.3%, 46.8%]    29.5%
+   类型      note                43   51.2%   [36.8%, 65.4%]     1.6%
+   类型      p                  901   51.9%   [48.7%, 55.2%]    33.3%
+   类型      question            53   45.3%   [32.7%, 58.5%]     2.2%
+   类型      viz-hint           403   49.4%   [44.5%, 54.2%]    15.7%
+   类型      warn                56   32.1%   [21.4%, 45.2%]     2.9%
+   类型      其他                29   48.3%   [31.4%, 65.6%]     1.2%
+   长度      0-29 字            182   47.3%   [40.1%, 54.5%]     7.4%
+   长度      30-59 字           604   41.9%   [38.0%, 45.9%]    27.0%
+   长度      60-119 字          920   52.5%   [49.3%, 55.7%]    33.6%
+   长度      120 字以上         887   53.1%   [49.8%, 56.4%]    32.0%
+   类别      计算机科学基础    1625   60.7%   [58.3%, 63.1%]    49.1%
+   类别      PyTorch            968   31.6%   [28.8%, 34.6%]    50.9%
+   英文字母  不到 30%          2105   51.7%   [49.6%, 53.9%]    78.2%
+   英文字母  超过 30%           488   41.8%   [37.5%, 46.2%]    21.8%</pre>
+<div class="viz" id="viz-slices">
+  <p class="viz-title">按切片看准确率</p>
+  <p class="viz-hint">每个点是一个切片的准确率，横线是 95% 区间，右边的数是段数。竖虚线是总体准确率。切片越小，区间越宽。</p>
+</div>
+<p>最大的差别在类别上：PyTorch 的六门课准确率只有 31.6%，基础课是 60.7%，两者的段落数差不多，各占错误的一半。段落的类型里，警告（warn）只有 32%，可它只有 56 段，区间从 21% 到 45%，很宽；列表项（li）43%、样本多、区间窄，占了将近三成的错误，更值得关心。夹着大量英文的段落准确率低十个百分点，这和字的 n-gram 处理英文单词的方式有关：一个单词被切成一串字母对，信息分散了。</p>
+<pre data-lang="out" data-title="slices_demo.py 的输出（第 3 部分）">3) 最常见的混淆（真实 → 猜成）
+   数据结构与算法 → 程序设计-Python与C++：65 段（5.0%）
+   程序设计-Python与C++ → 数据结构与算法：50 段（3.8%）
+   计算机组成原理 → 操作系统：46 段（3.5%）
+   张量与自动微分 → 模块损失与数据：46 段（3.5%）
+   操作系统 → 计算机组成原理：45 段（3.5%）
+   性能与分布式 → 部署与推理：44 段（3.4%）
+   错误里猜成同一类别（基础课猜成基础课、PyTorch 猜成 PyTorch）的占 83.7%</pre>
+<p>错误里 83.7% 是同一类别内部的混淆：基础课猜成别的基础课，PyTorch 的课猜成别的 PyTorch 课。模型大体知道一段文字属于哪个领域，难在分清领域里的具体课程。这些数字还不能告诉我们这些错误能不能改，这要看具体的段落：</p>
+<pre data-lang="out" data-title="slices_demo.py 的输出（第 4 部分）">4) 随机抽 40 个错误，逐条人工看过（标注在 error_review.json）
+   A 看不出课程   5 个   12.5%   [ 5.5%, 26.1%]
+   B 两门课都讲  19 个   47.5%   [32.9%, 62.5%]
+   C 线索明显   16 个   40.0%   [26.3%, 55.4%]
+   就算 C 类全部修好，准确率最多到 69.9% 左右；A、B 两类要改标签或任务定义</pre>
+<div class="viz" id="viz-review">
+  <p class="viz-title">人工看过的 40 个错误</p>
+  <p class="viz-hint">从 1300 个错误里随机抽出来的，每一条都人工判断过属于哪一类，旁边是判断的理由。点上面的按钮按类别筛选。</p>
+</div>
+<p>40 个错误里，有 5 个脱离上下文谁也判断不了（“逐步播放，看结果的每个元素是怎样算出来的”）；19 个讲的内容两门课都讲，模型猜的那门也说得通（二分调试和二分查找、学习率调度器）；只有 16 个有明确的线索、模型本该判对（IPv4、fork、Conv2d、DDP）。按这个比例，就算把第三类全部修好，准确率最多到七成左右。剩下的问题不在模型上，在任务定义上：要么允许一段属于多门课，要么只在类别这一级评测。</p>
+<div class="note" data-label="为什么要人工看">切片能找出“哪里错得多”，人工看才能回答“为什么错、能不能改”。40 个样本得出的比例，区间很宽（C 类 40%，区间 26% 到 55%），但足够决定方向：花一周改模型，最多能改掉四成左右的错误。这种估计叫<b>天花板分析</b>，在动手之前做，往往能省下大量白费的工夫。</div>
+<pre data-lang="out" data-title="slices_demo.py 的输出（第 5 部分）">5) 换成实验记录里排第一的配置（三字片段，alpha 0.01），看改进落在哪
+   总体：49.87% → 52.10%
+   key              57.5% →  59.1%   +1.6%  [-0.8%, +4.2%]
+   lead             73.6% →  75.5%   +1.9%  [-3.8%, +7.5%]
+   li               43.0% →  46.9%   +3.9%  [+1.8%, +6.1%]
+   note             51.2% →  55.8%   +4.7%  [+0.0%, +11.6%]
+   p                51.9% →  53.6%   +1.7%  [-0.1%, +3.4%]
+   question         45.3% →  43.4%   -1.9%  [-11.3%, +7.5%]
+   viz-hint         49.4% →  51.4%   +2.0%  [-1.5%, +5.2%]
+   warn             32.1% →  33.9%   +1.8%  [-3.6%, +7.1%]
+   其他             48.3% →  48.3%   +0.0%  [-10.3%, +10.3%]
+   0-29 字          47.3% →  45.1%   -2.2%  [-7.7%, +3.3%]
+   30-59 字         41.9% →  44.2%   +2.3%  [-0.2%, +4.8%]
+   60-119 字        52.5% →  54.1%   +1.6%  [-0.3%, +3.5%]
+   120 字以上       53.1% →  56.8%   +3.7%  [+2.1%, +5.2%]
+   计算机科学基础   60.7% →  62.5%   +1.8%  [+0.4%, +3.2%]
+   PyTorch          31.6% →  34.6%   +3.0%  [+1.3%, +4.8%]
+   不到 30%         51.7% →  53.4%   +1.7%  [+0.6%, +2.9%]
+   超过 30%         41.8% →  46.5%   +4.7%  [+1.8%, +7.8%]
+   人工看过的 40 个错误里，新配置改对了：A 类 1/5，B 类 0/19，C 类 3/16</pre>
+<div class="viz" id="viz-fix">
+  <p class="viz-title">改进落在哪些切片上</p>
+  <p class="viz-hint">每一行是一个切片，灰点是默认配置，蓝点是加了三字片段的配置；右边是差值和它的 95% 区间（对这个切片里的段落做配对自助法）。区间不跨过 0 的用实心标出。</p>
+</div>
+<p>换了配置之后，总体从 49.9% 升到 52.1%。按切片看：英文多的段落涨了 4.7 个百分点（区间 +1.8 到 +7.8），三字片段能拼出更长的英文片段；120 字以上的长段落 +3.7；短于 30 字的段落反而降了 2.2，不过区间很宽，说明不了什么。人工看过的 40 个错误里，新配置改对了 C 类 16 个里的 3 个、A 类的 1 个，B 类一个没改对，和天花板分析的判断一致。</p>
+<div class="warn">切片越多，越容易碰上“显著”的假象：17 个切片，每个都用 95% 区间，就算改进完全无效，平均也会有将近一个切片的区间不跨 0。要看的切片最好事先定好，样本少的切片只当线索，不当结论。</div>
+</section>
+
+<section class="sec">
+<h2>交付可复现的结果</h2>
+<div class="key">交付一个结果，交的不只是一个数字，而是让别人在另一台机器上<b>用一条命令重跑出这个数字</b>所需的一切：代码、数据（或取得它的方法和哈希）、环境、完整配置、命令，以及预期的结果和允许的误差。</div>
+<pre data-lang="out" data-title="exp_demo.py 的输出（第 5 部分）">5) 复现排第一的运行：只凭它目录里的 config.json
+   重新运行：准确率 52.10%，2593 个预测里 2593 个和原来相同
+   数据哈希：记录的 c63daba5，现在的 c63daba5
+   如果数据少了最后一行：数据哈希变成 022ab458，
+   编号从 91a4bd0f 变成 32e8af65，不会被误认为跑过</pre>
+<p>只凭运行目录里的 config.json，重新运行一次，2593 个预测一个不差。朴素贝叶斯没有随机性，所以可以要求逐位相同；上一章的神经网络在同一台机器的 CPU 上也能做到，换到 GPU 或者换了库版本，就只能要求在误差范围之内。数据少了一行，哈希就变，编号也跟着变：追踪工具不会把它当成已经跑过的实验。</p>
+<table>
+  <thead><tr><th>交付物</th><th>这门课里的做法</th><th>检查方法</th></tr></thead>
+  <tbody>
+    <tr><td>代码</td><td>文件哈希记在 meta.json；用 git 时记提交号，并确认工作区是干净的</td><td>哈希和记录的一致</td></tr>
+    <tr><td>数据</td><td>内容哈希（03 门课的数据版本清单）</td><td>重新计算哈希，和记录的一致</td></tr>
+    <tr><td>环境</td><td>Python、numpy 的版本；正式项目用锁定文件或容器（06 门课）</td><td>在一台干净的机器上照着装一遍</td></tr>
+    <tr><td>配置与命令</td><td>合并后的完整配置；一条命令就能重跑</td><td>只凭这两样，重跑出同样的结果</td></tr>
+    <tr><td>预期结果</td><td>确定性的：逐位相同；有随机性的：多个种子的平均值和区间</td><td>重跑的结果落在说明的范围之内</td></tr>
+    <tr><td>报告</td><td>主结果表（平均 ± 标准差，几个种子）、每一类的结果、已知的问题</td><td>别人读完知道这个结果在哪些情况下不成立</td></tr>
+  </tbody>
+</table>
+<div class="tip">最可靠的检查是<b>复现测试</b>：请一个没参与项目的人，在一台干净的机器上，只照着 README 重跑一遍。卡住的每一步，都是交付物里缺的东西。</div>
+</section>
+
+<section class="end" id="summary">
+<h2>本章小结</h2>
+<div class="summary-grid">
+  <div><b>记什么</b>代码版本、数据版本、完整配置、种子、环境；指标、曲线、每个样本的预测；以及为什么跑这次。标准是别人凭这些能重跑出来。</div>
+  <div><b>运行目录</b>每次一个目录，编号是配置、代码、数据的哈希：输入相同就认出跑过，输入变了就是新实验。追踪工具是同样的结构加一个网页。</div>
+  <div><b>配置</b>默认值 → 文件 → 命令行，逐层覆盖，记下来源。不认识的键立刻报错，类型和范围开跑前检查。存合并后的完整配置。</div>
+  <div><b>比较</b>先确认可比，再看配置差在哪、每一类差在哪。排名靠前的差距很小时，按超参数分组看规律，别只看第一名。</div>
+  <div><b>误差分析</b>按切片找错得多的地方，人工看一批错误归类，估计天花板：40 个错误里只有 16 个是模型本该判对的，改模型最多到七成。</div>
+  <div><b>交付</b>代码、数据、环境、配置、命令、预期结果和容差。只凭 config.json 重跑，2593 个预测一个不差。复现测试找出缺了什么。</div>
+</div>
+</section>
+
+<section class="end" id="exercises">
+<h2>练习</h2>
+<ol class="exercises">
+  <li>tracker.py 的编号不包括随机种子以外的“运行环境”（Python 和 numpy 的版本）。如果升级了 numpy，同样的配置会得到同一个编号吗？这会带来什么问题？你会怎样改？ <span class="lvl e">基础</span>
+    <details><summary>查看解答</summary><p>会得到同一个编号，因为编号只由配置、代码哈希、数据哈希决定；done() 会认为已经跑过而跳过。如果新版本的 numpy 改变了数值结果（比如求和顺序、随机数生成器），旧结果就被错当成新环境下的结果。可以把库的版本也放进编号的输入里；或者保留现有编号，但在比较时检查 meta 里的环境是否一致，不一致就提示。前者更安全，后者能避免小版本升级就让全部缓存失效。</p></details></li>
+  <li>给 config.py 加一个功能：配置文件里可以写 <code>"extends": "base.json"</code>，先读 base.json，再用本文件覆盖。来源要怎样记？会出现什么新的错误情况？ <span class="lvl m">进阶</span>
+    <details><summary>查看解答</summary><p>递归地先加载被继承的文件，再加载本文件，来源记成具体的文件名（“文件 base.json”“文件 trigram.json”），这样能看出每一项来自哪一层继承。新的错误情况：循环继承（a 继承 b，b 又继承 a），要记下已经在加载的文件，发现重复就报错；被继承的文件不存在；相对路径要相对于当前配置文件所在的目录解析，而不是当前工作目录。</p></details></li>
+  <li>slices_demo.py 的切片有 17 个。如果改进完全无效（新旧模型的预测只是随机地不同），每个切片都算 95% 区间，大约会有几个切片的区间不跨过 0？怎样减少这种误报？ <span class="lvl m">进阶</span>
+    <details><summary>查看解答</summary><p>每个切片有大约 5% 的机会“显著”，17 个切片平均约 0.85 个，至少出现一个的概率约 1 − 0.95¹⁷ ≈ 58%（切片之间有重叠，实际略有不同）。减少误报的办法：事先定好要看的少数几个切片；用 Bonferroni 校正，把每个区间放宽到 1 − 0.05/17 的置信水平；把小切片上的发现当成假设，换一份数据再验证。</p></details></li>
+  <li>人工看的 40 个错误里，A 类（看不出课程）有 5 个。你会怎样改数据或者改任务，让这类样本不再拉低指标，同时又不是在“作弊”？ <span class="lvl m">进阶</span>
+    <details><summary>查看解答</summary><p>几种做法：在数据清洗阶段（03 门课）给这类段落打上“上下文相关”的标记，评测时单独报告它们，而不是悄悄删掉；或者给模型更多的上下文，比如把所在小节的标题拼进输入；或者允许模型说“不确定”，按覆盖率和准确率两条曲线评测。关键是改动要在看测试结果之前定好、对训练和评测一视同仁，并在报告里写明，否则就是挑对自己有利的样本。</p></details></li>
+  <li>设计一个“复现测试”的自动化脚本：给定一个运行目录，它要检查什么、按什么顺序检查、什么情况下判定失败？对于有随机性的神经网络实验，判定标准该怎样定？ <span class="lvl h">挑战</span>
+    <details><summary>查看解答</summary><p>顺序：先检查环境（库版本是否和 meta.json 一致，不一致给出警告）；再检查代码和数据的哈希（不一致直接失败，因为跑出来也不是同一个实验）；然后按 config.json 重跑；最后比较结果。确定性的实验要求预测逐个相同；有随机性的实验，按上一章的方法，用同样的几个种子重跑，要求每个种子的成绩都落在原记录的平均值 ± 若干个标准差之内，或者平均值的差落在配对区间之内。容差要在交付时就写明，而不是复现失败之后再放宽。</p></details></li>
+</ol>
+</section>
+
+<section class="end" id="more">
+<h2>配套代码与延伸阅读</h2>
+<ul class="resources">
+  <li><a href="代码示例/tracker.py">tracker.py</a> <span class="muted">— 从零写的实验追踪：运行目录、按内容算编号、读出全部运行、比较两次运行</span></li>
+  <li><a href="代码示例/config.py">config.py</a> <span class="muted">— 从零写的配置管理：三层合并、记录来源、键名和类型检查</span></li>
+  <li><a href="代码示例/exp.py">exp.py</a>、<a href="代码示例/exp_demo.py">exp_demo.py</a> <span class="muted">— 一次实验的定义，以及运行目录、配置、一组实验、比较、复现的演示</span></li>
+  <li><a href="代码示例/slices_demo.py">slices_demo.py</a>、<a href="代码示例/error_review.json">error_review.json</a> <span class="muted">— 切片、混淆、40 个错误的人工标注、改进落在哪些切片上</span></li>
+  <li><a href="https://mlflow.org/docs/latest/tracking.html" target="_blank" rel="noopener">MLflow Tracking</a> <span class="muted">— 参数、指标、产物的记录方式，和 tracker.py 一一对应</span></li>
+  <li><a href="https://hydra.cc/docs/intro/" target="_blank" rel="noopener">Hydra</a> <span class="muted">— 分层配置和命令行覆盖的完整实现</span></li>
+  <li><a href="https://www.cs.mcgill.ca/~jpineau/ReproducibilityChecklist.pdf" target="_blank" rel="noopener">The Machine Learning Reproducibility Checklist</a> <span class="muted">— 交付结果时要说明的事项</span></li>
+  <li><a href="https://papers.nips.cc/paper/5656-hidden-technical-debt-in-machine-learning-systems" target="_blank" rel="noopener">Hidden Technical Debt in Machine Learning Systems</a> <span class="muted">— 配置、实验管理这类“胶水”为什么会成为机器学习系统的主要负担</span></li>
+</ul>
+</section>
+
+</main>
+<script src="../assets/courses.js"></script>
+<script src="../assets/cs.js"></script>
+<script src="../assets/viz.js"></script>
+<script>
+const D = {"exp":{"files":{"config.json":"{\n \"data\": {\n  \"drop_kinds\": [],\n  \"min_len\": 0\n },\n \"eval\": {\n  \"folds\": 5,\n  \"seed\": 0\n },\n \"features\": {\n  \"ngram\": [\n   1,\n   2\n  ],\n  \"words\": false\n },\n \"model\": {\n  \"alpha\": 0.1,\n  \"prior\": true\n }\n}","meta.json":"{\n \"code\": {\n  \"common.py\": \"54c83b3ab027\",\n  \"exp.py\": \"851fc335b23e\",\n  \"metrics.py\": \"30a8a7c1ea54\",\n  \"textclf.py\": \"6e4204bff2cd\"\n },\n \"command\": \"exp_demo.py exp.json\",\n \"data\": {\n  \"paragraphs-clean.jsonl\": \"c63daba585f2\"\n },\n \"numpy\": \"2.2.6\",\n \"python\": \"3.12.10\",\n \"start\": \"2026-12-24 10:22:42\"\n}","metrics.jsonl":"{\"step\": 0, \"acc\": 0.4594, \"n\": 566}\n{\"step\": 1, \"acc\": 0.5142, \"n\": 529}\n{\"step\": 2, \"acc\": 0.5584, \"n\": 539}\n{\"step\": 3, \"acc\": 0.417, \"n\": 494}\n{\"step\": 4, \"acc\": 0.5462, \"n\": 465}\n","preds.json":"[\n 7,\n 8,\n 7,\n 2,\n 3,\n 9,\n 4,\n 8,\n 7,\n 7,\n 8,\n 8,\n 8,\n 7,\n 7,\n 3,\n 7,\n 7,\n 7,\n 7,\n 7,\n 7,\n 7,\n 7,\n 1,\n 7,\n 8,\n 8,\n 5,\n 5 …","summary.json":"{\n \"acc\": 0.4987,\n \"f1\": {\n  \"CNN与Transformer\": 0.3699,\n  \"张量与自动微分\": 0.1603,\n  \"性能与分布式\": 0.475,\n  \"操作系统\": 0.426,\n  \"数据库系统\": 0.6681,\n  \"数据结构与算法\": 0.6621,\n  \"模块损失与数据\": 0.0662,\n  \"程序设计-Python与C++\": 0.5691,\n  \"计算机组成原理\": 0.5161,\n  \"计算机网络\": 0.8063,\n  \"训练验证与复现\": 0.3967,\n  \"部署与推理\": 0.3003\n },\n \"macro_f1\": 0.4513,\n \"seconds\": 0.85\n}"},"first_id":"be31d39b","resolved":[["data.min_len","0","默认"],["data.drop_kinds","[]","默认"],["features.ngram","[1, 2, 3]","文件"],["features.words","true","命令行"],["model.alpha","0.01","命令行"],["model.prior","true","默认"],["eval.folds","5","默认"],["eval.seed","0","默认"]],"errors":[["mdoel.alpha=0.1","命令行：没有 mdoel.alpha 这一项，是不是 model.alpha？"],["model.alpha=abc","命令行：model.alpha 应该是 float，得到的是 'abc'"],["eval.folds=1","命令行：eval.folds = 1 不合法，要求 ≥ 2"],["features.ngram=[1,5]","命令行：features.ngram = [1, 5] 不合法，要求 1 到 4 之间的整数"]],"runs":[{"id":"91a4bd0f","cfg":{"data.drop_kinds":[],"data.min_len":0,"eval.folds":5,"eval.seed":0,"features.ngram":[1,2,3],"features.words":false,"model.alpha":0.01,"model.prior":true},"acc":0.521,"f1":0.4765,"per":{"CNN与Transformer":0.4385,"张量与自动微分":0.2124,"性能与分布式":0.4767,"操作系统":0.4908,"数据库系统":0.6992,"数据结构与算法":0.6609,"模块损失与数据":0.0797,"程序设计-Python与C++":0.5879,"计算机组成原理":0.5217,"计算机网络":0.8219,"训练验证与复现":0.4011,"部署与推理":0.3272}},{"id":"715316e1","cfg":{"data.drop_kinds":[],"data.min_len":0,"eval.folds":5,"eval.seed":0,"features.ngram":[1,2,3],"features.words":false,"model.alpha":0.03,"model.prior":true},"acc":0.5202,"f1":0.4761,"per":{"CNN与Transformer":0.4385,"张量与自动微分":0.2044,"性能与分布式":0.4771,"操作系统":0.4771,"数据库系统":0.6983,"数据结构与算法":0.6735,"模块损失与数据":0.0857,"程序设计-Python与C++":0.5838,"计算机组成原理":0.5295,"计算机网络":0.8196,"训练验证与复现":0.3936,"部署与推理":0.3316}},{"id":"19b7dfc1","cfg":{"data.drop_kinds":[],"data.min_len":0,"eval.folds":5,"eval.seed":0,"features.ngram":[1,2,3],"features.words":true,"model.alpha":0.01,"model.prior":true},"acc":0.5195,"f1":0.4751,"per":{"CNN与Transformer":0.4319,"张量与自动微分":0.2096,"性能与分布式":0.4755,"操作系统":0.4897,"数据库系统":0.6966,"数据结构与算法":0.6517,"模块损失与数据":0.0733,"程序设计-Python与C++":0.5871,"计算机组成原理":0.5255,"计算机网络":0.8196,"训练验证与复现":0.4053,"部署与推理":0.336}},{"id":"af9640b0","cfg":{"data.drop_kinds":[],"data.min_len":0,"eval.folds":5,"eval.seed":0,"features.ngram":[1,2,3],"features.words":true,"model.alpha":0.03,"model.prior":true},"acc":0.5183,"f1":0.4742,"per":{"CNN与Transformer":0.4262,"张量与自动微分":0.2105,"性能与分布式":0.4734,"操作系统":0.4805,"数据库系统":0.6955,"数据结构与算法":0.6667,"模块损失与数据":0.0803,"程序设计-Python与C++":0.5833,"计算机组成原理":0.5257,"计算机网络":0.8189,"训练验证与复现":0.3989,"部署与推理":0.3307}},{"id":"3bd840c5","cfg":{"data.drop_kinds":[],"data.min_len":0,"eval.folds":5,"eval.seed":0,"features.ngram":[1,2,3],"features.words":true,"model.alpha":0.1,"model.prior":true},"acc":0.5148,"f1":0.4659,"per":{"CNN与Transformer":0.4067,"张量与自动微分":0.1918,"性能与分布式":0.4766,"操作系统":0.4619,"数据库系统":0.6895,"数据结构与算法":0.6735,"模块损失与数据":0.0813,"程序设计-Python与C++":0.5861,"计算机组成原理":0.5171,"计算机网络":0.8125,"训练验证与复现":0.3842,"部署与推理":0.3101}},{"id":"22ecb20b","cfg":{"data.drop_kinds":[],"data.min_len":0,"eval.folds":5,"eval.seed":0,"features.ngram":[1,2,3],"features.words":false,"model.alpha":0.1,"model.prior":true},"acc":0.5133,"f1":0.4631,"per":{"CNN与Transformer":0.4013,"张量与自动微分":0.1735,"性能与分布式":0.4731,"操作系统":0.4486,"数据库系统":0.6908,"数据结构与算法":0.6769,"模块损失与数据":0.082,"程序设计-Python与C++":0.5831,"计算机组成原理":0.5227,"计算机网络":0.8102,"训练验证与复现":0.3842,"部署与推理":0.3109}},{"id":"1ed1bdd2","cfg":{"data.drop_kinds":[],"data.min_len":0,"eval.folds":5,"eval.seed":0,"features.ngram":[1,2],"features.words":true,"model.alpha":0.03,"model.prior":true},"acc":0.5056,"f1":0.4609,"per":{"CNN与Transformer":0.3823,"张量与自动微分":0.1732,"性能与分布式":0.4796,"操作系统":0.451,"数据库系统":0.685,"数据结构与算法":0.6507,"模块损失与数据":0.0854,"程序设计-Python与C++":0.5506,"计算机组成原理":0.5386,"计算机网络":0.811,"训练验证与复现":0.4043,"部署与推理":0.3194}},{"id":"be686a3a","cfg":{"data.drop_kinds":[],"data.min_len":0,"eval.folds":5,"eval.seed":0,"features.ngram":[1,2],"features.words":false,"model.alpha":0.03,"model.prior":true},"acc":0.5033,"f1":0.4583,"per":{"CNN与Transformer":0.3932,"张量与自动微分":0.1638,"性能与分布式":0.4721,"操作系统":0.4344,"数据库系统":0.6765,"数据结构与算法":0.6655,"模块损失与数据":0.086,"程序设计-Python与C++":0.549,"计算机组成原理":0.5305,"计算机网络":0.804,"训练验证与复现":0.4121,"部署与推理":0.3122}},{"id":"af5250fd","cfg":{"data.drop_kinds":[],"data.min_len":0,"eval.folds":5,"eval.seed":0,"features.ngram":[1,2],"features.words":true,"model.alpha":0.01,"model.prior":true},"acc":0.5025,"f1":0.4551,"per":{"CNN与Transformer":0.3793,"张量与自动微分":0.1659,"性能与分布式":0.4697,"操作系统":0.4419,"数据库系统":0.6778,"数据结构与算法":0.644,"模块损失与数据":0.0532,"程序设计-Python与C++":0.5362,"计算机组成原理":0.5529,"计算机网络":0.811,"训练验证与复现":0.4021,"部署与推理":0.3272}},{"id":"fe6b4f5c","cfg":{"data.drop_kinds":[],"data.min_len":0,"eval.folds":5,"eval.seed":0,"features.ngram":[1,2],"features.words":true,"model.alpha":0.1,"model.prior":true},"acc":0.5006,"f1":0.4548,"per":{"CNN与Transformer":0.3618,"张量与自动微分":0.1724,"性能与分布式":0.4712,"操作系统":0.4449,"数据库系统":0.6767,"数据结构与算法":0.6575,"模块损失与数据":0.0714,"程序设计-Python与C++":0.5686,"计算机组成原理":0.5188,"计算机网络":0.812,"训练验证与复现":0.3904,"部署与推理":0.3113}},{"id":"06becdce","cfg":{"data.drop_kinds":[],"data.min_len":0,"eval.folds":5,"eval.seed":0,"features.ngram":[1,2],"features.words":false,"model.alpha":0.01,"model.prior":true},"acc":0.4998,"f1":0.4524,"per":{"CNN与Transformer":0.3849,"张量与自动微分":0.1624,"性能与分布式":0.4697,"操作系统":0.4273,"数据库系统":0.6695,"数据结构与算法":0.6542,"模块损失与数据":0.0692,"程序设计-Python与C++":0.5369,"计算机组成原理":0.5428,"计算机网络":0.8071,"训练验证与复现":0.3945,"部署与推理":0.311}},{"id":"be31d39b","cfg":{"data.drop_kinds":[],"data.min_len":0,"eval.folds":5,"eval.seed":0,"features.ngram":[1,2],"features.words":false,"model.alpha":0.1,"model.prior":true},"acc":0.4987,"f1":0.4513,"per":{"CNN与Transformer":0.3699,"张量与自动微分":0.1603,"性能与分布式":0.475,"操作系统":0.426,"数据库系统":0.6681,"数据结构与算法":0.6621,"模块损失与数据":0.0662,"程序设计-Python与C++":0.5691,"计算机组成原理":0.5161,"计算机网络":0.8063,"训练验证与复现":0.3967,"部署与推理":0.3003}},{"id":"0940b927","cfg":{"data.drop_kinds":[],"data.min_len":0,"eval.folds":5,"eval.seed":0,"features.ngram":[1,2],"features.words":true,"model.alpha":0.3,"model.prior":true},"acc":0.4875,"f1":0.4312,"per":{"CNN与Transformer":0.295,"张量与自动微分":0.1333,"性能与分布式":0.4213,"操作系统":0.4316,"数据库系统":0.6709,"数据结构与算法":0.6586,"模块损失与数据":0.0364,"程序设计-Python与C++":0.5505,"计算机组成原理":0.5094,"计算机网络":0.8016,"训练验证与复现":0.3904,"部署与推理":0.2757}},{"id":"a53ebd75","cfg":{"data.drop_kinds":[],"data.min_len":0,"eval.folds":5,"eval.seed":0,"features.ngram":[1,2,3],"features.words":true,"model.alpha":0.3,"model.prior":true},"acc":0.4867,"f1":0.4246,"per":{"CNN与Transformer":0.3094,"张量与自动微分":0.1442,"性能与分布式":0.4257,"操作系统":0.4331,"数据库系统":0.6789,"数据结构与算法":0.6573,"模块损失与数据":0.0215,"程序设计-Python与C++":0.5566,"计算机组成原理":0.5,"计算机网络":0.7939,"训练验证与复现":0.3132,"部署与推理":0.2615}},{"id":"09403f39","cfg":{"data.drop_kinds":[],"data.min_len":0,"eval.folds":5,"eval.seed":0,"features.ngram":[1,2,3],"features.words":false,"model.alpha":0.3,"model.prior":true},"acc":0.4855,"f1":0.4224,"per":{"CNN与Transformer":0.3055,"张量与自动微分":0.1346,"性能与分布式":0.4248,"操作系统":0.438,"数据库系统":0.6842,"数据结构与算法":0.6573,"模块损失与数据":0.0217,"程序设计-Python与C++":0.5515,"计算机组成原理":0.5009,"计算机网络":0.7924,"训练验证与复现":0.3,"部署与推理":0.2579}},{"id":"2dd3f49e","cfg":{"data.drop_kinds":[],"data.min_len":0,"eval.folds":5,"eval.seed":0,"features.ngram":[1,2],"features.words":false,"model.alpha":0.3,"model.prior":true},"acc":0.4844,"f1":0.4285,"per":{"CNN与Transformer":0.3043,"张量与自动微分":0.1339,"性能与分布式":0.4293,"操作系统":0.4269,"数据库系统":0.6653,"数据结构与算法":0.6643,"模块损失与数据":0.0362,"程序设计-Python与C++":0.5469,"计算机组成原理":0.5037,"计算机网络":0.789,"训练验证与复现":0.3716,"部署与推理":0.27}}]},"slices":{"courses":["CNN与Transformer","张量与自动微分","性能与分布式","操作系统","数据库系统","数据结构与算法","模块损失与数据","程序设计-Python与C++","计算机组成原理","计算机网络","训练验证与复现","部署与推理"],"slices":[["类型","key",381,0.5748031496062992,0.5246582414163227,0.6234546988206636,0.12461538461538461],["类型","lead",53,0.7358490566037735,0.6041933547921376,0.8356264614481239,0.010769230769230769],["类型","li",674,0.43026706231454004,0.3933876383813876,0.4679368663853511,0.2953846153846154],["类型","note",43,0.5116279069767442,0.36752308364408054,0.6538255255556065,0.016153846153846154],["类型","p",901,0.5194228634850167,0.4867863322401068,0.5518944771508248,0.3330769230769231],["类型","question",53,0.4528301886792453,0.32657579062351566,0.585460246128432,0.022307692307692306],["类型","viz-hint",403,0.49379652605459057,0.4452734363780501,0.5424367640185647,0.15692307692307692],["类型","warn",56,0.32142857142857145,0.2140099472090593,0.4517736019575339,0.02923076923076923],["类型","其他",29,0.4827586206896552,0.3138609003643046,0.6556897823987706,0.011538461538461539],["长度","0-29 字",182,0.4725274725274725,0.4013152835086617,0.5448754101062254,0.07384615384615385],["长度","30-59 字",604,0.41887417218543044,0.38016151613499877,0.458612232236222,0.27],["长度","60-119 字",920,0.525,0.4926943992145866,0.5570976939609055,0.33615384615384614],["长度","120 字以上",887,0.5310033821871477,0.49809904476305045,0.5636403359670159,0.32],["类别","计算机科学基础",1625,0.6073846153846154,0.5834149468013463,0.6308477723215429,0.4907692307692308],["类别","PyTorch",968,0.31611570247933884,0.2876011009056454,0.34608400611808876,0.5092307692307693],["英文字母","不到 30%",2105,0.5173396674584323,0.4959808100131779,0.5386353531377139,0.7815384615384615],["英文字母","超过 30%",488,0.4180327868852459,0.3750779692936992,0.46226799137020724,0.21846153846153846]],"pairs":[[5,7,65],[7,5,50],[8,3,46],[1,6,46],[3,8,45],[2,11,44],[6,10,41],[4,3,39],[11,2,38],[10,6,34]],"review":[["7","C","“变量”是程序设计的线索","程序设计-Python与C++","计算机网络","记住数据——用变量给数据起名字（1.3 节）；"],["122","B","循环边界，算法课也讲","程序设计-Python与C++","数据结构与算法","循环边界最容易差一。range(1, n) 是 1 到 n−1，不含 n；C++ 的 i < n 和 i <= n 差一轮。检查方法：用 n = 0、1、2 这"],["157","C","输入校验的编程练习","程序设计-Python与C++","计算机组成原理","为输入校验程序加一个功能：用户输入错误时不退出，而是提示后重新输入，直到得到 0–100 的整数。要求最多尝试 3 次，3 次都失败则输出“放弃”。"],["229","C","装饰器是 Python 语言特性","程序设计-Python与C++","模块损失与数据","@timed 只是语法糖：把 slow_sum 传给 timed，再用返回的 wrapper 替换原来的名字。之后调用 slow_sum 实际调用的是 wrap"],["255","B","动态数组，数据结构课也讲","程序设计-Python与C++","数据结构与算法","Python 的 list 和 C++ 的 std::vector 都是动态数组：元素在内存中连续存放，按下标访问只需一步；在末尾追加平均很快；在开头或中间插入"],["592","A","依赖版本冲突，脱离上下文看不出是哪门课","程序设计-Python与C++","操作系统","项目 A 需要 numpy 1.x，项目 B 需要 numpy 2.x。"],["624","B","调试用二分，和二分查找相通","程序设计-Python与C++","数据结构与算法","二分：代码太长就在中间打印状态，看错误发生在前半还是后半；输入太大就切一半试；不知道是哪次修改引入的，就在版本历史上二分（git bisect）。"],["682","B","git bisect 的次数就是二分查找","程序设计-Python与C++","数据结构与算法","有 1024 次提交，已知第一个正常、最后一个有 bug。用二分法最多需要测试几次才能找到引入 bug 的那次提交？如果每次测试要 5 分钟，逐个测试最坏要多久"],["1248","A","泛泛的方法论","数据结构与算法","程序设计-Python与C++","这是经验法则，不是机械规则。很多问题需要组合使用多种方法。"],["1286","C","归并排序、快速排序","数据结构与算法","程序设计-Python与C++","merge_sort.py、quick_sort.py — 分治"],["1834","B","循环顺序与缓存，算法课也讲","计算机组成原理","数据结构与算法","矩阵乘法 C = A × B 有 6 种循环顺序（ijk、ikj、jik……）。数组按行存放时，哪种顺序对缓存最友好？为什么？"],["1859","C","MESI 缓存一致性协议","计算机组成原理","操作系统","关键规则只有一条：写之前必须独占。一个核要写处于 S 状态的行，必须先广播“失效”消息，让所有其他副本变成 I；之后别人再读，就会缺失并从持有 M 的核那里拿到"],["2033","C","fork","操作系统","性能与分布式","每次 fork 都让进程数翻倍：1 → 2 → 4 → 8，共 8 个进程。"],["2515","C","IPv4、CIDR","计算机网络","计算机组成原理","IPv4 地址是 32 位，写成 4 个十进制数（点分十进制），如 192.168.10.37。地址分成两部分：前面的网络前缀标识一个子网，后面的主机部分标识子"],["2831","C","1:N、M:N 的联系","数据库系统","计算机组成原理","单步执行。可以切换授课联系的基数，比较 1:N 和 M:N 的不同结果。"],["3082","C","CAP、PACELC","数据库系统","计算机组成原理","CAP 常被误解为“三选二”，其实网络分区不是可以选择放弃的东西，真正的选择只发生在分区期间。没有分区时，系统面对的是另一个取舍：延迟与一致性——等更多副本确认"],["3117","A","例子的开头，看不出要讲什么","张量与自动微分","计算机网络","某快递公司没有公布计价规则，你手里只有 8 张收据："],["3149","B","线性模型和参数，两门 PyTorch 入门课都讲","张量与自动微分","模块损失与数据","先猜函数的形状。这里猜它是一条直线：ŷ = w·x + b。w（斜率，每公斤多少钱）和 b（截距，首重价）叫参数；ŷ（读作 y-hat）是模型的预测。形状定了以"],["3287","C","张量的整数下标和切片","张量与自动微分","CNN与Transformer","注意结果形状的规律：x[1] 用整数选了第 0 维，这一维消失，结果是长 6 的向量；x[1:2] 用切片选同样的一行，结果是 (1, 6)，维度保留。很多形状"],["3296","A","交互说明，没有内容","张量与自动微分","性能与分布式","逐步播放，看结果的每个元素是怎样算出来的。"],["3330","B","设备速度，性能课也讲","张量与自动微分","性能与分布式","数据来自本章 device_speed.py 在本机（RTX 3050 笔记本 GPU）上的一次运行；换一台机器数字会不同，量级关系不变。"],["3334","B","张量形状，提到了全局平均池化","张量与自动微分","CNN与Transformer","(3, 32, 32)、(8, 32, 32)、(8, 1, 32, 32)、(8, 3)（对每张图每个通道求平均，第五阶段的全局平均池化就是这个）、(8, 3"],["3477","B","全连接层参数量，引出卷积","模块损失与数据","CNN与Transformer","参数几乎都集中在第一层：784 × 128 的权重矩阵就有十万个数。这也是为什么图像不适合直接用全连接层处理：图片再大一点，第一层的参数就会爆炸（阶段 04 的"],["3540","B","损失和参数更新，训练课也讲","模块损失与数据","训练验证与复现","怎样把“好不好”变成一个可以优化的数？参数又该怎样更新？"],["3547","C","MSE 和 L1 损失","模块损失与数据","训练验证与复现","横轴是误差 ŷ − y。误差为 4 时，MSE 的惩罚是 16，L1 只有 4。"],["3588","B","学习率调度器，训练课也讲","模块损失与数据","训练验证与复现","调度器的 step() 要在优化器的 step() 之后调用；按 epoch 调度的就每个 epoch 调一次，按 step 调度的（比如 OneCycleLR"],["3639","B","用验证集选超参数，内容其实更像训练验证课","模块损失与数据","训练验证与复现","为什么不直接用测试集选超参数？因为每用它做一次选择，你就把一点关于测试集的信息“泄露”进了模型。试了 100 种配置、挑出测试集上最好的那个，报告的成绩就会偏乐"],["3918","B","BatchNorm 的论文，两门课都引用","训练验证与复现","模块损失与数据","Ioffe & Szegedy：Batch Normalization"],["3941","C","last.pt 和 best.pt","训练验证与复现","模块损失与数据","常见做法是保存两份：last.pt 每个 epoch 覆盖一次，用来断点续训；best.pt 在验证指标刷新时保存，用来部署和报告。大模型的检查点很大，只保留最"],["4047","C","Conv2d 和 MaxPool2d","CNN与Transformer","张量与自动微分","输入 32 × 32，依次经过：Conv2d(k=5, p=0, s=1)、MaxPool2d(2)、Conv2d(k=3, p=1, s=2)。每一步输出多大"],["4184","C","LayerNorm 的位置","CNN与Transformer","性能与分布式","原论文把 LayerNorm 放在残差相加之后（Post-LN），层数多了很难训练，需要很小心的学习率预热。GPT-2 起改成放在子层之前（Pre-LN，本章的"],["4228","B","采样温度，推理课也讲","CNN与Transformer","部署与推理","同一个随机种子、同样的设置，生成的文字完全相同；换一个种子就是另一段文字。“温度”这个名字来自统计物理：玻尔兹曼分布里，温度越高，系统处在各个状态的概率越平均。"],["4285","B","CPU 和 GPU 之间搬数据，张量课也讲","性能与分布式","张量与自动微分","最常见的性能问题之一，是在训练循环里不知不觉地来回搬数据：每一步都 loss.item()、.cpu().numpy() 或者在 CPU 上建一个张量再和 GP"],["4366","A","承上启下的句子","性能与分布式","程序设计-Python与C++","有了这张分布图，再按“每次只改一处、改完再测”的办法往下走："],["4387","B","算术强度，推理课也讲","性能与分布式","部署与推理","一个运算的用时受两样东西限制：算力（每秒多少次浮点运算）和显存带宽（每秒能读写多少字节）。算术强度 = 浮点运算次数 ÷ 读写显存的字节数。强度低的运算，算得再"],["4407","B","torch.compile，推理课也讲","性能与分布式","部署与推理","编译不是免费的：第一次调用要花几十秒甚至几分钟；输入形状变化（比如最后一个批次更小）可能触发重新编译。所以 torch.compile 适合形状固定、要跑很多步"],["4570","C","DDP","性能与分布式","模块损失与数据","Li 等：PyTorch Distributed: Experiences on Accelerating Data Parallel Training — D"],["4640","B","Dropout 和 BatchNorm 在推理时的行为，训练课也讲","部署与推理","训练验证与复现","Dropout 仍在随机置零，同一个输入每次的输出都不一样，平均来说偏差不大，但结果不可复现。BatchNorm 用当前批次的统计量，输出取决于同批的其他样本；"],["4720","B","蒸馏，训练课也可能讲","部署与推理","训练验证与复现","蒸馏最有用的场景是有标签的数据很少、没标签的数据很多。只有 1000 张有标签的图时，学生（2.5 万个参数的 MLP）只有 0.8004；让老师给 6 万张图"],["4868","C","投机解码","部署与推理","程序设计-Python与C++","Leviathan 等：Fast Inference from Transformers via Speculative Decoding — 投机解码"]],"fix":[["类型","key",0.5748031496062992,0.5905511811023622,-0.007874015748031482,0.04199475065616798],["类型","lead",0.7358490566037735,0.7547169811320755,-0.037735849056603876,0.07547169811320764],["类型","li",0.43026706231454004,0.4688427299703264,0.017767062314540075,0.060830860534124676],["类型","note",0.5116279069767442,0.5581395348837209,0.0,0.11627906976744184],["类型","p",0.5194228634850167,0.5360710321864595,-0.0011098779134295356,0.03440621531631516],["类型","question",0.4528301886792453,0.4339622641509434,-0.11320754716981135,0.07547169811320753],["类型","viz-hint",0.49379652605459057,0.5136476426799007,-0.014888337468982606,0.052109181141439254],["类型","warn",0.32142857142857145,0.3392857142857143,-0.035714285714285726,0.07142857142857145],["类型","其他",0.4827586206896552,0.4827586206896552,-0.10344827586206895,0.10344827586206895],["长度","0-29 字",0.4725274725274725,0.45054945054945056,-0.07692307692307693,0.03296703296703296],["长度","30-59 字",0.41887417218543044,0.4420529801324503,-0.0016556291390728561,0.048013245033112606],["长度","60-119 字",0.525,0.5413043478260869,-0.003260869565217317,0.034782608695652195],["长度","120 字以上",0.5310033821871477,0.5682074408117249,0.021420518602029315,0.05186020293122895],["类别","计算机科学基础",0.6073846153846154,0.6252307692307693,0.0036923076923076614,0.03199999999999992],["类别","PyTorch",0.31611570247933884,0.34607438016528924,0.013429752066115686,0.047546487603305654],["英文字母","不到 30%",0.5173396674584323,0.5339667458432305,0.005688836104513019,0.028503562945368155],["英文字母","超过 30%",0.4180327868852459,0.4651639344262295,0.01844262295081972,0.07786885245901637]],"fixed":{"A":1,"B":0,"C":3}}};
+const E = D.exp, SL = D.slices;
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const pct = (v, d = 1) => (100 * v).toFixed(d) + "%";
+const SHORT = { "程序设计-Python与C++": "程序设计", "数据结构与算法": "数据结构", "计算机组成原理": "组成原理", "操作系统": "操作系统",
+  "计算机网络": "网络", "数据库系统": "数据库", "张量与自动微分": "张量", "模块损失与数据": "模块损失", "CNN与Transformer": "CNN",
+  "训练验证与复现": "训练验证", "性能与分布式": "性能", "部署与推理": "部署" };
+const ORDER = Object.keys(SHORT);
+const cfgShort = c => `alpha=${c["model.alpha"]}  ngram=${JSON.stringify(c["features.ngram"])}  words=${c["features.words"]}`;
+
+V.ready(function () {
+  V.chapterMap("#map", { w: 860, h: 200,
+    groups: [{ x: 8, y: 10, w: 420, h: 180, label: "把实验记下来" }, { x: 440, y: 10, w: 412, h: 180, label: "分析与交付" }],
+    nodes: [
+      { s: 1, x: 112, y: 72, t: "要记下什么", w: 150 },
+      { s: 2, x: 112, y: 145, t: "从 print 到追踪", w: 150 },
+      { s: 3, x: 320, y: 108, t: "配置管理", w: 150, cls: "accent" },
+      { s: 4, x: 545, y: 72, t: "比较实验", w: 150 },
+      { s: 5, x: 545, y: 145, t: "按切片看错误", w: 150, cls: "accent" },
+      { s: 6, x: 755, y: 108, t: "交付可复现的结果", w: 160 }
+    ],
+    edges: [{ a: 1, b: 2 }, { a: 1, b: 3 }, { a: 2, b: 3 }, { a: 4, b: 5 }, { a: 4, b: 6 }, { a: 5, b: 6 }]
+  });
+
+  /* ---------- 一次运行的目录 ---------- */
+  (function () {
+    const host = V.$("#viz-rundir"), F = E.files, names = Object.keys(F);
+    const wrap = V.h("div", { class: "rd" }); host.appendChild(wrap);
+    const left = V.h("div", { class: "rd-files" }), right = V.h("pre", {});
+    wrap.append(left, right);
+    left.appendChild(V.h("div", { style: "font-family:var(--mono);font-size:12px;color:var(--text-3);margin:2px 0 6px" }, `runs/${E.first_id}/`));
+    const btns = names.map(n => { const b = V.h("button", { type: "button" }, n); left.appendChild(b); return b; });
+    const note = V.stepText(host);
+    const what = { "config.json": "合并之后的完整配置，包括没改的默认值。", "meta.json": "代码和数据的哈希、库版本、命令、开始时间。命令里的路径只留了文件名。",
+      "metrics.jsonl": "过程中记下的指标，一折一行。训练神经网络时这里会是每一步的损失。", "summary.json": "最终结果：准确率、宏平均 F1、每门课的 F1、用时。",
+      "preds.json": "2593 个段落各自的预测，误差分析和比较两次运行时要用。" };
+    function show(i) { btns.forEach((b, j) => b.classList.toggle("on", i === j)); right.textContent = F[names[i]]; note.innerHTML = `<b>${names[i]}</b>：${what[names[i]] || ""}`; }
+    btns.forEach((b, i) => b.addEventListener("click", () => show(i)));
+    show(1);
+  })();
+
+  /* ---------- 从 print 到追踪 ---------- */
+  (function () {
+    const host = V.$("#viz-evo"), R = E.runs;
+    let k = 0;
+    const row = V.controls(host);
+    V.seg(row, [[0, "1. print"], [1, "2. 追加到 CSV"], [2, "3. 每次一个目录"], [3, "4. 追踪工具"]], k, v => { k = v; draw(); });
+    const box = V.h("div", { class: "stage4" }); host.appendChild(box);
+    const svgHost = V.h("div"); host.appendChild(svgHost);
+    const note = V.stepText(host);
+    const byId = [...R].sort((a, b) => a.id < b.id ? -1 : 1);
+    function draw() {
+      svgHost.innerHTML = ""; box.style.display = "";
+      if (k === 0) {
+        const r = R.find(r => r.id === E.first_id);
+        box.textContent = `$ python train.py\nacc 0.4987  macro_f1 0.4513\n\n$ python train.py      # 改了 alpha 和 ngram，再跑一次\nacc ${R[0].acc.toFixed(4)}  macro_f1 ${R[0].f1.toFixed(4)}\n\n$ python train.py      # 又改了点什么……是什么来着？\nacc ${R[3].acc.toFixed(4)}  macro_f1 ${R[3].f1.toFixed(4)}`;
+        note.innerHTML = "结果只在终端里。改了什么全凭记忆，终端一关就没了。";
+      } else if (k === 1) {
+        box.textContent = "results.csv\nalpha,ngram,acc\n" + R.slice(0, 9).map(r => `${r.cfg["model.alpha"]},"${r.cfg["features.ngram"].join(" ")}",${r.acc}`).join("\n") + "\n…（共 16 行）";
+        note.innerHTML = "能排序了。可是表头只有三列：后来加的 <code>words</code> 没地方放，前 8 行和后 8 行看上去配置一样，其实不一样；代码和数据是哪版，每个段落判对没有，都不知道。";
+      } else if (k === 2) {
+        box.textContent = "runs/\n" + byId.map(r => `├── ${r.id}/   config.json  meta.json  metrics.jsonl  summary.json  preds.json`).join("\n").replace(/├── ([^\n]*)$/, "└── $1");
+        note.innerHTML = "每次运行的完整输入和输出都在，能重跑、能做误差分析、能比较任意两次。代价是要自己写工具去翻这些目录（这一章的 tracker.load_runs 和 diff）。";
+      } else {
+        box.style.display = "none";
+        const svg = V.svg(svgHost, 860, 250);
+        const L = 70, PW = 720, T = 20, PH = 180, fy = v => T + PH - (v - .48) / (.53 - .48) * PH;
+        [.48, .49, .50, .51, .52, .53].forEach(v => { V.line(svg, L, fy(v), L + PW, fy(v), "v-grid"); V.text(svg, L - 8, fy(v), pct(v, 0), "xs mute mono", "end"); });
+        const alphas = [0.01, 0.03, 0.1, 0.3], fx = a => L + 40 + alphas.indexOf(a) * (PW - 80) / 3;
+        alphas.forEach(a => V.text(svg, fx(a), T + PH + 18, "alpha " + a, "xs mute mono"));
+        const combos = [["[1,2]", false, 1], ["[1,2]", true, 3], ["[1,2,3]", false, 2], ["[1,2,3]", true, 6]];
+        combos.forEach(([ng, w, slot]) => {
+          const pts = alphas.map(a => R.find(r => r.cfg["model.alpha"] === a && JSON.stringify(r.cfg["features.ngram"]) === ng && r.cfg["features.words"] === w));
+          V.s("path", { d: pts.map((r, i) => (i ? "L" : "M") + fx(alphas[i]) + "," + fy(r.acc)).join(" "), cls: "v-line v-stroke-" + slot, "stroke-width": 2, fill: "none" }, svg);
+          pts.forEach((r, i) => V.s("circle", { cx: fx(alphas[i]), cy: fy(r.acc), r: 4, cls: "v-fill-" + slot }, svg));
+        });
+        const lg = V.h("div", { class: "legend", style: "margin:0 0 4px" });
+        lg.innerHTML = combos.map(([ng, w, slot]) => `<span><i style="background:var(--${["", "blue", "orange", "aqua", "yellow", "magenta", "green"][slot]});border:0"></i>ngram=${ng} words=${w}</span>`).join("");
+        svgHost.insertBefore(lg, svgHost.firstChild);
+        V.text(svg, 16, T + PH / 2, "准确率", "xs mute", "middle", { transform: `rotate(-90 16 ${T + PH / 2})` });
+        note.innerHTML = "工具读的是同样的运行记录，只是能在网页上按任意超参数筛选、分组、画图、多人共享。这张图就是从 16 个 summary.json 画出来的：alpha 不超过 0.1 时，加三字片段的两条线都在上面；alpha 到 0.3，四条线挤到了一起。";
+      }
+    }
+    draw();
+  })();
+
+  /* ---------- 三层配置 ---------- */
+  (function () {
+    const host = V.$("#viz-config");
+    const DEF = { "data.min_len": 0, "data.drop_kinds": [], "features.ngram": [1, 2], "features.words": false, "model.alpha": 0.1, "model.prior": true, "eval.folds": 5, "eval.seed": 0 };
+    const FILE = { "features.ngram": [1, 2, 3], "model.alpha": 0.03 };
+    const RULE = { "data.min_len": ["int", v => v >= 0, "≥ 0"], "data.drop_kinds": ["list", () => true, ""], "features.ngram": ["list", v => v.length && v.every(n => Number.isInteger(n) && n >= 1 && n <= 4), "1 到 4 之间的整数"],
+      "features.words": ["bool", () => true, ""], "model.alpha": ["float", v => v > 0, "> 0"], "model.prior": ["bool", () => true, ""], "eval.folds": ["int", v => v >= 2, "≥ 2"], "eval.seed": ["int", () => true, ""] };
+    const lev = (a, b) => { const d = Array.from({ length: a.length + 1 }, (_, i) => [i]); for (let j = 1; j <= b.length; j++) d[0][j] = j; for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); return d[a.length][b.length]; };
+    const typeOk = (t, v) => t === "int" ? Number.isInteger(v) && typeof v === "number" : t === "float" ? typeof v === "number" : t === "bool" ? typeof v === "boolean" : Array.isArray(v);
+    const row = V.controls(host);
+    const inp = V.input(row, "命令行：", "model.alpha=0.01 features.words=true", v => draw(v), { style: "width:420px;font-family:var(--mono)" });
+    const out = V.h("div"); host.appendChild(out);
+    function draw(text) {
+      const cfg = Object.assign({}, DEF), src = {};
+      Object.keys(DEF).forEach(k => src[k] = "默认");
+      Object.entries(FILE).forEach(([k, v]) => { cfg[k] = v; src[k] = "文件"; });
+      let err = "";
+      for (const tok of text.trim().split(/\s+/).filter(Boolean)) {
+        const i = tok.indexOf("="); const key = i < 0 ? tok : tok.slice(0, i), raw = i < 0 ? "" : tok.slice(i + 1);
+        let val; try { val = JSON.parse(raw); } catch (e) { val = raw; }
+        if (!(key in RULE)) { const near = Object.keys(RULE).map(k => [lev(key, k), k]).sort((a, b) => a[0] - b[0])[0]; err = `命令行：没有 ${esc(key)} 这一项${near[0] <= 3 ? `，是不是 <b>${near[1]}</b>？` : ""}`; break; }
+        const [t, ok, rule] = RULE[key];
+        if (!typeOk(t, val)) { err = `命令行：${key} 应该是 ${t}，得到的是 ${esc(JSON.stringify(val))}`; break; }
+        if (!ok(val)) { err = `命令行：${key} = ${esc(JSON.stringify(val))} 不合法，要求 ${rule}`; break; }
+        cfg[key] = val; src[key] = "命令行";
+      }
+      out.innerHTML = err ? `<div class="cfg-err">✗ ${err}<br><span class="muted">开跑之前就停下了，没有浪费一次运行。</span></div>` :
+        `<table class="cfg-out">${Object.keys(DEF).map(k => `<tr><td>${k}</td><td>${esc(JSON.stringify(cfg[k]))}</td><td class="src src-${src[k]}">${src[k]}</td></tr>`).join("")}</table>`;
+    }
+    draw(inp.value);
+  })();
+
+  /* ---------- 比较运行 ---------- */
+  (function () {
+    const host = V.$("#viz-runs"), R = E.runs.map(r => Object.assign({}, r));
+    let key = "acc", dir = -1, A = E.first_id, B = R[0].id;
+    const tbl = V.h("table", { class: "runs-t" }); host.appendChild(tbl);
+    const diffHost = V.h("div", { style: "margin-top:10px" }); host.appendChild(diffHost);
+    const cols = [["id", "编号"], ["alpha", "alpha"], ["ngram", "n-gram"], ["words", "英文单词"], ["acc", "准确率"], ["f1", "宏平均 F1"]];
+    const val = (r, k) => k === "alpha" ? r.cfg["model.alpha"] : k === "ngram" ? r.cfg["features.ngram"].length : k === "words" ? +r.cfg["features.words"] : r[k];
+    function draw() {
+      R.sort((a, b) => (val(a, key) < val(b, key) ? -1 : val(a, key) > val(b, key) ? 1 : 0) * dir);
+      tbl.innerHTML = `<tr>${cols.map(([k, t]) => `<th data-k="${k}">${t}${k === key ? (dir < 0 ? " ▼" : " ▲") : ""}</th>`).join("")}</tr>` +
+        R.map(r => `<tr data-id="${r.id}" class="${r.id === A ? "sa" : r.id === B ? "sb" : ""}"><td>${r.id}</td><td>${r.cfg["model.alpha"]}</td><td>${JSON.stringify(r.cfg["features.ngram"])}</td><td>${r.cfg["features.words"]}</td><td>${pct(r.acc, 2)}</td><td>${pct(r.f1, 2)}</td></tr>`).join("");
+      tbl.querySelectorAll("th").forEach(th => th.addEventListener("click", () => { const k = th.dataset.k; if (k === key) dir = -dir; else { key = k; dir = k === "acc" || k === "f1" ? -1 : 1; } draw(); }));
+      tbl.querySelectorAll("tr[data-id]").forEach(tr => tr.addEventListener("click", () => { const id = tr.dataset.id; if (id === A || id === B) return; A = B; B = id; draw(); }));
+      const a = E.runs.find(r => r.id === A), b = E.runs.find(r => r.id === B);
+      const cfgDiff = Object.keys(a.cfg).filter(k => JSON.stringify(a.cfg[k]) !== JSON.stringify(b.cfg[k])).map(k => `<code>${k}</code>：${esc(JSON.stringify(a.cfg[k]))} → ${esc(JSON.stringify(b.cfg[k]))}`);
+      diffHost.innerHTML = `<div class="mlist"><span>A <b>${a.id}</b></span><span>B <b>${b.id}</b></span><span>准确率 <b>${pct(a.acc, 2)} → ${pct(b.acc, 2)}</b>（${(100 * (b.acc - a.acc)).toFixed(2)}）</span></div>` +
+        `<div style="font-size:13px;margin:2px 0 6px">配置的差别：${cfgDiff.join("；") || "无"}</div>`;
+      const svg = V.svg(diffHost, 860, 200);
+      const mx = Math.max(.01, ...ORDER.map(c => Math.abs(b.per[c] - a.per[c]))), L = 40, W = 780, mid = 100, sc = 70 / mx, bw = W / 12;
+      V.line(svg, L, mid, L + W, mid, "v-axis");
+      ORDER.forEach((c, i) => {
+        const d = b.per[c] - a.per[c], x = L + i * bw + 6, h = d * sc;
+        V.s("rect", { x, y: h > 0 ? mid - h : mid, width: bw - 12, height: Math.max(Math.abs(h), 1), rx: 3, cls: d >= 0 ? "v-fill-1" : "v-fill-2" }, svg);
+        V.text(svg, x + (bw - 12) / 2, h > 0 ? mid - h - 7 : mid + Math.abs(h) + 11, (d >= 0 ? "+" : "") + (100 * d).toFixed(1), "xs mono");
+        V.text(svg, x + (bw - 12) / 2, 192, SHORT[c], "xs");
+      });
+      V.text(svg, L, 12, "每门课 F1 的变化（B − A，百分点）", "xs mute", "start");
+    }
+    draw();
+  })();
+
+  /* ---------- 按切片看准确率 ---------- */
+  (function () {
+    const host = V.$("#viz-slices"), S = SL.slices;
+    const RH = 22, T = 26, H = T + S.length * RH + 40 + 3 * 10;
+    const svg = V.svg(host, 860, H);
+    const L = 300, PW = 460, X0 = .2, X1 = .9, fx = v => L + (v - X0) / (X1 - X0) * PW;
+    [.2, .3, .4, .5, .6, .7, .8, .9].forEach(v => { V.line(svg, fx(v), T - 8, fx(v), H - 30, "v-grid"); V.text(svg, fx(v), H - 16, pct(v, 0), "xs mute mono"); });
+    const overall = 1 - 1300 / 2593;
+    V.s("line", { x1: fx(overall), x2: fx(overall), y1: T - 10, y2: H - 30, cls: "v-line dash" }, svg);
+    V.text(svg, fx(overall) + 4, T - 14, `总体 ${pct(overall)}`, "xs mute", "start");
+    let y = T, last = "";
+    S.forEach(([dim, name, n, p, lo, hi]) => {
+      if (dim !== last) { if (last) y += 10; V.text(svg, 20, y + 4, dim, "xs b", "start"); last = dim; }
+      V.text(svg, L - 12, y + 4, name, "xs", "end");
+      V.line(svg, fx(lo), y, fx(hi), y, "thick");
+      V.s("circle", { cx: fx(p), cy: y, r: 5, cls: "v-fill-1", stroke: "var(--surface)", "stroke-width": 1.5 }, svg);
+      V.text(svg, L + PW + 50, y + 4, n, "xs mute mono", "end");
+      y += RH;
+    });
+    V.text(svg, L + PW + 50, T - 14, "段数", "xs mute", "end");
+  })();
+
+  /* ---------- 人工看过的 40 个错误 ---------- */
+  (function () {
+    const host = V.$("#viz-review"), R = SL.review;
+    const col = { A: "var(--text-3)", B: "var(--orange)", C: "var(--blue)" };
+    const name = { A: "看不出课程", B: "两门课都讲", C: "线索明显" };
+    let f = "all";
+    const row = V.controls(host);
+    V.seg(row, [["all", "全部 40"], ["A", `A ${name.A} ${R.filter(r => r[1] === "A").length}`], ["B", `B ${name.B} ${R.filter(r => r[1] === "B").length}`], ["C", `C ${name.C} ${R.filter(r => r[1] === "C").length}`]], f, v => { f = v; draw(); });
+    const list = V.h("div", { class: "rev" }); host.appendChild(list);
+    function draw() {
+      list.innerHTML = R.filter(r => f === "all" || r[1] === f).map(([id, c, why, t, p, text]) =>
+        `<div><b class="t" style="background:${col[c]}">${c}</b>${esc(text)}${text.length >= 80 ? "…" : ""}<br><span class="m">真实：${esc(t)} → 猜成：${esc(p)}　·　${esc(why)}</span></div>`).join("");
+    }
+    draw();
+  })();
+
+  /* ---------- 改进落在哪些切片上 ---------- */
+  (function () {
+    const host = V.$("#viz-fix"), F = SL.fix;
+    const RH = 22, T = 26, H = T + F.length * RH + 100;
+    const svg = V.svg(host, 860, H);
+    const L = 150, PW = 380, X0 = .25, X1 = .8, fx = v => L + (v - X0) / (X1 - X0) * PW;
+    const L2 = 600, PW2 = 220, D0 = -.12, D1 = .12, gx = v => L2 + (v - D0) / (D1 - D0) * PW2;
+    [.3, .4, .5, .6, .7, .8].forEach(v => { V.line(svg, fx(v), T - 8, fx(v), H - 40, "v-grid"); V.text(svg, fx(v), H - 26, pct(v, 0), "xs mute mono"); });
+    [-.1, -.05, 0, .05, .1].forEach(v => { V.line(svg, gx(v), T - 8, gx(v), H - 40, v === 0 ? "v-axis" : "v-grid"); V.text(svg, gx(v), H - 26, (v > 0 ? "+" : "") + Math.round(v * 100), "xs mute mono"); });
+    V.text(svg, L + PW / 2, H - 8, "准确率", "xs mute"); V.text(svg, L2 + PW2 / 2, H - 8, "差（百分点）", "xs mute");
+    let y = T, last = "";
+    F.forEach(([dim, name, a, b, lo, hi]) => {
+      if (dim !== last) { if (last) y += 10; V.text(svg, 14, y + 4, dim, "xs b", "start"); last = dim; }
+      V.text(svg, L - 12, y + 4, name, "xs", "end");
+      V.line(svg, fx(a), y, fx(b), y, b >= a ? "thick" : "");
+      V.s("circle", { cx: fx(a), cy: y, r: 4.5, fill: "var(--text-3)" }, svg);
+      V.s("circle", { cx: fx(b), cy: y, r: 4.5, cls: "v-fill-1" }, svg);
+      const sig = lo > 0 || hi < 0;
+      V.line(svg, gx(lo), y, gx(hi), y, "");
+      V.s("circle", { cx: gx(b - a), cy: y, r: 4.5, fill: sig ? "var(--blue)" : "var(--surface)", stroke: "var(--blue)", "stroke-width": 1.5 }, svg);
+      y += RH;
+    });
+  })();
+});
+</script>
+</body>
+</html>
